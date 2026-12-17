@@ -289,6 +289,7 @@ class PowerShellExecutor(ShellExecutor):
     def _wrap_script(command: str) -> str:
         return (
             "$ErrorActionPreference = 'Continue'\n"
+            "$ProgressPreference = 'SilentlyContinue'\n"
             "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
             "$OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
             "if ($env:BTR_TOOL_PATH) { $env:PATH = \"$env:BTR_TOOL_PATH;$env:PATH\" }\n"
@@ -321,7 +322,15 @@ class PowerShellExecutor(ShellExecutor):
         encoded = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
         temp_script: Path | None = None
         if len(encoded) <= _PWSH_MAX_ENCODED_CHARS:
-            cmd = [self.pwsh_path, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+            cmd = [
+                self.pwsh_path,
+                "-NoProfile",
+                "-NonInteractive",
+                "-OutputFormat",
+                "Text",
+                "-EncodedCommand",
+                encoded,
+            ]
         else:
             temp_script = out_file.parent / f".btr_cmd_{uuid.uuid4().hex[:8]}.ps1"
             temp_script.write_text(wrapped, encoding="utf-8-sig")
@@ -329,6 +338,8 @@ class PowerShellExecutor(ShellExecutor):
                 self.pwsh_path,
                 "-NoProfile",
                 "-NonInteractive",
+                "-OutputFormat",
+                "Text",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
