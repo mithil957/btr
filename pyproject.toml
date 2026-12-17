@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "btr"
+version = "0.1.0"
+description = "Minimal Bitter-Lesson agent harness with editable transcripts, CLI-native toolbox, and unified SQLite FTS5 memory."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+btr = "btr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+btr = ["prompt.md"]

@@ -1,0 +1,393 @@
+"""Zero-dependency ANSI terminal styling, startup banner, and Markdown pretty-printer."""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+from typing import Any, Callable, TextIO
+
+from . import __version__
+
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+DIM = "\x1b[2m"
+ITALIC = "\x1b[3m"
+RED = "\x1b[31m"
+GREEN = "\x1b[32m"
+YELLOW = "\x1b[33m"
+BLUE = "\x1b[34m"
+MAGENTA = "\x1b[35m"
+CYAN = "\x1b[36m"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_UL_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_OL_RE = re.compile(r"^(\s*)(\d+)\.\s+(.*)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
+_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def supports_color(stream: TextIO | None = None) -> bool:
+    """Return True when ANSI styling is appropriate for *stream*."""
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    target = stream if stream is not None else sys.stdout
+    isatty = getattr(target, "isatty", None)
+    return bool(isatty and isatty())
+
+
+def _term_width(explicit: int | None = None) -> int:
+    if explicit is not None and explicit > 0:
+        return explicit
+    try:
+        return max(40, shutil.get_terminal_size((88, 24)).columns)
+    except OSError:
+        return 88
+
+
+def _style(text: str, *codes: str, color: bool) -> str:
+    if not color or not codes or not text:
+        return text
+    return "".join(codes) + text + RESET
+
+
+def render_banner(
+    *,
+    session_id: str,
+    title: str = "",
+    model: str = "",
+    workdir: str = "",
+    memory_sessions: int = 0,
+    memory_events: int = 0,
+    resumed: bool = False,
+    parent_id: str = "",
+    show_thinking: bool = True,
+    color: bool = True,
+    width: int | None = None,
+) -> str:
+    """Render a crisp, low-noise startup banner for interactive `btr` sessions."""
+    w = min(max(_term_width(width), 56), 100)
+    header_label = f" btr {__version__} "
+    rule_len = max(6, w - len(header_label) - 5)
+
+    model_label = model or "agy default"
+    think_label = "on" if show_thinking else "off"
+    state_tag = "resumed" if resumed else "new"
+    title_part = f"  ({title})" if title else ""
+    mem_part = f"{memory_sessions:,} sessions / {memory_events:,} events"
+
+    top = _style(" ╭─", DIM, color=color) + _style(header_label, BOLD, CYAN, color=color) + _style("─" * rule_len, DIM, color=color)
+    rail = _style(" │  ", DIM, color=color)
+
+    lines = [
+        top,
+        rail
+        + _style("session : ", DIM, color=color)
+        + _style(session_id, BOLD, color=color)
+        + _style(f" [{state_tag}]", DIM, color=color)
+        + _style(title_part, CYAN, color=color),
+    ]
+    if parent_id:
+        lines.append(rail + _style("forked  : ", DIM, color=color) + _style(f"from {parent_id}", MAGENTA, color=color))
+    lines.append(
+        rail
+        + _style("model   : ", DIM, color=color)
+        + _style(model_label, color=color)
+        + _style("  ·  thinking: ", DIM, color=color)
+        + _style(think_label, GREEN if show_thinking else DIM, color=color)
+        + _style("  ·  memory: ", DIM, color=color)
+        + _style(mem_part, color=color)
+    )
+    lines.append(rail + _style("workdir : ", DIM, color=color) + workdir)
+    cmds = "/resume  /rewind  /fork  /rename  /thinking  /context  /model  /new  /quit"
+    lines.append(_style(" ╰─ ", DIM, color=color) + _style(cmds, DIM, color=color))
+    return "\n".join(lines)
+
+
+def _render_inline(text: str, *, color: bool) -> str:
+    if not color:
+        return text
+    parts = _INLINE_CODE_SPLIT_RE.split(text)
+    out: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
+            out.append(f"{CYAN}{part[1:-1]}{RESET}")
+            continue
+        seg = _LINK_RE.sub(lambda m: f"{BOLD}{m.group(1)}{RESET}{DIM} ({m.group(2)}){RESET}", part)
+        seg = _BOLD_RE.sub(lambda m: f"{BOLD}{m.group(1) or m.group(2)}{RESET}", seg)
+        seg = _ITALIC_RE.sub(lambda m: f"{ITALIC}{m.group(1)}{RESET}", seg)
+        out.append(seg)
+    return "".join(out)
+
+
+def _split_table_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [cell.strip() for cell in s.split("|")]
+
+
+def _render_table(rows: list[list[str]], *, color: bool) -> list[str]:
+    if not rows:
+        return []
+    ncols = max(len(r) for r in rows)
+    norm = [r + [""] * (ncols - len(r)) for r in rows]
+    rendered = [[_render_inline(c, color=color) for c in r] for r in norm]
+    widths = [0] * ncols
+    for r in rendered:
+        for j, cell in enumerate(r):
+            widths[j] = max(widths[j], len(strip_ansi(cell)))
+
+    def pad(cell: str, w: int) -> str:
+        vis = len(strip_ansi(cell))
+        return cell + (" " * max(0, w - vis))
+
+    sep_pipe = _style(" │ ", DIM, color=color)
+    out: list[str] = []
+    header_cells = [
+        _style(pad(rendered[0][j], widths[j]), BOLD, color=color) if color else pad(rendered[0][j], widths[j])
+        for j in range(ncols)
+    ]
+    out.append("  " + sep_pipe.join(header_cells))
+    rule = "─┼─".join("─" * max(1, w) for w in widths)
+    out.append("  " + _style(rule, DIM, color=color))
+    for r in rendered[1:]:
+        out.append("  " + sep_pipe.join(pad(r[j], widths[j]) for j in range(ncols)))
+    return out
+
+
+def render_markdown(text: str, *, color: bool = True, width: int | None = None) -> str:
+    """Pretty-print Markdown with pure ANSI styling. When color=False, returns plain text untouched."""
+    if not color or not text:
+        return text
+
+    w = min(max(_term_width(width), 40), 100)
+    raw_lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(raw_lines)
+
+    while i < n:
+        line = raw_lines[i]
+
+        # Fenced code block
+        fm = _FENCE_RE.match(line)
+        if fm:
+            indent, fence_chars, lang = fm.group(1), fm.group(2), fm.group(3)
+            fence_char = fence_chars[0]
+            fence_len = len(fence_chars)
+            label = f" {lang} " if lang else " code "
+            out.append(f"{indent}{DIM}╭─{RESET}{DIM}{CYAN}{label}{RESET}{DIM}{'─' * max(4, min(32, w - len(label) - 4))}{RESET}")
+            i += 1
+            while i < n:
+                cl = raw_lines[i]
+                stripped = cl.strip()
+                if stripped and all(ch == fence_char for ch in stripped) and len(stripped) >= fence_len:
+                    i += 1
+                    break
+                out.append(f"{indent}{DIM}│ {RESET}{CYAN}{cl}{RESET}")
+                i += 1
+            out.append(f"{indent}{DIM}╰{'─' * 24}{RESET}")
+            continue
+
+        # Markdown table (header + separator + 0..N rows)
+        if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(raw_lines[i + 1]):
+            table_rows = [_split_table_row(line)]
+            i += 2
+            while i < n and "|" in raw_lines[i] and raw_lines[i].strip():
+                table_rows.append(_split_table_row(raw_lines[i]))
+                i += 1
+            out.extend(_render_table(table_rows, color=color))
+            continue
+
+        # Horizontal rule
+        if _HR_RE.match(line):
+            out.append(_style("─" * min(48, w), DIM, color=color))
+            i += 1
+            continue
+
+        # Headings
+        hm = _HEADING_RE.match(line)
+        if hm:
+            level = len(hm.group(1))
+            body = _render_inline(hm.group(2).strip(), color=color)
+            if level <= 2:
+                out.append(f"{BOLD}{CYAN}{body}{RESET}")
+            else:
+                out.append(f"{BOLD}{body}{RESET}")
+            i += 1
+            continue
+
+        # Blockquote
+        if line.lstrip().startswith(">"):
+            quote_body = re.sub(r"^\s*>\s?", "", line)
+            out.append(f"{DIM}│ {ITALIC}{_render_inline(quote_body, color=color)}{RESET}")
+            i += 1
+            continue
+
+        # Unordered list
+        ulm = _UL_RE.match(line)
+        if ulm:
+            indent, item_body = ulm.group(1), ulm.group(2)
+            out.append(f"{indent}{CYAN}•{RESET} {_render_inline(item_body, color=color)}")
+            i += 1
+            continue
+
+        # Ordered list
+        olm = _OL_RE.match(line)
+        if olm:
+            indent, num, item_body = olm.group(1), olm.group(2), olm.group(3)
+            out.append(f"{indent}{CYAN}{num}.{RESET} {_render_inline(item_body, color=color)}")
+            i += 1
+            continue
+
+        # Normal paragraph line
+        out.append(_render_inline(line, color=color))
+        i += 1
+
+    return "\n".join(out)
+
+
+def make_observer(
+    *,
+    stream: TextIO | None = None,
+    color: bool | None = None,
+    get_show_thinking: Callable[[], bool] | None = None,
+) -> Callable[[str, dict[str, Any]], None]:
+    """Build a styled stderr progress observer for `Agent` events."""
+    target = stream if stream is not None else sys.stderr
+    use_color = supports_color(target) if color is None else color
+
+    def _emit(line: str) -> None:
+        print(line, file=target, flush=True)
+
+    def _observe(kind: str, data: dict[str, Any]) -> None:
+        if kind == "model_call":
+            tag = _style(" (reset)", YELLOW, color=use_color) if data.get("reset") else ""
+            _emit(_style(f"◆ turn {data['turn']} · thinking…", DIM, color=use_color) + tag)
+        elif kind == "assistant_thought":
+            if get_show_thinking is not None and not get_show_thinking():
+                return
+            thought = str(data.get("text") or "").strip()
+            if not thought:
+                return
+            _emit(_style("  ╭─ thought", DIM, color=use_color))
+            for tl in thought.splitlines():
+                _emit(_style("  │ ", DIM, color=use_color) + _style(tl, DIM, ITALIC, color=use_color))
+            _emit(_style("  ╰─", DIM, color=use_color))
+        elif kind == "assistant_progress":
+            text = str(data.get("text") or "").strip()
+            if text:
+                _emit(_style("  ▸ ", DIM, color=use_color) + _style(text, DIM, color=use_color))
+        elif kind == "tool_start":
+            call = data["call"]
+            label = call.get("description") or call.get("command") or "shell"
+            _emit("  " + _style("$ ", CYAN, BOLD, color=use_color) + _style(str(label), CYAN, color=use_color))
+        elif kind == "tool_end":
+            rc = data.get("exit_code")
+            dur = float(data.get("duration_s") or 0.0)
+            if data.get("killed"):
+                _emit("    " + _style(f"✗ timeout ({dur:.1f}s)", RED, color=use_color))
+            elif rc == 0:
+                _emit("    " + _style(f"✓ exit 0 ({dur:.1f}s)", GREEN, color=use_color))
+            else:
+                _emit("    " + _style(f"✗ exit {rc} ({dur:.1f}s)", RED, color=use_color))
+        elif kind == "transcript_edit":
+            b0 = int(data.get("bytes_before") or 0)
+            b1 = int(data.get("bytes_after") or 0)
+            pct = f", {round((b1 - b0) / b0 * 100):+d}%" if b0 > 0 else ""
+            _emit(
+                "  "
+                + _style(
+                    f"◆ transcript.json edited ({data['items_before']} -> {data['items_after']} items, "
+                    f"{b0:,} -> {b1:,} bytes{pct})",
+                    MAGENTA,
+                    BOLD,
+                    color=use_color,
+                )
+            )
+        elif kind == "transcript_edit_error":
+            _emit("  " + _style(f"! transcript.json edit error: {data.get('error')}", YELLOW, color=use_color))
+        elif kind == "transcript_rollback":
+            _emit("  " + _style(f"! rolled back transcript.json: {data.get('error')}", RED, color=use_color))
+        elif kind == "turn_done":
+            meter = str(data.get("meter") or "").strip()
+            if meter:
+                _emit(_style(f"  {meter}", DIM, color=use_color))
+
+    return _observe
+
+
+def render_session_picker(
+    sessions: list[dict[str, Any]],
+    *,
+    current_id: str = "",
+    color: bool = True,
+) -> str:
+    """Format a numbered list of recent `btr` sessions for `/resume`."""
+    if not sessions:
+        return "(no saved btr sessions)"
+    lines = [_style("Recent btr sessions:", BOLD, color=color)]
+    for i, s in enumerate(sessions, 1):
+        sid = str(s.get("session_id") or "")
+        mark = _style("*", GREEN, BOLD, color=color) if sid == current_id else " "
+        updated = str(s.get("updated_at") or "")[:19].replace("T", " ")
+        title = str(s.get("title") or "(untitled)").replace("\n", " ")
+        if len(title) > 52:
+            title = title[:49] + "..."
+        cwd = str(s.get("cwd") or "")
+        if len(cwd) > 32:
+            cwd = "…" + cwd[-31:]
+        lines.append(
+            f" {mark} "
+            + _style(f"{i:>2}.", CYAN, BOLD, color=color)
+            + f" {sid}  "
+            + _style(updated, DIM, color=color)
+            + f"  {title}"
+            + (_style(f"  [{cwd}]", DIM, color=color) if cwd else "")
+        )
+    return "\n".join(lines)
+
+
+def render_rewind_picker(turns: list[tuple[int, str]], *, color: bool = True) -> str:
+    """Format numbered user prompts in the active transcript for `/rewind`."""
+    if not turns:
+        return "(no user turns in transcript to rewind)"
+    lines = [_style("Rewind conversation to BEFORE which prompt? (workspace files stay untouched)", BOLD, color=color)]
+    for idx, preview in turns:
+        short = preview.replace("\n", " ")
+        if len(short) > 76:
+            short = short[:73] + "..."
+        lines.append("  " + _style(f"{idx:>2}.", CYAN, BOLD, color=color) + f" {short}")
+    return "\n".join(lines)
+
+
+def render_refresher(exchanges: list[tuple[str, str]], *, color: bool = True) -> str:
+    """Render a compact recap of the last couple of exchanges when resuming a session."""
+    if not exchanges:
+        return ""
+    lines = [_style("Recent context:", DIM, color=color)]
+    for role, preview in exchanges:
+        short = preview.replace("\n", " ")
+        if len(short) > 96:
+            short = short[:93] + "..."
+        tag = _style("you: ", CYAN, BOLD, color=color) if role == "user" else _style("btr: ", GREEN, BOLD, color=color)
+        lines.append("  " + tag + _style(short, DIM, color=color))
+    return "\n".join(lines)
