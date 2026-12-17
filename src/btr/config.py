@@ -7,13 +7,16 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "provider": "agy",
-    "model": None,                # None inherits the active agy default model
+    "provider": "auto",           # "auto" (agy on POSIX, copilot on Windows), "agy", or "copilot"
+    "shell": "auto",              # "auto" (bash on POSIX, pwsh/powershell on Windows), "bash", "pwsh", "powershell"
+    "model": None,                # None inherits the active provider default model
+    "reasoning_effort": None,     # Optional reasoning effort for providers that support it (e.g. copilot)
     "shell_timeout_s": 120,
     "tool_output_max_chars": 40_000,
     "max_turns": 100,             # per user prompt / headless run
     "status_line": True,
     "show_thinking": True,
+    "cleanup_sessions": True,
     "cleanup_agy_sessions": True,
     "env_scrub_secrets": False,
 }
@@ -37,7 +40,7 @@ def repo_root() -> Path:
 def ensure_home(home: Path | None = None) -> Path:
     """Ensure ~/.btr and its standard subdirectories exist."""
     root = btr_home(home)
-    for sub in ("sessions", "tools", "agy-runtime"):
+    for sub in ("sessions", "tools", "agy-runtime", "copilot-runtime"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     cfg_path = root / "config.json"
     if not cfg_path.exists():

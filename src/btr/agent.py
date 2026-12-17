@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,12 +18,38 @@ try:
 except ImportError:  # pragma: no cover (Windows)
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover (POSIX)
+    msvcrt = None  # type: ignore[assignment]
+
 from .config import btr_home, ensure_home, load_config, memory_db_path, write_json_atomic
 from .memory import MemoryStore, utc_now_iso
 from .providers.agy import AgyProvider
 from .providers.base import Provider, ProviderError, TurnResult
-from .shell import PosixBashExecutor, ShellExecutor, build_shell_env
+from .providers.copilot import CopilotProvider
+from .shell import ShellExecutor, build_shell_env, default_shell_executor
 from .transcript import EditEvent, TranscriptManager
+
+
+def resolve_provider_name(pref: str | None = None) -> str:
+    """Resolve `auto`, `agy`, or `copilot` to a concrete provider name."""
+    name = (pref or "auto").strip().lower()
+    if name in ("agy", "copilot"):
+        return name
+    if name != "auto":
+        raise ValueError(f"Unknown provider {pref!r} (expected: auto, agy, copilot)")
+    if os.name == "nt":
+        if shutil.which("copilot"):
+            return "copilot"
+        if shutil.which("agy"):
+            return "agy"
+        return "copilot"
+    if shutil.which("agy"):
+        return "agy"
+    if shutil.which("copilot"):
+        return "copilot"
+    return "agy"
 
 
 class SessionBusy(RuntimeError):
@@ -42,8 +69,12 @@ class Agent:
         workdir: Path | str | None = None,
         session_id: str | None = None,
         home: Path | str | None = None,
+        provider_name: str | None = None,
+        shell_name: str | None = None,
         model: str | None = None,
+        reasoning_effort: str | None = None,
         max_turns: int | None = None,
+        cleanup_sessions: bool | None = None,
         cleanup_agy_sessions: bool | None = None,
         provider: Provider | None = None,
         shell: ShellExecutor | None = None,
@@ -64,30 +95,53 @@ class Agent:
             self.cfg["workdir"] = str(Path(workdir).expanduser().resolve())
         elif not self.cfg.get("workdir"):
             self.cfg["workdir"] = str(Path.cwd().resolve())
+        if provider_name is not None:
+            self.cfg["provider"] = provider_name
+        if shell_name is not None:
+            self.cfg["shell"] = shell_name
         if model is not None:
             self.cfg["model"] = model
+        if reasoning_effort is not None:
+            self.cfg["reasoning_effort"] = reasoning_effort
         if max_turns is not None:
             self.cfg["max_turns"] = max_turns
-        if cleanup_agy_sessions is not None:
-            self.cfg["cleanup_agy_sessions"] = cleanup_agy_sessions
+        eff_cleanup = cleanup_sessions if cleanup_sessions is not None else cleanup_agy_sessions
+        if eff_cleanup is not None:
+            self.cfg["cleanup_sessions"] = eff_cleanup
+            self.cfg["cleanup_agy_sessions"] = eff_cleanup
 
         self.workdir = Path(self.cfg["workdir"]).expanduser().resolve()
         self.db_path = memory_db_path(self.home)
         self._owns_store = store is None
         self.store = store if store is not None else MemoryStore(self.db_path)
-        self.shell: ShellExecutor = shell if shell is not None else PosixBashExecutor()
+        self.shell: ShellExecutor = shell if shell is not None else default_shell_executor(self.cfg.get("shell"))
         self.transcript = TranscriptManager(self.session_dir)
         self.observer = observer
 
+        cleanup_flag = bool(
+            self.cfg.get("cleanup_sessions", self.cfg.get("cleanup_agy_sessions", True))
+        )
         if provider is not None:
             self.provider = provider
             self._owns_provider = False
         else:
-            self.provider = AgyProvider(
-                home=self.home,
-                model=self.cfg.get("model"),
-                cleanup_sessions=bool(self.cfg.get("cleanup_agy_sessions", True)),
-            )
+            resolved_provider = resolve_provider_name(self.cfg.get("provider"))
+            self.cfg["provider"] = resolved_provider
+            if resolved_provider == "copilot":
+                self.provider = CopilotProvider(
+                    home=self.home,
+                    model=self.cfg.get("model"),
+                    reasoning_effort=self.cfg.get("reasoning_effort"),
+                    cleanup_sessions=cleanup_flag,
+                    shell_name=self.shell.shell_name,
+                )
+            else:
+                self.provider = AgyProvider(
+                    home=self.home,
+                    model=self.cfg.get("model"),
+                    cleanup_sessions=cleanup_flag,
+                    shell_name=self.shell.shell_name,
+                )
             self._owns_provider = True
 
         self.meta: dict[str, Any] = {
@@ -96,6 +150,7 @@ class Agent:
             "title": "",
             "workdir": str(self.workdir),
             "provider": self.provider.name,
+            "shell": self.shell.shell_name,
             "model": self.cfg.get("model") or "",
             "t0": time.time(),
             "elapsed_s": 0.0,
@@ -110,6 +165,7 @@ class Agent:
             "thinking_tokens": 0,
             "status": "idle",
             "agy_conversation_ids": [],
+            "provider_session_ids": [],
         }
 
         self._cancel = threading.Event()
@@ -133,19 +189,41 @@ class Agent:
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
-        if fcntl is None:
-            yield
-            return
         lock_path = self.state_dir / "session.lock"
-        with lock_path.open("a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionBusy(f"session {self.session_id} is already running in another btr process") from None
-            try:
-                yield
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+        if fcntl is not None:
+            with lock_path.open("a+") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise SessionBusy(f"session {self.session_id} is already running in another btr process") from None
+                try:
+                    yield
+                finally:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+            return
+        if msvcrt is not None:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if not lock_path.exists() or lock_path.stat().st_size == 0:
+                try:
+                    lock_path.write_bytes(b"0")
+                except OSError:
+                    pass
+            with lock_path.open("r+b") as f:
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    raise SessionBusy(f"session {self.session_id} is already running in another btr process") from None
+                try:
+                    yield
+                finally:
+                    try:
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            return
+        yield
 
     def _record_event(
         self,
@@ -213,7 +291,9 @@ class Agent:
             meta={
                 "session_dir": str(self.session_dir),
                 "provider": self.provider.name,
+                "shell": self.shell.shell_name,
                 "agy_conversation_ids": self.meta.get("agy_conversation_ids") or [],
+                "provider_session_ids": self.meta.get("provider_session_ids") or [],
             },
         )
         # Backfill title/parent_id from memory.db if resuming an older session whose meta.json omitted them.
@@ -323,6 +403,7 @@ class Agent:
             "elapsed_s": 0.0,
             "status": "idle",
             "agy_conversation_ids": [],
+            "provider_session_ids": [],
         })
         write_json_atomic(new_dir / ".state" / "meta.json", fork_meta)
 
@@ -330,9 +411,12 @@ class Agent:
             workdir=self.workdir,
             session_id=new_id,
             home=self.home,
+            provider_name=self.cfg.get("provider"),
+            shell_name=self.cfg.get("shell"),
             model=self.cfg.get("model"),
+            reasoning_effort=self.cfg.get("reasoning_effort"),
             max_turns=self.cfg.get("max_turns"),
-            cleanup_agy_sessions=self.cfg.get("cleanup_agy_sessions"),
+            cleanup_sessions=self.cfg.get("cleanup_sessions", self.cfg.get("cleanup_agy_sessions")),
             provider=provider,
             shell=self.shell,
             observer=self.observer,
@@ -418,14 +502,14 @@ class Agent:
         self.provider.cancel()
         with self._proc_lock:
             proc = self._active_proc
-        if proc is not None and isinstance(self.shell, PosixBashExecutor):
-            PosixBashExecutor._kill_group(proc)
+        if proc is not None:
+            self.shell.kill_proc(proc)
 
     def switch_model(self, model: str | None) -> None:
         self.cfg["model"] = model
         self.meta["model"] = model or ""
-        if isinstance(self.provider, AgyProvider):
-            self.provider.model = model
+        if hasattr(self.provider, "model"):
+            self.provider.model = model  # type: ignore[attr-defined]
         self.provider.close()
         self._need_reset = True
         self._save_meta()
@@ -478,11 +562,17 @@ class Agent:
             session_dirty = True
 
         if res.provider_session_id:
-            ids: list[str] = list(m.get("agy_conversation_ids") or [])
-            if res.provider_session_id not in ids:
-                ids.append(res.provider_session_id)
-                m["agy_conversation_ids"] = ids
+            pids: list[str] = list(m.get("provider_session_ids") or [])
+            if res.provider_session_id not in pids:
+                pids.append(res.provider_session_id)
+                m["provider_session_ids"] = pids
                 session_dirty = True
+            if self.provider.name == "agy":
+                ids: list[str] = list(m.get("agy_conversation_ids") or [])
+                if res.provider_session_id not in ids:
+                    ids.append(res.provider_session_id)
+                    m["agy_conversation_ids"] = ids
+                    session_dirty = True
 
         if session_dirty:
             self.store.upsert_session(
@@ -493,7 +583,9 @@ class Agent:
                 meta={
                     "session_dir": str(self.session_dir),
                     "provider": self.provider.name,
+                    "shell": self.shell.shell_name,
                     "agy_conversation_ids": list(m.get("agy_conversation_ids") or []),
+                    "provider_session_ids": list(m.get("provider_session_ids") or []),
                 },
             )
 

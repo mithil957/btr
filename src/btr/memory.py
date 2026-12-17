@@ -100,7 +100,7 @@ def utc_now_iso() -> str:
 
 
 def _ro_uri(path: Path) -> str:
-    return f"file:{quote(str(path.resolve()))}?mode=ro"
+    return f"{path.resolve().as_uri()}?mode=ro"
 
 
 def _safe_fts_query(raw: str) -> str:
@@ -267,7 +267,7 @@ class MemoryReader:
         if not self.db_path.exists():
             raise FileNotFoundError(
                 f"Memory database not found at {self.db_path}. "
-                "Start a `btr` session or run `btr import agy` to populate it."
+                "Start a `btr` session or run `btr import agy` / `btr import copilot` to populate it."
             )
         self.conn = sqlite3.connect(_ro_uri(self.db_path), uri=True, timeout=5.0)
         self.conn.row_factory = sqlite3.Row

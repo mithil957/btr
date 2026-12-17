@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,16 +58,25 @@ class TestAgentLoop(unittest.TestCase):
         # Turn 2: prune transcript.json mid-turn (dropping turn 1's output!)
         # Turn 3: query `mem search` via shell to recover the pruned secret token
         # Turn 4: final answer
-        prune_script = (
-            "python3 -c \""
-            "import json, os; p = os.environ['BTR_SESSION_DIR'] + '/transcript.json'; "
-            "json.dump({'items': [{'role': 'summary', 'content': 'Pruned old history'}]}, open(p, 'w'))\""
-        )
+        if os.name == "nt":
+            prune_script = (
+                "& $env:BTR_PYTHON -c \""
+                "import json, os; p = os.path.join(os.environ['BTR_SESSION_DIR'], 'transcript.json'); "
+                "open(p, 'w', encoding='utf-8').write(json.dumps({'items': [{'role': 'summary', 'content': 'Pruned old history'}]}))\""
+            )
+            emit_cmd = "Write-Output SECRET_ZEPHYR_7741"
+        else:
+            prune_script = (
+                "\"$BTR_PYTHON\" -c \""
+                "import json, os; p = os.path.join(os.environ['BTR_SESSION_DIR'], 'transcript.json'); "
+                "open(p, 'w', encoding='utf-8').write(json.dumps({'items': [{'role': 'summary', 'content': 'Pruned old history'}]}))\""
+            )
+            emit_cmd = "echo SECRET_ZEPHYR_7741"
         provider = MockProvider([
             TurnResult(
                 text="Inspecting secret.",
                 thoughts="First check secret.",
-                tool_calls=[ToolCall(id="c1", name="shell", command="echo SECRET_ZEPHYR_7741", description="Emit secret")],
+                tool_calls=[ToolCall(id="c1", name="shell", command=emit_cmd, description="Emit secret")],
                 usage=Usage(input_tokens=500, output_tokens=40, thinking_tokens=20),
             ),
             TurnResult(

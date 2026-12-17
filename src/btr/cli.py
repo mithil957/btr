@@ -12,7 +12,8 @@ from typing import Any
 from . import __version__
 from .agent import Agent, SessionBusy, list_recent_sessions
 from .config import ensure_home, memory_db_path
-from .importers.agy import default_agy_sources, import_agy
+from .importers.agy import ImportSummary, default_agy_sources, import_agy
+from .importers.copilot import default_copilot_sources, import_copilot
 from .memory import MemoryStore
 from .memory import main as mem_main
 from .render import (
@@ -48,12 +49,31 @@ SLASH_COMMANDS = (
 )
 
 
+_HAS_READLINE = False
+
+
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure Windows console streams to UTF-8 so Unicode symbols never raise UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                enc = (getattr(stream, "encoding", "") or "").lower()
+                if enc and "utf" not in enc:
+                    reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _setup_readline(home: Path) -> None:
     """Configure persistent REPL history and slash-command tab completion via stdlib readline."""
+    global _HAS_READLINE
     try:
         import readline
     except ImportError:  # pragma: no cover (non-POSIX)
+        _HAS_READLINE = False
         return
+    _HAS_READLINE = True
     history_path = home / "history"
     try:
         if history_path.is_file():
@@ -154,29 +174,9 @@ def _resolve_session_id(home: Path, prefix: str) -> str:
     raise FileNotFoundError(f"session {prefix!r} not found")
 
 
-def _cmd_import(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="btr import", description="Backfill external transcripts into memory.db.")
-    sub = p.add_subparsers(dest="target", required=True)
-    p_agy = sub.add_parser("agy", help="Import Antigravity CLI and App transcripts")
-    p_agy.add_argument("--dry-run", action="store_true", help="Preview counts without writing to memory.db")
-    p_agy.add_argument("--force", action="store_true", help="Re-read all files ignoring checkpoints")
-    p_agy.add_argument("--cli-only", action="store_true", help="Only scan ~/.gemini/antigravity-cli")
-    p_agy.add_argument("--app-only", action="store_true", help="Only scan ~/.gemini/antigravity")
-    p_agy.add_argument("--home", default=None, help="Override $BTR_HOME")
-    args = p.parse_args(argv)
-
-    home = ensure_home(args.home)
-    sources = default_agy_sources()
-    if args.cli_only and not args.app_only:
-        sources = [s for s in sources if s[0] == "agy-cli"]
-    elif args.app_only and not args.cli_only:
-        sources = [s for s in sources if s[0] == "agy-app"]
-
-    with MemoryStore(memory_db_path(home)) as store:
-        summary = import_agy(store, sources=sources, dry_run=args.dry_run, force=args.force)
-
-    mode = "Dry run" if args.dry_run else "Imported"
-    print(f"{mode} AGY transcripts into {memory_db_path(home)}")
+def _print_import_summary(label: str, db_path: Path, summary: ImportSummary, *, dry_run: bool) -> None:
+    mode = "Dry run" if dry_run else "Imported"
+    print(f"{mode} {label} transcripts into {db_path}")
     print(f"  Sources scanned:      {', '.join(summary.sources_scanned) or '(none found)'}")
     print(f"  Sessions seen:        {summary.sessions_seen}")
     print(f"  Imported/updated:     {summary.sessions_imported}")
@@ -187,13 +187,56 @@ def _cmd_import(argv: list[str]) -> int:
         print(f"  Errors ({len(summary.errors)}):", file=sys.stderr)
         for err in summary.errors[:10]:
             print(f"    - {err}", file=sys.stderr)
+
+
+def _cmd_import(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="btr import", description="Backfill external transcripts into memory.db.")
+    sub = p.add_subparsers(dest="target", required=True)
+
+    p_agy = sub.add_parser("agy", help="Import Antigravity CLI and App transcripts")
+    p_agy.add_argument("--dry-run", action="store_true", help="Preview counts without writing to memory.db")
+    p_agy.add_argument("--force", action="store_true", help="Re-read all files ignoring checkpoints")
+    p_agy.add_argument("--cli-only", action="store_true", help="Only scan ~/.gemini/antigravity-cli")
+    p_agy.add_argument("--app-only", action="store_true", help="Only scan ~/.gemini/antigravity")
+    p_agy.add_argument("--home", default=None, help="Override $BTR_HOME")
+
+    p_cop = sub.add_parser("copilot", help="Import GitHub Copilot CLI transcripts (~/.copilot/session-state)")
+    p_cop.add_argument("--dry-run", action="store_true", help="Preview counts without writing to memory.db")
+    p_cop.add_argument("--force", action="store_true", help="Re-read all files ignoring checkpoints")
+    p_cop.add_argument("--copilot-home", default=None, help="Override $COPILOT_HOME (default: ~/.copilot)")
+    p_cop.add_argument("--home", default=None, help="Override $BTR_HOME")
+
+    p_all = sub.add_parser("all", help="Import transcripts from all supported local harnesses (AGY + Copilot)")
+    p_all.add_argument("--dry-run", action="store_true", help="Preview counts without writing to memory.db")
+    p_all.add_argument("--force", action="store_true", help="Re-read all files ignoring checkpoints")
+    p_all.add_argument("--copilot-home", default=None, help="Override $COPILOT_HOME (default: ~/.copilot)")
+    p_all.add_argument("--home", default=None, help="Override $BTR_HOME")
+
+    args = p.parse_args(argv)
+    home = ensure_home(args.home)
+    db_path = memory_db_path(home)
+
+    with MemoryStore(db_path) as store:
+        if args.target in ("agy", "all"):
+            sources = default_agy_sources()
+            if getattr(args, "cli_only", False) and not getattr(args, "app_only", False):
+                sources = [s for s in sources if s[0] == "agy-cli"]
+            elif getattr(args, "app_only", False) and not getattr(args, "cli_only", False):
+                sources = [s for s in sources if s[0] == "agy-app"]
+            agy_summary = import_agy(store, sources=sources, dry_run=args.dry_run, force=args.force)
+            _print_import_summary("AGY", db_path, agy_summary, dry_run=args.dry_run)
+
+        if args.target in ("copilot", "all"):
+            cop_sources = default_copilot_sources(getattr(args, "copilot_home", None))
+            cop_summary = import_copilot(store, sources=cop_sources, dry_run=args.dry_run, force=args.force)
+            _print_import_summary("Copilot CLI", db_path, cop_summary, dry_run=args.dry_run)
     return 0
 
 
 def _cmd_sessions(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="btr sessions", description="List saved btr sessions.")
     p.add_argument("--limit", type=int, default=20, help="Max sessions to display (default: 20)")
-    p.add_argument("--all-sources", action="store_true", help="Include backfilled agy-cli / agy-app sessions")
+    p.add_argument("--all-sources", action="store_true", help="Include backfilled agy / copilot sessions")
     p.add_argument("--home", default=None, help="Override $BTR_HOME")
     args = p.parse_args(argv)
 
@@ -225,6 +268,8 @@ def _print_banner(agent: Agent, *, resumed: bool, err_color: bool) -> None:
     banner = render_banner(
         session_id=agent.session_id,
         title=str(agent.meta.get("title") or ""),
+        provider=agent.provider.name,
+        shell=agent.shell.shell_name,
         model=str(agent.meta.get("model") or agent.cfg.get("model") or ""),
         workdir=str(agent.workdir),
         memory_sessions=s_count,
@@ -240,9 +285,11 @@ def _print_banner(agent: Agent, *, resumed: bool, err_color: bool) -> None:
 def _format_prompt(agent: Agent, *, out_color: bool) -> str:
     title = str(agent.meta.get("title") or "").strip()
     label = f"btr({title[:20]})" if title else "btr"
-    # Wrap ANSI sequences in \001/\002 so readline calculates visible prompt width accurately.
     if out_color:
-        return f"\n\001{BOLD}{CYAN}\002{label}>\001{RESET}\002 "
+        if _HAS_READLINE:
+            # Wrap ANSI sequences in \001/\002 so readline calculates visible prompt width accurately.
+            return f"\n\001{BOLD}{CYAN}\002{label}>\001{RESET}\002 "
+        return f"\n{BOLD}{CYAN}{label}>{RESET} "
     return f"\n{label}> "
 
 
@@ -294,7 +341,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     "/rename <title>   Set a custom title for the current session\n"
                     "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
                     "/context          Show session ID, transcript path, item count, and meter\n"
-                    "/model [slug]     Show current model or switch model (resets warm agy process)\n"
+                    "/model [slug]     Show current model or switch model (resets warm backend session)\n"
                     "/new              Start a brand-new session in the same workdir\n"
                     "/quit             Exit btr  (tip: end a line with \\ for multiline input)",
                     file=sys.stderr,
@@ -307,7 +354,8 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     f"session:    {agent.session_id}\n"
                     f"title:      {agent.meta.get('title') or '(untitled)'}\n"
                     f"{parent_line}"
-                    f"model:      {agent.meta.get('model') or agent.cfg.get('model') or '(agy default)'}\n"
+                    f"backend:    {agent.provider.name} ({agent.shell.shell_name})\n"
+                    f"model:      {agent.meta.get('model') or agent.cfg.get('model') or f'({agent.provider.name} default)'}\n"
                     f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
                     f"transcript: {agent.transcript.path}\n"
                     f"memory_db:  {agent.db_path}\n"
@@ -351,7 +399,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                 parts = line.split(maxsplit=1)
                 fork_title = parts[1].strip() if len(parts) > 1 else None
                 old_id = agent.session_id
-                old_cleanup = bool(agent.cfg.get("cleanup_agy_sessions", True))
+                old_cleanup = bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True)))
                 forked = agent.fork(title=fork_title)
                 forked.observer = _make_obs()
                 agent.close(cleanup=old_cleanup)
@@ -445,7 +493,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     continue
 
                 old_home = agent.home
-                old_cleanup = bool(agent.cfg.get("cleanup_agy_sessions", True))
+                old_cleanup = bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True)))
                 agent.close(cleanup=old_cleanup)
                 agent = Agent(
                     session_id=target_id,
@@ -462,26 +510,33 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
 
             if line.startswith("/model"):
                 parts = line.split(maxsplit=1)
+                default_lbl = f"({agent.provider.name} default)"
                 if len(parts) == 1:
-                    print(f"model: {agent.meta.get('model') or agent.cfg.get('model') or '(agy default)'}", file=sys.stderr)
+                    print(f"model: {agent.meta.get('model') or agent.cfg.get('model') or default_lbl}", file=sys.stderr)
                 else:
                     new_m = parts[1].strip()
                     agent.switch_model(None if new_m.lower() in ("default", "none") else new_m)
-                    print(f"switched model to: {agent.cfg.get('model') or '(agy default)'}", file=sys.stderr)
+                    print(f"switched model to: {agent.cfg.get('model') or default_lbl}", file=sys.stderr)
                 continue
 
             if line == "/new":
                 old_workdir = agent.workdir
                 old_home = agent.home
+                old_provider = agent.cfg.get("provider")
+                old_shell = agent.cfg.get("shell")
                 old_model = agent.cfg.get("model")
-                old_cleanup = bool(agent.cfg.get("cleanup_agy_sessions", True))
+                old_effort = agent.cfg.get("reasoning_effort")
+                old_cleanup = bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True)))
                 old_thinking = state["show_thinking"]
                 agent.close(cleanup=old_cleanup)
                 agent = Agent(
                     workdir=old_workdir,
                     home=old_home,
+                    provider_name=old_provider,
+                    shell_name=old_shell,
                     model=old_model,
-                    cleanup_agy_sessions=old_cleanup,
+                    reasoning_effort=old_effort,
+                    cleanup_sessions=old_cleanup,
                     observer=_make_obs(),
                 )
                 agent.cfg["show_thinking"] = old_thinking
@@ -509,7 +564,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                 print()
                 print(render_markdown(reply, color=out_color))
     finally:
-        agent.close(cleanup=bool(agent.cfg.get("cleanup_agy_sessions", True)))
+        agent.close(cleanup=bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True))))
 
 
 def _build_root_parser() -> argparse.ArgumentParser:
@@ -517,26 +572,35 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr import agy`, `btr mem ...`, `btr toolbox ...`, `btr sessions`."
+            "Subcommands: `btr import agy|copilot|all`, `btr mem ...`, `btr toolbox ...`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("-p", "--print", "--prompt", dest="prompt", default=None, help="Run a single prompt headlessly")
     p.add_argument("-c", "--continue", dest="cont", action="store_true", help="Resume latest session in this workdir")
     p.add_argument("--session", default=None, help="Resume a specific session ID (or unambiguous prefix)")
-    p.add_argument("--model", default=None, help="Override model slug (default: inherit agy default)")
+    p.add_argument("--provider", choices=("auto", "agy", "copilot"), default=None, help="Model CLI backend (default: auto)")
+    p.add_argument("--shell", choices=("auto", "bash", "pwsh", "powershell"), default=None, help="Shell executor (default: auto)")
+    p.add_argument("--model", default=None, help="Override model slug (default: inherit provider default)")
+    p.add_argument(
+        "--reasoning-effort",
+        choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+        default=None,
+        help="Optional reasoning effort level (Copilot CLI)",
+    )
     p.add_argument("--workdir", default=None, help="Target working directory for shell commands (default: cwd)")
     p.add_argument("--max-turns", type=int, default=None, help="Max loop turns for this run")
     p.add_argument("--home", default=None, help="Override $BTR_HOME (default: ~/.btr)")
     p.add_argument("--json", action="store_true", help="In -p mode, emit a JSON result envelope on stdout")
     p.add_argument("--no-thinking", action="store_true", help="Hide reasoning summaries on stderr")
-    p.add_argument("--no-cleanup", action="store_true", help="Keep ephemeral btr-bare AGY conversations on exit")
+    p.add_argument("--no-cleanup", action="store_true", help="Keep ephemeral btr-bare backend sessions on exit")
     p.add_argument("--quiet", action="store_true", help="Suppress progress diagnostics on stderr")
     p.add_argument("--version", action="version", version=f"btr {__version__}")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     args_list = list(sys.argv[1:] if argv is None else argv)
 
     # Dispatch subcommands first so their own flags aren't intercepted by root options.
@@ -576,9 +640,12 @@ def main(argv: list[str] | None = None) -> int:
         workdir=agent_workdir,
         session_id=session_id,
         home=home,
+        provider_name=args.provider,
+        shell_name=args.shell,
         model=args.model,
+        reasoning_effort=args.reasoning_effort,
         max_turns=args.max_turns,
-        cleanup_agy_sessions=cleanup_override,
+        cleanup_sessions=cleanup_override,
     )
     if args.no_thinking:
         agent.cfg["show_thinking"] = False
@@ -598,13 +665,15 @@ def main(argv: list[str] | None = None) -> int:
             print("\n[btr] interrupted.", file=sys.stderr)
             return 130
         finally:
-            agent.close(cleanup=bool(agent.cfg.get("cleanup_agy_sessions", True)))
+            agent.close(cleanup=bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True))))
 
         if args.json:
             envelope = {
                 "session_id": agent.session_id,
                 "status": status,
                 "response": reply,
+                "provider": agent.provider.name,
+                "shell": agent.shell.shell_name,
                 "model": agent.meta.get("model") or "",
                 "turns": agent.meta["turn"],
                 "tool_calls": agent.meta["tool_calls"],

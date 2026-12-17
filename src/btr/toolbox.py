@@ -78,6 +78,15 @@ def parse_tool_md(path: Path) -> tuple[dict[str, Any], str]:
 
 
 def _find_executable(tool_dir: Path, name: str) -> Path | None:
+    if os.name == "nt":
+        exts = (".cmd", ".bat", ".exe", ".ps1", "")
+        candidates = [tool_dir / f"{name}{ext}" for ext in exts] + [
+            tool_dir / "bin" / f"{name}{ext}" for ext in exts
+        ]
+        for c in candidates:
+            if c.is_file():
+                return c.resolve()
+        return None
     candidates = [
         tool_dir / name,
         tool_dir / "bin" / name,

@@ -13,7 +13,16 @@ from typing import Any
 
 from ..config import btr_home, write_json_atomic
 from ..transcript import serialize_items
-from .base import Provider, ProviderError, ToolCall, TurnResult, Usage
+from .base import (
+    Provider,
+    ProviderError,
+    ToolCall,
+    TurnResult,
+    Usage,
+    extract_action_dict,
+    parse_action_dict,
+    render_prompt,
+)
 
 BARE_AGENT_NAME = "btr-bare"
 
@@ -54,19 +63,23 @@ ACTION_JSON_SCHEMA: dict[str, Any] = {
 }
 
 
-def load_prompt_template() -> str:
-    prompt_file = Path(__file__).resolve().parents[1] / "prompt.md"
-    return prompt_file.read_text(encoding="utf-8").strip()
+def load_prompt_template(shell_name: str = "bash -lc") -> str:
+    return render_prompt(shell_name=shell_name, response_mode="agy_finish_tool")
 
 
-def ensure_agy_runtime(home: Path | None = None, prompt_text: str | None = None) -> tuple[Path, Path, Path]:
+def ensure_agy_runtime(
+    home: Path | None = None,
+    prompt_text: str | None = None,
+    *,
+    shell_name: str = "bash -lc",
+) -> tuple[Path, Path, Path]:
     """Ensure `~/.btr/agy-runtime` has an up-to-date `btr-bare.md` agent and `action_schema.json`."""
     root = btr_home(home)
     runtime_dir = root / "agy-runtime"
     agent_dir = runtime_dir / ".agents" / "agents"
     agent_dir.mkdir(parents=True, exist_ok=True)
 
-    body = (prompt_text if prompt_text is not None else load_prompt_template()).strip()
+    body = (prompt_text if prompt_text is not None else load_prompt_template(shell_name=shell_name)).strip()
     agent_md = (
         "---\n"
         f"name: {BARE_AGENT_NAME}\n"
@@ -136,44 +149,10 @@ def _parse_action_payload(result_obj: dict[str, Any]) -> tuple[str, list[ToolCal
     structured = result_obj.get("structured_output")
     if not isinstance(structured, dict):
         raw_resp = str(result_obj.get("response") or "").strip()
-        if raw_resp.startswith("{"):
-            try:
-                parsed = json.loads(raw_resp)
-                if isinstance(parsed, dict):
-                    structured = parsed
-            except ValueError:
-                structured = None
+        structured = extract_action_dict(raw_resp)
         if not isinstance(structured, dict):
             return raw_resp, []
-
-    message = str(structured.get("message") or "")
-    raw_calls = structured.get("tool_calls") or []
-    calls: list[ToolCall] = []
-    if isinstance(raw_calls, list):
-        for tc in raw_calls:
-            if not isinstance(tc, dict):
-                continue
-            cmd = str(tc.get("command") or "").strip()
-            if not cmd:
-                continue
-            desc = str(tc.get("description") or cmd[:80]).strip()
-            raw_t = tc.get("timeout_s")
-            timeout_s: int | None = None
-            if raw_t is not None:
-                try:
-                    timeout_s = int(float(raw_t))
-                except (TypeError, ValueError):
-                    timeout_s = None
-            calls.append(
-                ToolCall(
-                    id=f"c_{uuid.uuid4().hex[:8]}",
-                    name="shell",
-                    command=cmd,
-                    description=desc,
-                    timeout_s=timeout_s,
-                )
-            )
-    return message, calls
+    return parse_action_dict(structured)
 
 
 class AgyProvider(Provider):
@@ -189,14 +168,18 @@ class AgyProvider(Provider):
         cleanup_sessions: bool = True,
         agy_bin: str | None = None,
         prompt_text: str | None = None,
+        shell_name: str = "bash -lc",
     ) -> None:
         self.home = btr_home(home)
         self.model = model
         self.cleanup_sessions = cleanup_sessions
         self.agy_bin = agy_bin or shutil.which("agy") or "agy"
         self.prompt_text = prompt_text
+        self.shell_name = shell_name
 
-        self.runtime_dir, self.agent_path, self.schema_path = ensure_agy_runtime(self.home, self.prompt_text)
+        self.runtime_dir, self.agent_path, self.schema_path = ensure_agy_runtime(
+            self.home, self.prompt_text, shell_name=self.shell_name
+        )
 
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -209,7 +192,9 @@ class AgyProvider(Provider):
 
     def _start_proc(self) -> subprocess.Popen[str]:
         self.close()
-        self.runtime_dir, self.agent_path, self.schema_path = ensure_agy_runtime(self.home, self.prompt_text)
+        self.runtime_dir, self.agent_path, self.schema_path = ensure_agy_runtime(
+            self.home, self.prompt_text, shell_name=self.shell_name
+        )
         settings_json = json.dumps({"trustedWorkspaces": [str(self.runtime_dir)]})
         cmd = [
             self.agy_bin,

@@ -38,6 +38,29 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+def _enable_windows_vt(stream: TextIO) -> bool:
+    """Enable ANSI Virtual Terminal Processing on Windows consoles via stdlib ctypes."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        handle_id = -12 if stream is sys.stderr else -11  # STD_ERROR_HANDLE / STD_OUTPUT_HANDLE
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(handle_id)
+        if handle in (0, -1):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        vt_flag = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if mode.value & vt_flag:
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | vt_flag))
+    except Exception:
+        return False
+
+
 def supports_color(stream: TextIO | None = None) -> bool:
     """Return True when ANSI styling is appropriate for *stream*."""
     if os.environ.get("NO_COLOR"):
@@ -46,7 +69,14 @@ def supports_color(stream: TextIO | None = None) -> bool:
         return False
     target = stream if stream is not None else sys.stdout
     isatty = getattr(target, "isatty", None)
-    return bool(isatty and isatty())
+    if not (isatty and isatty()):
+        return False
+    if os.name == "nt":
+        if os.environ.get("WT_SESSION") or os.environ.get("ANSICON") or os.environ.get("TERM_PROGRAM"):
+            _enable_windows_vt(target)
+            return True
+        return _enable_windows_vt(target)
+    return True
 
 
 def _term_width(explicit: int | None = None) -> int:
@@ -68,6 +98,8 @@ def render_banner(
     *,
     session_id: str,
     title: str = "",
+    provider: str = "",
+    shell: str = "",
     model: str = "",
     workdir: str = "",
     memory_sessions: int = 0,
@@ -83,7 +115,8 @@ def render_banner(
     header_label = f" btr {__version__} "
     rule_len = max(6, w - len(header_label) - 5)
 
-    model_label = model or "agy default"
+    default_model_label = f"{provider} default" if provider else "default"
+    model_label = model or default_model_label
     think_label = "on" if show_thinking else "off"
     state_tag = "resumed" if resumed else "new"
     title_part = f"  ({title})" if title else ""
@@ -102,15 +135,32 @@ def render_banner(
     ]
     if parent_id:
         lines.append(rail + _style("forked  : ", DIM, color=color) + _style(f"from {parent_id}", MAGENTA, color=color))
-    lines.append(
-        rail
-        + _style("model   : ", DIM, color=color)
-        + _style(model_label, color=color)
-        + _style("  ·  thinking: ", DIM, color=color)
-        + _style(think_label, GREEN if show_thinking else DIM, color=color)
-        + _style("  ·  memory: ", DIM, color=color)
-        + _style(mem_part, color=color)
-    )
+    if provider or shell:
+        backend_bits = [b for b in (provider, shell) if b]
+        lines.append(
+            rail
+            + _style("backend : ", DIM, color=color)
+            + _style(" · ".join(backend_bits), CYAN, color=color)
+            + _style("  ·  model: ", DIM, color=color)
+            + _style(model_label, color=color)
+        )
+        lines.append(
+            rail
+            + _style("thinking: ", DIM, color=color)
+            + _style(think_label, GREEN if show_thinking else DIM, color=color)
+            + _style("  ·  memory: ", DIM, color=color)
+            + _style(mem_part, color=color)
+        )
+    else:
+        lines.append(
+            rail
+            + _style("model   : ", DIM, color=color)
+            + _style(model_label, color=color)
+            + _style("  ·  thinking: ", DIM, color=color)
+            + _style(think_label, GREEN if show_thinking else DIM, color=color)
+            + _style("  ·  memory: ", DIM, color=color)
+            + _style(mem_part, color=color)
+        )
     lines.append(rail + _style("workdir : ", DIM, color=color) + workdir)
     cmds = "/resume  /rewind  /fork  /rename  /thinking  /context  /model  /new  /quit"
     lines.append(_style(" ╰─ ", DIM, color=color) + _style(cmds, DIM, color=color))

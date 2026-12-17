@@ -69,7 +69,7 @@ def _load_summary_metadata(app_data_dir: Path) -> dict[str, dict[str, Any]]:
         return {}
     meta: dict[str, dict[str, Any]] = {}
     try:
-        conn = sqlite3.connect(f"file:{quote(str(db_path.resolve()))}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -95,9 +95,10 @@ def _known_btr_wrapper_ids(store: MemoryStore) -> set[str]:
     for r in rows:
         try:
             data = json.loads(r["meta_json"] or "{}")
-            for cid in data.get("agy_conversation_ids") or []:
-                if cid:
-                    ids.add(str(cid))
+            for key in ("agy_conversation_ids", "provider_session_ids"):
+                for cid in data.get(key) or []:
+                    if cid:
+                        ids.add(str(cid))
         except ValueError:
             pass
     return ids
