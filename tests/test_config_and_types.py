@@ -56,7 +56,7 @@ class _RecordingProvider(Provider):
         self.turns = list(turns or [])
         self.calls: list[list[object]] = []
 
-    def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
+    async def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
         self.calls.append(list(items))
         if self.turns:
             return self.turns.pop(0)

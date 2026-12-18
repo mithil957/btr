@@ -1,6 +1,7 @@
-"""Cross-platform shell execution interface with POSIX bash and PowerShell implementations."""
+"""Async cross-platform shell execution with POSIX bash and PowerShell implementations."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import fnmatch
@@ -9,10 +10,8 @@ import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 import uuid
-from collections.abc import Callable
 from pathlib import Path
 
 from .toolbox import tool_bin_dirs
@@ -161,41 +160,73 @@ def _failed_launch_result(
     )
 
 
-def _wait_with_timeout(
-    proc: subprocess.Popen[bytes],
+def _kill_proc_now(proc: asyncio.subprocess.Process) -> None:
+    """Best-effort synchronous process-group / process termination."""
+    if proc.returncode is not None:
+        return
+    if sys.platform != "win32":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
+async def _kill_process_tree_async(proc: asyncio.subprocess.Process) -> int:
+    """Terminate *proc* (and its entire process group/tree) asynchronously and reap it."""
+    if proc.returncode is not None:
+        return proc.returncode
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError, TimeoutError):
+            tk = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/T",
+                "/F",
+                "/PID",
+                str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL,
+            )
+            async with asyncio.timeout(5):
+                await tk.wait()
+        with contextlib.suppress(ProcessLookupError, OSError):
+            if proc.returncode is None:
+                proc.kill()
+    else:
+        _kill_proc_now(proc)
+    with contextlib.suppress(OSError):
+        return await proc.wait()
+    return proc.returncode if proc.returncode is not None else -1
+
+
+async def _wait_proc_with_timeout(
+    proc: asyncio.subprocess.Process,
     *,
-    t0: float,
     timeout_s: int,
-    cancel_event: threading.Event | None,
-    kill_fn: Callable[[subprocess.Popen[bytes]], None],
 ) -> tuple[int, bool]:
-    deadline = t0 + max(1, int(timeout_s))
+    """Wait for *proc* with `asyncio.timeout`; kills process tree cleanly on timeout or cancellation."""
     try:
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                kill_fn(proc)
-                proc.wait()
-                raise KeyboardInterrupt("cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                kill_fn(proc)
-                rc = proc.wait()
-                return rc, True
-            try:
-                rc = proc.wait(timeout=min(remaining, 0.2))
-                return rc, False
-            except subprocess.TimeoutExpired:
-                continue
-    except KeyboardInterrupt:
-        kill_fn(proc)
-        proc.wait()
+        async with asyncio.timeout(max(1, int(timeout_s))):
+            rc = await proc.wait()
+            return rc, False
+    except TimeoutError:
+        rc = await _kill_process_tree_async(proc)
+        return rc, True
+    except asyncio.CancelledError:
+        await _kill_process_tree_async(proc)
         raise
 
 
 class ShellExecutor:
-    """Base shell executor providing pass-through path mapping and default hooks."""
+    """Base async shell executor providing pass-through path mapping and default hooks."""
 
     shell_name: str = "shell"
+
+    def __init__(self) -> None:
+        self._active_proc: asyncio.subprocess.Process | None = None
 
     def validate(self) -> None:
         """Validate that the configured shell backend is available before starting turns."""
@@ -221,7 +252,7 @@ class ShellExecutor:
             memory_db=self.map_path(memory_db),
         )
 
-    def run(
+    async def run(
         self,
         command: str,
         *,
@@ -230,14 +261,13 @@ class ShellExecutor:
         out_file: Path,
         env: dict[str, str],
         max_chars: int = 40_000,
-        cancel_event: threading.Event | None = None,
-        on_proc: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     ) -> ShellResult:
         raise NotImplementedError
 
-    def kill_proc(self, proc: subprocess.Popen[bytes]) -> None:
-        with contextlib.suppress(OSError):
-            proc.kill()
+    def cancel(self) -> None:
+        proc = self._active_proc
+        if proc is not None:
+            _kill_proc_now(proc)
 
 
 class PosixBashExecutor(ShellExecutor):
@@ -246,6 +276,7 @@ class PosixBashExecutor(ShellExecutor):
     shell_name = "bash -c"
 
     def __init__(self, bash_path: str | None = None) -> None:
+        super().__init__()
         self.bash_path = bash_path or shutil.which("bash") or shutil.which("sh") or "/bin/bash"
         base = Path(self.bash_path).name.lower()
         self.shell_name = "sh -c" if base == "sh" else "bash -c"
@@ -256,18 +287,7 @@ class PosixBashExecutor(ShellExecutor):
                 f"POSIX shell executable not found or not executable: {self.bash_path!r}"
             )
 
-    @staticmethod
-    def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError, AttributeError):
-            with contextlib.suppress(OSError):
-                proc.kill()
-
-    def kill_proc(self, proc: subprocess.Popen[bytes]) -> None:
-        self._kill_group(proc)
-
-    def run(
+    async def run(
         self,
         command: str,
         *,
@@ -276,8 +296,6 @@ class PosixBashExecutor(ShellExecutor):
         out_file: Path,
         env: dict[str, str],
         max_chars: int = 40_000,
-        cancel_event: threading.Event | None = None,
-        on_proc: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     ) -> ShellResult:
         cwd.mkdir(parents=True, exist_ok=True)
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -290,28 +308,23 @@ class PosixBashExecutor(ShellExecutor):
                 f.write(prefix.encode("utf-8", errors="replace"))
                 f.flush()
 
-                proc = subprocess.Popen(
-                    [self.bash_path, "-c", command],
+                proc = await asyncio.create_subprocess_exec(
+                    self.bash_path,
+                    "-c",
+                    command,
                     cwd=str(cwd),
                     stdout=f,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.STDOUT,
+                    stdin=asyncio.subprocess.DEVNULL,
                     start_new_session=True,
                     env=env,
                 )
-                if on_proc:
-                    on_proc(proc)
+                self._active_proc = proc
                 try:
-                    rc, killed = _wait_with_timeout(
-                        proc,
-                        t0=t0,
-                        timeout_s=timeout_s,
-                        cancel_event=cancel_event,
-                        kill_fn=self._kill_group,
-                    )
+                    rc, killed = await _wait_proc_with_timeout(proc, timeout_s=timeout_s)
                 finally:
-                    if on_proc:
-                        on_proc(None)
+                    if self._active_proc is proc:
+                        self._active_proc = None
         except OSError as exc:
             return _failed_launch_result(
                 out_file=out_file,
@@ -340,6 +353,7 @@ class PowerShellExecutor(ShellExecutor):
     shell_name = "pwsh"
 
     def __init__(self, pwsh_path: str | None = None) -> None:
+        super().__init__()
         resolved = pwsh_path or shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
         self.pwsh_path = resolved
         base = Path(resolved).stem.lower()
@@ -351,29 +365,6 @@ class PowerShellExecutor(ShellExecutor):
                 f"PowerShell executable not found: {self.pwsh_path!r}. "
                 "Install PowerShell (`pwsh`) or select another shell with `--shell`."
             )
-
-    @staticmethod
-    def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
-        if os.name == "nt":
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except OSError:
-                pass
-        else:
-            PosixBashExecutor._kill_group(proc)
-
-    def kill_proc(self, proc: subprocess.Popen[bytes]) -> None:
-        self._kill_tree(proc)
 
     @staticmethod
     def _wrap_script(command: str) -> str:
@@ -391,7 +382,7 @@ class PowerShellExecutor(ShellExecutor):
             "}\n"
         )
 
-    def run(
+    async def run(
         self,
         command: str,
         *,
@@ -400,8 +391,6 @@ class PowerShellExecutor(ShellExecutor):
         out_file: Path,
         env: dict[str, str],
         max_chars: int = 40_000,
-        cancel_event: threading.Event | None = None,
-        on_proc: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     ) -> ShellResult:
         cwd.mkdir(parents=True, exist_ok=True)
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -444,38 +433,31 @@ class PowerShellExecutor(ShellExecutor):
 
                 if sys.platform == "win32":
                     creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-                    proc = subprocess.Popen(
-                        cmd,
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
                         cwd=str(cwd),
                         stdout=f,
-                        stderr=subprocess.STDOUT,
-                        stdin=subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.STDOUT,
+                        stdin=asyncio.subprocess.DEVNULL,
                         env=env,
                         creationflags=creationflags,
                     )
                 else:
-                    proc = subprocess.Popen(
-                        cmd,
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
                         cwd=str(cwd),
                         stdout=f,
-                        stderr=subprocess.STDOUT,
-                        stdin=subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.STDOUT,
+                        stdin=asyncio.subprocess.DEVNULL,
                         env=env,
                         start_new_session=True,
                     )
-                if on_proc:
-                    on_proc(proc)
+                self._active_proc = proc
                 try:
-                    rc, killed = _wait_with_timeout(
-                        proc,
-                        t0=t0,
-                        timeout_s=timeout_s,
-                        cancel_event=cancel_event,
-                        kill_fn=self._kill_tree,
-                    )
+                    rc, killed = await _wait_proc_with_timeout(proc, timeout_s=timeout_s)
                 finally:
-                    if on_proc:
-                        on_proc(None)
+                    if self._active_proc is proc:
+                        self._active_proc = None
         except OSError as exc:
             return _failed_launch_result(
                 out_file=out_file,

@@ -1,6 +1,7 @@
 """Opt-in live end-to-end smoke test against GitHub Copilot CLI (`BTR_LIVE_COPILOT=1`)."""
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
 import tempfile
@@ -40,7 +41,7 @@ class TestCopilotLive(unittest.TestCase):
                 )
             finally:
                 agent.close(cleanup=True)
-                provider.cleanup()
+                asyncio.run(provider.cleanup())
 
             self.assertEqual(status, "done", msg=reply)
             self.assertIn("COPILOT_CANARY_4042", reply)

@@ -22,7 +22,7 @@ class MockProvider(Provider):
         self.calls: list[dict[str, Any]] = []
         self.synced_len = 0
 
-    def step(
+    async def step(
         self,
         items: Sequence[TranscriptItem | dict[str, Any]],
         *,

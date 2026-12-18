@@ -1,6 +1,7 @@
-"""Tests for POSIX bash & PowerShell executors, spillover truncation, timeouts, and toolbox PATH wiring."""
+"""Tests for async POSIX bash & PowerShell executors, spillover truncation, timeouts, cancellation, and toolbox PATH wiring."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import os
@@ -19,18 +20,18 @@ from btr.providers.base import Provider, TurnResult, Usage
 from btr.shell import (
     PosixBashExecutor,
     PowerShellExecutor,
-    ShellContextPaths,
     ShellNotFoundError,
     build_shell_env,
     default_shell_executor,
     truncate_middle,
 )
+from btr.types import ShellContextPaths
 
 
 class _DummyProvider(Provider):
     name = "dummy"
 
-    def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
+    async def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
         return TurnResult(text="ok", tool_calls=[], usage=Usage())
 
 
@@ -77,11 +78,9 @@ class TestShellHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             default_shell_executor("fish")
 
-        # Missing shell fails fast at resolution time.
         with mock.patch("btr.shell.shutil.which", return_value=None), self.assertRaises(ShellNotFoundError):
             default_shell_executor("pwsh")
 
-        # Available pwsh binary passes validation.
         with tempfile.TemporaryDirectory() as tmp:
             fake_pwsh = Path(tmp) / ("pwsh.exe" if os.name == "nt" else "pwsh")
             fake_pwsh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -111,13 +110,13 @@ class TestShellHelpers(unittest.TestCase):
             env = dict(os.environ)
 
             bad_bash = PosixBashExecutor("/nonexistent/btr_missing_bash")
-            res_b = bad_bash.run("echo hi", cwd=root, timeout_s=5, out_file=root / "b.txt", env=env)
+            res_b = asyncio.run(bad_bash.run("echo hi", cwd=root, timeout_s=5, out_file=root / "b.txt", env=env))
             self.assertEqual(res_b.exit_code, -1)
             self.assertFalse(res_b.killed)
             self.assertIn("[exit -1,", res_b.shown_output)
 
             bad_pwsh = PowerShellExecutor("/nonexistent/btr_missing_pwsh")
-            res_p = bad_pwsh.run("Write-Output hi", cwd=root, timeout_s=5, out_file=root / "p.txt", env=env)
+            res_p = asyncio.run(bad_pwsh.run("Write-Output hi", cwd=root, timeout_s=5, out_file=root / "p.txt", env=env))
             self.assertEqual(res_p.exit_code, -1)
             self.assertFalse(res_p.killed)
             self.assertIn("[exit -1,", res_p.shown_output)
@@ -182,13 +181,15 @@ class TestPosixBashShell(unittest.TestCase):
     def test_basic_execution_and_truncation(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "out1.txt"
-        res = self.sh.run(
-            f'"{sys.executable}" -c \'print("A" * 500 + "B" * 500)\'',
-            cwd=self.workdir,
-            timeout_s=10,
-            out_file=out,
-            env=env,
-            max_chars=200,
+        res = asyncio.run(
+            self.sh.run(
+                f'"{sys.executable}" -c \'print("A" * 500 + "B" * 500)\'',
+                cwd=self.workdir,
+                timeout_s=10,
+                out_file=out,
+                env=env,
+                max_chars=200,
+            )
         )
         self.assertEqual(res.exit_code, 0)
         self.assertFalse(res.killed)
@@ -200,14 +201,16 @@ class TestPosixBashShell(unittest.TestCase):
     def test_non_login_shell_has_low_overhead(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "out_fast.txt"
-        res = self.sh.run("true", cwd=self.workdir, timeout_s=5, out_file=out, env=env)
+        res = asyncio.run(self.sh.run("true", cwd=self.workdir, timeout_s=5, out_file=out, env=env))
         self.assertEqual(res.exit_code, 0)
         self.assertLess(res.duration_s, 0.25, f"expected fast non-login bash -c, took {res.duration_s:.3f}s")
 
     def test_crlf_command_does_not_leak_prefix(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "out_crlf.txt"
-        res = self.sh.run("echo alpha # crlf\r\necho beta", cwd=self.workdir, timeout_s=5, out_file=out, env=env)
+        res = asyncio.run(
+            self.sh.run("echo alpha # crlf\r\necho beta", cwd=self.workdir, timeout_s=5, out_file=out, env=env)
+        )
         self.assertEqual(res.exit_code, 0, msg=res.shown_output)
         self.assertNotIn("$ echo", res.shown_output)
         self.assertNotIn("$ echo", res.full_text)
@@ -216,9 +219,23 @@ class TestPosixBashShell(unittest.TestCase):
     def test_timeout_kills_process_group(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "out_timeout.txt"
-        res = self.sh.run("sleep 30", cwd=self.workdir, timeout_s=1, out_file=out, env=env)
+        res = asyncio.run(self.sh.run("sleep 30", cwd=self.workdir, timeout_s=1, out_file=out, env=env))
         self.assertTrue(res.killed)
         self.assertIn("[killed after 1s timeout]", res.shown_output)
+
+    def test_async_cancellation_kills_process_group_cleanly(self) -> None:
+        env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
+        out = self.sess_dir / "out_cancel.txt"
+
+        async def _scenario() -> None:
+            task = asyncio.create_task(self.sh.run("sleep 30", cwd=self.workdir, timeout_s=30, out_file=out, env=env))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertIsNone(self.sh._active_proc)
+
+        asyncio.run(_scenario())
 
     def test_toolbox_and_mem_available_on_path(self) -> None:
         with MemoryStore(self.db_path) as store:
@@ -227,12 +244,14 @@ class TestPosixBashShell(unittest.TestCase):
 
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "out_tools.txt"
-        res = self.sh.run(
-            "toolbox list && mem search unique_canary_token_991",
-            cwd=self.workdir,
-            timeout_s=15,
-            out_file=out,
-            env=env,
+        res = asyncio.run(
+            self.sh.run(
+                "toolbox list && mem search unique_canary_token_991",
+                cwd=self.workdir,
+                timeout_s=15,
+                out_file=out,
+                env=env,
+            )
         )
         self.assertEqual(res.exit_code, 0, msg=res.shown_output)
         self.assertIn("mem:", res.shown_output)
@@ -259,13 +278,15 @@ class TestPowerShell(unittest.TestCase):
     def test_basic_execution_truncation_and_exit_codes(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "pwsh_out1.txt"
-        res = self.sh.run(
-            'Write-Output (("A" * 500) + ("B" * 500))',
-            cwd=self.workdir,
-            timeout_s=15,
-            out_file=out,
-            env=env,
-            max_chars=200,
+        res = asyncio.run(
+            self.sh.run(
+                'Write-Output (("A" * 500) + ("B" * 500))',
+                cwd=self.workdir,
+                timeout_s=15,
+                out_file=out,
+                env=env,
+                max_chars=200,
+            )
         )
         self.assertEqual(res.exit_code, 0, msg=res.shown_output)
         self.assertFalse(res.killed)
@@ -273,19 +294,21 @@ class TestPowerShell(unittest.TestCase):
         self.assertGreaterEqual(res.full_chars, 1000)
 
         out_err = self.sess_dir / "pwsh_err.txt"
-        res_err = self.sh.run(
-            '& $env:BTR_PYTHON -c "import sys; sys.exit(7)"',
-            cwd=self.workdir,
-            timeout_s=15,
-            out_file=out_err,
-            env=env,
+        res_err = asyncio.run(
+            self.sh.run(
+                '& $env:BTR_PYTHON -c "import sys; sys.exit(7)"',
+                cwd=self.workdir,
+                timeout_s=15,
+                out_file=out_err,
+                env=env,
+            )
         )
         self.assertEqual(res_err.exit_code, 7, msg=res_err.shown_output)
 
     def test_timeout_kills_powershell_tree(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "pwsh_timeout.txt"
-        res = self.sh.run("Start-Sleep -Seconds 30", cwd=self.workdir, timeout_s=1, out_file=out, env=env)
+        res = asyncio.run(self.sh.run("Start-Sleep -Seconds 30", cwd=self.workdir, timeout_s=1, out_file=out, env=env))
         self.assertTrue(res.killed)
         self.assertIn("[killed after 1s timeout]", res.shown_output)
 
@@ -296,12 +319,14 @@ class TestPowerShell(unittest.TestCase):
 
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
         out = self.sess_dir / "pwsh_tools.txt"
-        res = self.sh.run(
-            "toolbox list; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; mem search pwsh_canary_token_552",
-            cwd=self.workdir,
-            timeout_s=20,
-            out_file=out,
-            env=env,
+        res = asyncio.run(
+            self.sh.run(
+                "toolbox list; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; mem search pwsh_canary_token_552",
+                cwd=self.workdir,
+                timeout_s=20,
+                out_file=out,
+                env=env,
+            )
         )
         self.assertEqual(res.exit_code, 0, msg=res.shown_output)
         self.assertIn("mem:", res.shown_output)

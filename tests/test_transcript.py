@@ -41,7 +41,7 @@ class _ScriptedOutcomeProvider(Provider):
         self.outcomes = list(outcomes)
         self.calls: list[dict[str, Any]] = []
 
-    def step(
+    async def step(
         self,
         items: Sequence[TranscriptItem | dict[str, Any]],
         *,

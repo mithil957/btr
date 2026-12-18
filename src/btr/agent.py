@@ -1,12 +1,11 @@
 """Core FreeHand-style ReAct loop with editable transcript, meter, and lossless SQLite logging."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
 import shutil
-import subprocess
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -162,6 +161,7 @@ class Agent:
                         model=self.cfg.model,
                         cleanup_sessions=self.cfg.cleanup_sessions,
                         shell_name=self.shell.shell_name,
+                        timeout_s=self.cfg.provider_timeout_s,
                     )
                 self._owns_provider = True
 
@@ -191,12 +191,17 @@ class Agent:
             "provider_session_ids": [],
         }
 
-        self._cancel = threading.Event()
-        self._active_proc: subprocess.Popen[bytes] | None = None
-        self._proc_lock = threading.Lock()
+        self._runner: asyncio.Runner | None = None
         self._need_reset = True
         self._started = False
         self._closed = False
+
+    def _run_sync[T](self, coro: Any) -> T:
+        """Drive async provider/shell coroutines on a single persistent `asyncio.Runner` loop."""
+        if self._runner is None:
+            self._runner = asyncio.Runner()
+            self._runner.__enter__()
+        return self._runner.run(coro)
 
     def _emit(self, kind: str, **data: Any) -> None:
         if self.observer:
@@ -349,7 +354,7 @@ class Agent:
             raise ValueError(f"turn number must be between 1 and {len(turns)}")
         item_idx, _ = turns[turn_number_1based - 1]
         info = self.transcript.rewind_to(item_idx)
-        self.provider.close()
+        self._run_sync(self.provider.close())
         self._need_reset = True
         self._record_event(
             "rewind",
@@ -505,28 +510,21 @@ class Agent:
             bytes_after=edit.bytes_after,
         )
 
-    def _set_active_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
-        with self._proc_lock:
-            self._active_proc = proc
-
     def cancel(self) -> None:
-        self._cancel.set()
         self.provider.cancel()
-        with self._proc_lock:
-            proc = self._active_proc
-        if proc is not None:
-            self.shell.kill_proc(proc)
+        self.shell.cancel()
 
     def switch_model(self, model: str | None) -> None:
         self.cfg = self.cfg.with_overrides(model=model)
         self.meta["model"] = self.cfg.model or ""
         self.provider.set_model(self.cfg.model)
+        self._run_sync(self.provider.close())
         self._need_reset = True
         self._save_meta()
 
-    def _call_provider_with_recovery(self) -> TurnResult:
+    async def _call_provider_with_recovery(self) -> TurnResult:
         try:
-            res = self.provider.step(
+            res = await self.provider.step(
                 self.transcript.items,
                 session_header=self.session_header(),
                 reset=self._need_reset,
@@ -538,7 +536,7 @@ class Agent:
             # Retry transient failures once without discarding a valid pending transcript edit.
             self._log_file(f"transient provider error ({exc}); retrying without discarding transcript edit")
             self._need_reset = True
-            res = self.provider.step(
+            res = await self.provider.step(
                 self.transcript.items,
                 session_header=self.session_header(),
                 reset=True,
@@ -557,7 +555,7 @@ class Agent:
                 self._record_event("harness_note", role="harness", content=note, payload={"rollback": True})
                 self._emit("transcript_rollback", error=str(exc))
                 self._need_reset = True
-                res = self.provider.step(
+                res = await self.provider.step(
                     self.transcript.items,
                     session_header=self.session_header(),
                     reset=True,
@@ -612,10 +610,13 @@ class Agent:
             )
 
     def submit(self, user_text: str) -> tuple[str, str]:
-        """Submit a user message and run the ReAct loop until final reply or stop condition."""
+        """Submit a user message synchronously on the session's persistent `asyncio.Runner`."""
+        return self._run_sync(self.submit_async(user_text))
+
+    async def submit_async(self, user_text: str) -> tuple[str, str]:
+        """Submit a user message asynchronously and run the ReAct loop until final reply or stop condition."""
         if not self._started:
             self.start()
-        self._cancel.clear()
 
         final_status: str | None = None
         try:
@@ -637,11 +638,11 @@ class Agent:
             self.transcript.save()
             self._save_meta()
 
-            status, reply = self._run_turn_loop()
+            status, reply = await self._run_turn_loop()
             final_status = SessionStatus.IDLE.value if status == "done" else status
             return status, reply
-        except KeyboardInterrupt:
-            self._handle_interrupt()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            await self._handle_interrupt()
             final_status = SessionStatus.INTERRUPTED.value
             raise
         except ProviderError as exc:
@@ -658,19 +659,18 @@ class Agent:
                 self.meta["status"] = final_status or SessionStatus.ERROR.value
                 self._save_meta()
 
-    def _handle_interrupt(self) -> None:
+    async def _handle_interrupt(self) -> None:
         repaired = self.transcript.repair_open_calls("[interrupted by the user before this finished]")
         note = "[btr] the user interrupted your previous turn."
         self.transcript.append_harness_note(note)
         self._record_event("harness_note", role="harness", content=note, payload={"interrupted_calls": repaired})
         self.meta["status"] = SessionStatus.INTERRUPTED.value
-        self.provider.close()
+        await self.provider.close()
         self._need_reset = True
         self.transcript.save()
         self._save_meta()
-        self._cancel.clear()
 
-    def _run_turn_loop(self) -> tuple[str, str]:
+    async def _run_turn_loop(self) -> tuple[str, str]:
         start_turn = int(self.meta["turn"])
         max_turns = self.cfg.max_turns
         empty_replies = 0
@@ -691,7 +691,7 @@ class Agent:
             turn_num = int(self.meta["turn"])
             self._emit("model_call", turn=turn_num, reset=self._need_reset)
 
-            res = self._call_provider_with_recovery()
+            res = await self._call_provider_with_recovery()
             self._record_usage(res)
 
             if not res.tool_calls and not res.text.strip():
@@ -743,15 +743,13 @@ class Agent:
                     self._emit("tool_end", index=k, call=tc.to_dict(), exit_code=-1, duration_s=0.0, output=shown)
                     continue
 
-                sr = self.shell.run(
+                sr = await self.shell.run(
                     tc.command,
                     cwd=self.workdir,
                     timeout_s=timeout_s,
                     out_file=out_file,
                     env=shell_env,
                     max_chars=self.cfg.tool_output_max_chars,
-                    cancel_event=self._cancel,
-                    on_proc=self._set_active_proc,
                 )
                 self.transcript.append_tool_result(
                     tc.id,
@@ -799,17 +797,33 @@ class Agent:
             if not res.tool_calls:
                 return "done", res.text
 
-    def close(self, *, cleanup: bool = True) -> None:
+    async def close_async(self, *, cleanup: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
         try:
             if self._owns_provider:
                 if cleanup:
-                    self.provider.cleanup()
+                    await self.provider.cleanup()
                 else:
-                    self.provider.close()
+                    await self.provider.close()
         finally:
+            self._stack.close()
+
+    def close(self, *, cleanup: bool = True) -> None:
+        if self._closed:
+            return
+        try:
+            if self._owns_provider:
+                if cleanup:
+                    self._run_sync(self.provider.cleanup())
+                else:
+                    self._run_sync(self.provider.close())
+        finally:
+            self._closed = True
+            runner, self._runner = self._runner, None
+            if runner is not None:
+                runner.__exit__(None, None, None)
             self._stack.close()
 
     def __enter__(self) -> Agent:

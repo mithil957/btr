@@ -25,7 +25,7 @@ class _ScriptedProvider(Provider):
         self.calls: list[dict[str, Any]] = []
         self.closed_count = 0
 
-    def step(
+    async def step(
         self,
         items: Sequence[TranscriptItem | dict[str, Any]],
         *,
@@ -42,7 +42,7 @@ class _ScriptedProvider(Provider):
             model="mock-frontier-1",
         )
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self.closed_count += 1
 
 

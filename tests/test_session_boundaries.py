@@ -31,7 +31,7 @@ class _SimpleProvider(Provider):
     def __init__(self, *, error: Exception | None = None) -> None:
         self.error = error
 
-    def step(
+    async def step(
         self,
         items: Sequence[TranscriptItem | dict[str, Any]],
         *,

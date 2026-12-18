@@ -1,8 +1,10 @@
-"""Provider interface, shared prompt rendering, and structured action payload helpers."""
+"""Provider interface, shared prompt rendering, typed errors, and hardened JSON action helpers."""
 from __future__ import annotations
 
+import hashlib
 import importlib.resources
 import json
+import math
 import re
 import uuid
 from collections.abc import Sequence
@@ -22,6 +24,7 @@ __all__ = [
     "extract_action_dict",
     "parse_action_dict",
     "render_prompt",
+    "runtime_subdir_key",
 ]
 
 
@@ -104,6 +107,13 @@ def classify_provider_error(
     return ProviderRequestError(detail)
 
 
+def runtime_subdir_key(shell_name: str, prompt_body: str) -> str:
+    """Derive a collision-free directory name from `(shell_name, prompt_body)` for concurrent isolation."""
+    slug = re.sub(r"[^a-z0-9]+", "-", shell_name.strip().lower()).strip("-") or "shell"
+    digest = hashlib.sha256(f"{shell_name}\0{prompt_body}".encode()).hexdigest()[:12]
+    return f"{slug}-{digest}"
+
+
 def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_finish_tool") -> str:
     """Render the minimal btr system prompt for the active shell and provider protocol."""
     template = importlib.resources.files("btr").joinpath("prompt.md").read_text(encoding="utf-8").strip()
@@ -125,7 +135,7 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
     if response_mode == "raw_json":
         response_instructions = (
             "Respond on every turn with ONLY a single raw JSON object (no markdown fences, no prose outside the JSON) "
-            "matching `{\"message\": \"...\", \"tool_calls\": [{\"command\": \"...\", \"description\": \"...\", \"timeout_s\": 120}]}` "
+            'matching `{"message": "...", "tool_calls": [{"command": "...", "description": "...", "timeout_s": 120}]}` '
             "(`timeout_s` is optional). Never invoke any built-in CLI tools; always emit shell commands inside `tool_calls`."
         )
     else:
@@ -134,42 +144,72 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
             "- Never call any other declared tool besides `finish`."
         )
 
-    return (
-        template.replace("{{RESPONSE_INSTRUCTIONS}}", response_instructions)
-        .replace("{{SHELL_INSTRUCTIONS}}", shell_instructions)
+    return template.replace("{{RESPONSE_INSTRUCTIONS}}", response_instructions).replace(
+        "{{SHELL_INSTRUCTIONS}}", shell_instructions
     )
 
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token!r}")
+
+
+def _loads_strict_json(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _is_action_dict(obj: Any, *, require_both: bool = False) -> bool:
+    """Return True only when *obj* matches btr's action schema (never plain non-action JSON)."""
+    if not isinstance(obj, dict):
+        return False
+    if "tool_calls" not in obj or not isinstance(obj["tool_calls"], list):
+        return False
+    if require_both and "message" not in obj:
+        return False
+    return not ("message" in obj and obj["message"] is not None and not isinstance(obj["message"], str))
+
+
+def _is_inline_code_wrapped(text: str, start: int, end: int) -> bool:
+    """Return True if the slice `text[start:end]` is immediately wrapped in inline backticks."""
+    before = start > 0 and text[start - 1] == "`"
+    after = end < len(text) and text[end] == "`"
+    return before and after
+
+
 def extract_action_dict(text: str) -> dict[str, Any] | None:
-    """Extract a JSON action object (`message` / `tool_calls`) from raw or fenced model output."""
+    """Extract a validated JSON action object (`message` / `tool_calls`) from raw or fenced model output.
+
+    Never swallows plain non-action JSON (`{"host": ...}`), never hijacks inline prose examples
+    (like `` `{"message": "hello"}` ``), and rejects `NaN`/`Infinity`.
+    """
     s = (text or "").strip()
     if not s:
         return None
 
-    # 1. Direct JSON parse.
+    # 1. Direct whole-string JSON parse.
     if s.startswith("{"):
         try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                return obj
+            obj = _loads_strict_json(s)
         except ValueError:
-            pass
+            obj = None
+        if _is_action_dict(obj):
+            return obj
 
-    # 2. Markdown ```json ... ``` fence.
+    # 2. Whole-string Markdown ```json ... ``` fence.
     fm = _CODE_FENCE_RE.match(s)
     if fm:
         try:
-            obj = json.loads(fm.group(1).strip())
-            if isinstance(obj, dict):
-                return obj
+            obj = _loads_strict_json(fm.group(1).strip())
         except ValueError:
-            pass
+            obj = None
+        if _is_action_dict(obj):
+            return obj
 
-    # 3. Scan for embedded JSON objects using JSONDecoder.raw_decode (prefer one with action keys).
-    dec = json.JSONDecoder()
+    # 3. Embedded standalone JSON action object (e.g. model added brief wrapper text around JSON).
+    # Require BOTH `message` (str) and `tool_calls` (list), and ignore inline-code snippets inside prose.
+    dec = json.JSONDecoder(parse_constant=_reject_json_constant)
     candidates: list[dict[str, Any]] = []
     idx = 0
     while True:
@@ -181,19 +221,36 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
         except ValueError:
             idx = pos + 1
             continue
-        if isinstance(obj, dict):
+        if _is_action_dict(obj, require_both=True) and not _is_inline_code_wrapped(s, pos, end):
             candidates.append(obj)
         idx = max(pos + 1, end)
 
-    for cand in reversed(candidates):
-        if "tool_calls" in cand or "message" in cand:
-            return cand
+    if candidates:
+        return candidates[-1]
+    return None
+
+
+def _parse_timeout_s(raw_t: Any) -> int | None:
+    """Parse an optional finite integer timeout, explicitly rejecting booleans and NaN/Infinity."""
+    if raw_t is None or isinstance(raw_t, bool):
+        return None
+    if isinstance(raw_t, int):
+        return raw_t
+    if isinstance(raw_t, float):
+        return int(raw_t) if math.isfinite(raw_t) else None
+    if isinstance(raw_t, str):
+        try:
+            parsed = float(raw_t.strip())
+        except ValueError:
+            return None
+        return int(parsed) if math.isfinite(parsed) else None
     return None
 
 
 def parse_action_dict(structured: dict[str, Any]) -> tuple[str, list[ToolCall]]:
     """Parse a validated action dictionary into `(message, tool_calls)`."""
-    message = str(structured.get("message") or "")
+    raw_msg = structured.get("message")
+    message = raw_msg if isinstance(raw_msg, str) else ("" if raw_msg is None else str(raw_msg))
     raw_calls = structured.get("tool_calls") or []
     calls: list[ToolCall] = []
     if isinstance(raw_calls, list):
@@ -204,13 +261,7 @@ def parse_action_dict(structured: dict[str, Any]) -> tuple[str, list[ToolCall]]:
             if not cmd:
                 continue
             desc = str(tc.get("description") or cmd[:80]).strip()
-            raw_t = tc.get("timeout_s")
-            timeout_s: int | None = None
-            if raw_t is not None:
-                try:
-                    timeout_s = int(float(raw_t))
-                except (TypeError, ValueError):
-                    timeout_s = None
+            timeout_s = _parse_timeout_s(tc.get("timeout_s"))
             calls.append(
                 ToolCall(
                     id=f"c_{uuid.uuid4().hex[:8]}",
@@ -224,34 +275,33 @@ def parse_action_dict(structured: dict[str, Any]) -> tuple[str, list[ToolCall]]:
 
 
 class Provider:
-    """Base implementation with default lifecycle no-ops satisfying `btr.protocols.Provider`."""
+    """Base async provider with default lifecycle no-ops satisfying `btr.protocols.Provider`."""
 
     name: str = "base"
     model: str | None = None
 
     def set_model(self, model: str | None) -> None:
-        """Update the active model slug and close any warm backend session."""
+        """Update the active model slug (caller resets backend session on next step)."""
         self.model = model
-        self.close()
 
     def mark_synced(self, item_count: int) -> None:
         """Record the transcript item count already synced with the backend."""
 
-    def step(
+    async def step(
         self,
         items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,
     ) -> TurnResult:
-        """Execute one model turn and return parsed text, tool calls, and usage."""
+        """Execute one model turn asynchronously and return parsed text, tool calls, and usage."""
         raise NotImplementedError
 
     def cancel(self) -> None:
-        """Best-effort abort of an in-flight model call."""
+        """Best-effort immediate abort of an in-flight model call."""
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """Release persistent subprocesses or connections."""
 
-    def cleanup(self) -> None:
+    async def cleanup(self) -> None:
         """Optional cleanup of ephemeral backend state when a session finishes."""

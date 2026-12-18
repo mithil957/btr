@@ -1,20 +1,21 @@
-"""Bare GitHub Copilot CLI (`copilot`) provider with zero built-in tools and hybrid `--resume` caching."""
+"""Async bare GitHub Copilot CLI (`copilot`) provider with zero built-in tools, atomic runtime isolation, and `--resume` caching."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
-import threading
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..config import btr_home
+from ..config import btr_home, write_bytes_atomic
 from ..transcript import serialize_items
 from ..types import TranscriptItem
 from .base import (
@@ -27,9 +28,11 @@ from .base import (
     extract_action_dict,
     parse_action_dict,
     render_prompt,
+    runtime_subdir_key,
 )
 
 BARE_AGENT_NAME = "btr-bare"
+_STREAM_READER_LIMIT = 10 * 1024 * 1024  # 10 MiB buffer
 
 _SCRUB_COPILOT_VARS = {
     "COPILOT_AGENT_SESSION_ID",
@@ -50,18 +53,18 @@ def ensure_copilot_runtime(
     *,
     shell_name: str = "pwsh",
 ) -> tuple[Path, Path]:
-    """Ensure `~/.btr/copilot-runtime/.github/agents/btr-bare.agent.md` exists and is current."""
+    """Atomically materialize an isolated `~/.btr/copilot-runtime/<shell>-<hash>/.github/agents/btr-bare.agent.md`."""
     root = btr_home(home)
-    runtime_dir = root / "copilot-runtime"
-    agent_dir = runtime_dir / ".github" / "agents"
-    agent_dir.mkdir(parents=True, exist_ok=True)
-
     body = (
         prompt_text
         if prompt_text is not None
         else render_prompt(shell_name=shell_name, response_mode="raw_json")
     ).strip()
-    agent_md = (
+    runtime_dir = root / "copilot-runtime" / runtime_subdir_key(shell_name, body)
+    agent_dir = runtime_dir / ".github" / "agents"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+
+    agent_bytes = (
         "---\n"
         f"name: {BARE_AGENT_NAME}\n"
         "description: Minimal tool-less JSON model kernel for the btr harness.\n"
@@ -73,10 +76,14 @@ def ensure_copilot_runtime(
         "user-invocable: false\n"
         "---\n\n"
         f"{body}\n"
-    )
+    ).encode()
     agent_path = agent_dir / f"{BARE_AGENT_NAME}.agent.md"
-    if not agent_path.exists() or agent_path.read_text(encoding="utf-8") != agent_md:
-        agent_path.write_text(agent_md, encoding="utf-8")
+    try:
+        unchanged = agent_path.is_file() and agent_path.read_bytes() == agent_bytes
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        write_bytes_atomic(agent_path, agent_bytes)
 
     return runtime_dir, agent_path
 
@@ -92,8 +99,6 @@ def resolve_copilot_command(copilot_bin: str | Sequence[str] | None = None) -> l
     suffix = p.suffix.lower()
 
     if suffix in (".cmd", ".bat", ".ps1"):
-        # Prefer invoking the bundled node + npm-loader.js directly when installed via npm/pi-node:
-        # avoids cmd.exe wrapper overhead and makes process termination cleaner on Windows.
         loader = p.parent / "node_modules" / "@github" / "copilot" / "npm-loader.js"
         if loader.is_file():
             local_node = p.parent / ("node.exe" if os.name == "nt" else "node")
@@ -238,31 +243,45 @@ def _parse_copilot_jsonl(stdout_text: str) -> dict[str, Any]:
     }
 
 
-def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
+def _kill_proc_now(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
         return
-    if os.name == "nt":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-    else:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError, AttributeError):
+    if sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(proc.pid, signal.SIGKILL)
-    try:
-        if proc.poll() is None:
-            proc.kill()
-    except OSError:
-        pass
+            return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
+async def _kill_proc_tree_async(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError, TimeoutError):
+            tk = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/T",
+                "/F",
+                "/PID",
+                str(proc.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL,
+            )
+            async with asyncio.timeout(5):
+                await tk.wait()
+        with contextlib.suppress(ProcessLookupError, OSError):
+            if proc.returncode is None:
+                proc.kill()
+    else:
+        _kill_proc_now(proc)
+    with contextlib.suppress(OSError):
+        await proc.wait()
 
 
 class CopilotProvider(Provider):
-    """Bare GitHub Copilot CLI provider using `--agent btr-bare`, stdin prompts, and `--resume` caching."""
+    """Async bare GitHub Copilot CLI provider using `--agent btr-bare`, stdin prompts, and `--resume` caching."""
 
     name = "copilot"
 
@@ -277,7 +296,7 @@ class CopilotProvider(Provider):
         copilot_home: Path | None = None,
         prompt_text: str | None = None,
         shell_name: str = "pwsh",
-        timeout_s: int = 300,
+        timeout_s: int = 600,
     ) -> None:
         self.home = btr_home(home)
         self.model = model
@@ -287,189 +306,204 @@ class CopilotProvider(Provider):
         self.copilot_home = Path(copilot_home).expanduser().resolve() if copilot_home else None
         self.prompt_text = prompt_text
         self.shell_name = shell_name
-        self.timeout_s = max(10, int(timeout_s))
+        self.timeout_s = max(1, int(timeout_s))
 
         self.runtime_dir, self.agent_path = ensure_copilot_runtime(
             self.home, self.prompt_text, shell_name=self.shell_name
         )
 
-        self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
+        self._lock = asyncio.Lock()
+        self._proc: asyncio.subprocess.Process | None = None
         self._session_id: str = ""
         self._synced_len: int = 0
         self._prev_cum_usage: Usage = Usage()
         self.spawned_session_ids: list[str] = []
 
-    def step(
+    async def step(
         self,
         items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,
     ) -> TurnResult:
-        self.runtime_dir, self.agent_path = ensure_copilot_runtime(
-            self.home, self.prompt_text, shell_name=self.shell_name
-        )
+        async with self._lock:
+            self.runtime_dir, self.agent_path = ensure_copilot_runtime(
+                self.home, self.prompt_text, shell_name=self.shell_name
+            )
 
-        fresh = reset or not self._session_id or self._synced_len > len(items)
-        if fresh:
-            sid = str(uuid.uuid4())
-            self._session_id = sid
-            self._synced_len = 0
-            self._prev_cum_usage = Usage()
-            payload_text = session_header.rstrip() + "\n\n" + serialize_items(items)
-        else:
-            sid = self._session_id
-            delta = items[self._synced_len:]
-            payload_text = serialize_items(delta) if delta else "[btr] Continue."
+            fresh = reset or not self._session_id or self._synced_len > len(items)
+            if fresh:
+                sid = str(uuid.uuid4())
+                self._session_id = sid
+                self._synced_len = 0
+                self._prev_cum_usage = Usage()
+                payload_text = session_header.rstrip() + "\n\n" + serialize_items(items)
+            else:
+                sid = self._session_id
+                delta = items[self._synced_len :]
+                payload_text = serialize_items(delta) if delta else "[btr] Continue."
 
-        usage_fd, usage_tmp = tempfile.mkstemp(prefix="btr_copilot_usage_", suffix=".json")
-        os.close(usage_fd)
-        usage_path = Path(usage_tmp)
+            usage_fd, usage_tmp = tempfile.mkstemp(prefix="btr_copilot_usage_", suffix=".json")
+            os.close(usage_fd)
+            usage_path = Path(usage_tmp)
 
-        cmd_prefix = resolve_copilot_command(self.copilot_bin)
-        cmd = [
-            *cmd_prefix,
-            "-C", str(self.runtime_dir),
-            "--add-dir", str(self.runtime_dir),
-            "--agent", BARE_AGENT_NAME,
-            "--excluded-tools", "skill", "sql",
-            "--disable-builtin-mcps",
-            "--no-custom-instructions",
-            "--no-ask-user",
-            "--no-eager-powershell-resolution",
-            "--no-auto-update",
-            "--no-color",
-            "--output-format", "json",
-            "--stream", "off",
-            "--usage-output-file", str(usage_path),
-        ]
-        if fresh:
-            cmd.extend(["--session-id", sid])
-        else:
-            cmd.extend(["--resume", sid])
-        if self.model:
-            cmd.extend(["--model", self.model])
-        if self.reasoning_effort:
-            cmd.extend(["--reasoning-effort", self.reasoning_effort])
+            cmd_prefix = resolve_copilot_command(self.copilot_bin)
+            cmd = [
+                *cmd_prefix,
+                "-C",
+                str(self.runtime_dir),
+                "--add-dir",
+                str(self.runtime_dir),
+                "--agent",
+                BARE_AGENT_NAME,
+                "--excluded-tools",
+                "skill",
+                "sql",
+                "--disable-builtin-mcps",
+                "--no-custom-instructions",
+                "--no-ask-user",
+                "--no-eager-powershell-resolution",
+                "--no-auto-update",
+                "--no-color",
+                "--output-format",
+                "json",
+                "--stream",
+                "off",
+                "--usage-output-file",
+                str(usage_path),
+            ]
+            if fresh:
+                cmd.extend(["--session-id", sid])
+            else:
+                cmd.extend(["--resume", sid])
+            if self.model:
+                cmd.extend(["--model", self.model])
+            if self.reasoning_effort:
+                cmd.extend(["--reasoning-effort", self.reasoning_effort])
 
-        popen_kwargs: dict[str, Any] = {}
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            popen_kwargs["start_new_session"] = True
-
-        try:
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(self.runtime_dir),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=_clean_copilot_env(self.copilot_home),
-                    **popen_kwargs,
-                )
-            except OSError as exc:
-                self._session_id = ""
-                raise ProviderError(f"Failed to launch `copilot`: {exc}") from exc
+                try:
+                    if sys.platform == "win32":
+                        creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            cwd=str(self.runtime_dir),
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            limit=_STREAM_READER_LIMIT,
+                            env=_clean_copilot_env(self.copilot_home),
+                            creationflags=creationflags,
+                        )
+                    else:
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            cwd=str(self.runtime_dir),
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            limit=_STREAM_READER_LIMIT,
+                            env=_clean_copilot_env(self.copilot_home),
+                            start_new_session=True,
+                        )
+                except OSError as exc:
+                    self._session_id = ""
+                    raise ProviderError(f"Failed to launch `copilot`: {exc}") from exc
 
-            with self._lock:
                 self._proc = proc
-            try:
-                stdout_text, stderr_text = proc.communicate(input=payload_text, timeout=self.timeout_s)
-            except subprocess.TimeoutExpired:
-                _kill_proc_tree(proc)
-                proc.wait()
-                self._session_id = ""
-                raise ProviderTransientError(f"`copilot` timed out after {self.timeout_s}s") from None
-            except KeyboardInterrupt:
-                _kill_proc_tree(proc)
-                proc.wait()
-                self._session_id = ""
-                raise
-            finally:
-                with self._lock:
+                try:
+                    async with asyncio.timeout(self.timeout_s):
+                        stdout_bytes, stderr_bytes = await proc.communicate(payload_text.encode("utf-8"))
+                except TimeoutError:
+                    await _kill_proc_tree_async(proc)
+                    self._session_id = ""
+                    raise ProviderTransientError(f"`copilot` timed out after {self.timeout_s}s") from None
+                except asyncio.CancelledError:
+                    await _kill_proc_tree_async(proc)
+                    self._session_id = ""
+                    raise
+                finally:
                     if self._proc is proc:
                         self._proc = None
 
-            parsed = _parse_copilot_jsonl(stdout_text)
-            reported_sid = parsed["session_id"] or sid
-            if reported_sid and reported_sid not in self.spawned_session_ids:
-                self.spawned_session_ids.append(reported_sid)
-            self._session_id = reported_sid
+                stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace")
 
-            result_obj = parsed["result"]
-            exit_code = proc.returncode
-            if isinstance(result_obj, dict) and result_obj.get("exitCode") is not None:
-                with contextlib.suppress(TypeError, ValueError):
-                    exit_code = int(result_obj["exitCode"])
+                parsed = _parse_copilot_jsonl(stdout_text)
+                reported_sid = parsed["session_id"] or sid
+                if reported_sid and reported_sid not in self.spawned_session_ids:
+                    self.spawned_session_ids.append(reported_sid)
+                self._session_id = reported_sid
 
-            if exit_code != 0:
-                self._session_id = ""
-                err_parts = list(parsed["errors"])
-                if stderr_text.strip():
-                    err_parts.append(stderr_text.strip())
-                detail = "\n".join(err_parts) if err_parts else f"copilot exited with code {exit_code}"
-                raise classify_provider_error(detail)
+                result_obj = parsed["result"]
+                exit_code = proc.returncode if proc.returncode is not None else -1
+                if isinstance(result_obj, dict) and result_obj.get("exitCode") is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        exit_code = int(result_obj["exitCode"])
 
-            cum_usage, last_in, last_out, usage_model = _parse_usage_file(usage_path)
-            turn_in = last_in if last_in > 0 else max(0, cum_usage.input_tokens - self._prev_cum_usage.input_tokens)
-            turn_cached = max(0, cum_usage.cached_tokens - self._prev_cum_usage.cached_tokens)
-            if turn_in > 0 and turn_cached > turn_in:
-                turn_cached = turn_in
-            turn_out = last_out if last_out > 0 else max(0, cum_usage.output_tokens - self._prev_cum_usage.output_tokens)
-            turn_think = max(0, cum_usage.thinking_tokens - self._prev_cum_usage.thinking_tokens)
-            self._prev_cum_usage = cum_usage
-            self._synced_len = len(items)
+                if exit_code != 0:
+                    self._session_id = ""
+                    err_parts = list(parsed["errors"])
+                    if stderr_text.strip():
+                        err_parts.append(stderr_text.strip())
+                    detail = "\n".join(err_parts) if err_parts else f"copilot exited with code {exit_code}"
+                    raise classify_provider_error(detail)
 
-            assistant_text = parsed["assistant_text"]
-            structured = extract_action_dict(assistant_text)
-            if isinstance(structured, dict):
-                text, calls = parse_action_dict(structured)
-            else:
-                text, calls = assistant_text.strip(), []
+                cum_usage, last_in, last_out, usage_model = _parse_usage_file(usage_path)
+                turn_in = last_in if last_in > 0 else max(0, cum_usage.input_tokens - self._prev_cum_usage.input_tokens)
+                turn_cached = max(0, cum_usage.cached_tokens - self._prev_cum_usage.cached_tokens)
+                if turn_in > 0 and turn_cached > turn_in:
+                    turn_cached = turn_in
+                turn_out = last_out if last_out > 0 else max(0, cum_usage.output_tokens - self._prev_cum_usage.output_tokens)
+                turn_think = max(0, cum_usage.thinking_tokens - self._prev_cum_usage.thinking_tokens)
+                self._prev_cum_usage = cum_usage
+                self._synced_len = len(items)
 
-            resolved_model = usage_model or parsed["model"] or (self.model or "")
-            return TurnResult(
-                text=text,
-                tool_calls=calls,
-                usage=Usage(
-                    input_tokens=turn_in,
-                    cached_tokens=turn_cached,
-                    output_tokens=turn_out,
-                    thinking_tokens=turn_think,
-                ),
-                thoughts=parsed["thoughts"],
-                model=resolved_model,
-                provider_session_id=self._session_id,
-                raw=result_obj if isinstance(result_obj, dict) else {"assistant_text": assistant_text},
-            )
-        finally:
-            with contextlib.suppress(OSError):
-                usage_path.unlink(missing_ok=True)
+                assistant_text = parsed["assistant_text"]
+                structured = extract_action_dict(assistant_text)
+                if isinstance(structured, dict):
+                    text, calls = parse_action_dict(structured)
+                else:
+                    text, calls = assistant_text.strip(), []
+
+                resolved_model = usage_model or parsed["model"] or (self.model or "")
+                return TurnResult(
+                    text=text,
+                    tool_calls=calls,
+                    usage=Usage(
+                        input_tokens=turn_in,
+                        cached_tokens=turn_cached,
+                        output_tokens=turn_out,
+                        thinking_tokens=turn_think,
+                    ),
+                    thoughts=parsed["thoughts"],
+                    model=resolved_model,
+                    provider_session_id=self._session_id,
+                    raw=result_obj if isinstance(result_obj, dict) else {"assistant_text": assistant_text},
+                )
+            finally:
+                with contextlib.suppress(OSError):
+                    usage_path.unlink(missing_ok=True)
 
     def mark_synced(self, item_count: int) -> None:
         self._synced_len = item_count
 
     def cancel(self) -> None:
-        with self._lock:
-            proc = self._proc
+        proc = self._proc
         if proc is not None:
-            _kill_proc_tree(proc)
+            _kill_proc_now(proc)
 
-    def close(self) -> None:
-        self.cancel()
+    async def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            await _kill_proc_tree_async(proc)
         self._session_id = ""
         self._synced_len = 0
         self._prev_cum_usage = Usage()
 
-    def cleanup(self) -> None:
+    async def cleanup(self) -> None:
         """Delete ephemeral `btr-bare` Copilot session-state directories spawned by this provider."""
-        self.close()
+        await self.close()
         if not self.cleanup_sessions or not self.spawned_session_ids:
             return
         chome = _active_copilot_home(self.copilot_home)
