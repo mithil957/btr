@@ -1,6 +1,6 @@
 # btr
 
-A minimal, zero-dependency Python (3.10+) agent harness combining:
+A minimal, zero-dependency Python (3.13+) agent harness combining:
 
 * **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
 * **Hatchery's Bitter Lesson memory:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), exposed read-only via `mem` (`describe`, `search`, `query`).
@@ -18,7 +18,7 @@ uv tool install --editable /path/to/btr
 pip install -e /path/to/btr
 ```
 
-### Windows (PowerShell 7+ / Python 3.10+)
+### Windows (PowerShell 7+ / Python 3.13+)
 ```powershell
 git clone https://github.com/mithil957/btr.git
 cd btr
@@ -68,13 +68,15 @@ Create `~/.btr/tools/<name>/` containing:
 
 Every discovered tool directory is automatically prepended to `PATH` inside `btr`'s shell (along with `BTR_PYTHON` pointing to the active Python interpreter).
 
-## Tests
+## Tests & Static Checks
 
 ```bash
-# Offline unit suite (macOS / Linux / Windows)
-PYTHONPATH=src python -m unittest discover -s tests -v
+# Lint, typecheck, and offline test suite (macOS / Linux / Windows)
+uv run ruff check
+uv run ty check
+uv run pytest -v
 
 # Opt-in live smoke tests:
-BTR_LIVE_AGY=1 PYTHONPATH=src python -m unittest discover -s tests -p test_agy_live.py -v
-BTR_LIVE_COPILOT=1 PYTHONPATH=src python -m unittest discover -s tests -p test_copilot_live.py -v
+BTR_LIVE_AGY=1 uv run pytest tests/test_agy_live.py -v
+BTR_LIVE_COPILOT=1 uv run pytest tests/test_copilot_live.py -v
 ```

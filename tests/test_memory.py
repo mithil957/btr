@@ -9,7 +9,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from btr.memory import MemoryReader, MemoryStore, main as mem_main
+from btr.memory import MemoryReader, MemoryStore
+from btr.memory import main as mem_main
 
 
 class TestMemory(unittest.TestCase):

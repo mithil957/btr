@@ -118,7 +118,8 @@ def _event_to_rows(
     if not ev_type or ev_type in _SKIP_EVENT_TYPES:
         return []
 
-    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+    raw_data = ev.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
     ts = str(ev.get("timestamp") or "")
     base_seq = line_idx * 100
     raw_json = json.dumps(ev, ensure_ascii=False)
@@ -275,7 +276,8 @@ def import_copilot(
                             continue
 
                         ev_type = str(ev.get("type") or "")
-                        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                        raw_data = ev.get("data")
+                        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
                         ts = str(ev.get("timestamp") or "")
                         if ts and not started_at:
                             started_at = ts
@@ -283,7 +285,8 @@ def import_copilot(
                             updated_at = ts
 
                         if ev_type == "session.start":
-                            ctx = data.get("context") if isinstance(data.get("context"), dict) else {}
+                            raw_ctx = data.get("context")
+                            ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
                             if not cwd and ctx.get("cwd"):
                                 cwd = str(ctx["cwd"])
                         elif ev_type == "subagent.selected":

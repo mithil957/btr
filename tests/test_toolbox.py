@@ -18,11 +18,11 @@ from btr.toolbox import (
     discover_tools,
     ensure_builtin_shims,
     is_valid_tool_name,
-    main as toolbox_main,
     search_tools,
     show_tool,
     tool_bin_dirs,
 )
+from btr.toolbox import main as toolbox_main
 
 
 class TestToolbox(unittest.TestCase):

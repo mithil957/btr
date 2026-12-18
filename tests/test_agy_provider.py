@@ -106,7 +106,6 @@ class TestAgyProvider(unittest.TestCase):
                     return_value=("deep thought", "gemini-4-neon-xhigh"),
                 ),
             ):
-                provider._proc = fake_proc
                 res = provider.step([{"role": "user", "content": "hi"}], session_header="[SESSION CONTEXT]", reset=True)
 
             self.assertEqual(res.text, "All done")
@@ -147,7 +146,7 @@ class TestAgyProvider(unittest.TestCase):
             self.assertEqual(agent.meta["cached_tokens"], 9111)
 
             with MemoryReader(root / "home" / "memory.db") as reader:
-                row = reader.query("SELECT model FROM sessions WHERE session_id = '%s'" % agent.session_id)
+                row = reader.query(f"SELECT model FROM sessions WHERE session_id = '{agent.session_id}'")
                 self.assertEqual(row["rows"], [["gemini-4-neon-xhigh"]])
 
     def test_parse_action_payload_fallback(self) -> None:

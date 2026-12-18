@@ -1,7 +1,6 @@
 """End-to-end tests for Agent ReAct loop with mock Provider (edits, reset, memory, max_turns)."""
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import unittest

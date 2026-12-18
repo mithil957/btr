@@ -1,6 +1,7 @@
 """Bare GitHub Copilot CLI (`copilot`) provider with zero built-in tools and hybrid `--resume` caching."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -9,15 +10,15 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from ..config import btr_home
 from ..transcript import serialize_items
 from .base import (
     Provider,
     ProviderError,
-    ToolCall,
     TurnResult,
     Usage,
     extract_action_dict,
@@ -195,7 +196,8 @@ def _parse_copilot_jsonl(stdout_text: str) -> dict[str, Any]:
         if not isinstance(ev, dict):
             continue
         ev_type = str(ev.get("type") or "")
-        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        raw_data = ev.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
 
         if ev_type == "session.start" and data.get("sessionId"):
             session_id = str(data["sessionId"])
@@ -237,7 +239,7 @@ def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
     if os.name == "nt":
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 stdout=subprocess.DEVNULL,
@@ -246,13 +248,9 @@ def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
                 timeout=5,
                 check=False,
             )
-        except (OSError, subprocess.SubprocessError):
-            pass
     else:
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError, AttributeError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError, AttributeError):
-            pass
     try:
         if proc.poll() is None:
             proc.kill()
@@ -404,10 +402,8 @@ class CopilotProvider(Provider):
             result_obj = parsed["result"]
             exit_code = proc.returncode
             if isinstance(result_obj, dict) and result_obj.get("exitCode") is not None:
-                try:
+                with contextlib.suppress(TypeError, ValueError):
                     exit_code = int(result_obj["exitCode"])
-                except (TypeError, ValueError):
-                    pass
 
             if exit_code != 0:
                 self._session_id = ""
@@ -450,10 +446,8 @@ class CopilotProvider(Provider):
                 raw=result_obj if isinstance(result_obj, dict) else {"assistant_text": assistant_text},
             )
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 usage_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def mark_synced(self, item_count: int) -> None:
         self._synced_len = item_count
@@ -485,7 +479,5 @@ class CopilotProvider(Provider):
                 shutil.rmtree(sdir, ignore_errors=True)
             lock_file = ss_root / ".session-operation-locks" / f"{sid}.lock"
             if lock_file.is_file():
-                try:
+                with contextlib.suppress(OSError):
                     lock_file.unlink(missing_ok=True)
-                except OSError:
-                    pass

@@ -5,7 +5,8 @@ import os
 import re
 import shutil
 import sys
-from typing import Any, Callable, TextIO
+from collections.abc import Callable
+from typing import Any, TextIO
 
 from . import __version__
 
@@ -46,7 +47,10 @@ def _enable_windows_vt(stream: TextIO) -> bool:
         import ctypes
 
         handle_id = -12 if stream is sys.stderr else -11  # STD_ERROR_HANDLE / STD_OUTPUT_HANDLE
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        kernel32 = windll.kernel32
         handle = kernel32.GetStdHandle(handle_id)
         if handle in (0, -1):
             return False

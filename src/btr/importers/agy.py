@@ -7,11 +7,11 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 from ..memory import MemoryStore
 
-_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _BTR_BARE_AGENT_NAMES = {"btr-bare"}
 
 
@@ -272,11 +272,15 @@ def import_agy(
                         step_rows = _step_to_event_rows(
                             step, session_id=conv_id, source=source_name, line_idx=line_idx
                         )
-                        if line_idx == 0 and step_rows and step_rows[0][4] == "user":
-                            if step_rows[0][6].startswith("[SESSION CONTEXT]\nsession_id:"):
-                                rows = []
-                                summary.sessions_skipped_btr_wrapper += 1
-                                break
+                        if (
+                            line_idx == 0
+                            and step_rows
+                            and step_rows[0][4] == "user"
+                            and step_rows[0][6].startswith("[SESSION CONTEXT]\nsession_id:")
+                        ):
+                            rows = []
+                            summary.sessions_skipped_btr_wrapper += 1
+                            break
                         for r in step_rows:
                             if not first_user_preview and r[4] == "user" and r[6]:
                                 first_user_preview = r[6].splitlines()[0][:120]

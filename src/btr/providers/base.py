@@ -5,52 +5,24 @@ import importlib.resources
 import json
 import re
 import uuid
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
 from typing import Any
+
+from ..types import ToolCall, TurnResult, Usage
+
+__all__ = [
+    "Provider",
+    "ProviderError",
+    "ToolCall",
+    "TurnResult",
+    "Usage",
+    "extract_action_dict",
+    "parse_action_dict",
+    "render_prompt",
+]
 
 
 class ProviderError(RuntimeError):
     """Raised when a provider backend fails to return a valid turn response."""
-
-
-@dataclass
-class ToolCall:
-    id: str
-    name: str
-    command: str
-    description: str
-    timeout_s: int | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {
-            "id": self.id,
-            "name": self.name,
-            "command": self.command,
-            "description": self.description,
-        }
-        if self.timeout_s is not None:
-            d["timeout_s"] = self.timeout_s
-        return d
-
-
-@dataclass
-class Usage:
-    input_tokens: int = 0
-    cached_tokens: int = 0
-    output_tokens: int = 0
-    thinking_tokens: int = 0
-
-
-@dataclass
-class TurnResult:
-    text: str
-    tool_calls: list[ToolCall]
-    usage: Usage
-    thoughts: str = ""
-    model: str = ""
-    provider_session_id: str = ""
-    raw: dict[str, Any] = field(default_factory=dict)
 
 
 def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_finish_tool") -> str:
@@ -89,7 +61,7 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
     )
 
 
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n(.*?)\n\s*```\s*$", re.S)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
 
 
 def extract_action_dict(text: str) -> dict[str, Any] | None:
@@ -172,10 +144,20 @@ def parse_action_dict(structured: dict[str, Any]) -> tuple[str, list[ToolCall]]:
     return message, calls
 
 
-class Provider(ABC):
-    name: str = "base"
+class Provider:
+    """Base implementation with default lifecycle no-ops satisfying `btr.protocols.Provider`."""
 
-    @abstractmethod
+    name: str = "base"
+    model: str | None = None
+
+    def set_model(self, model: str | None) -> None:
+        """Update the active model slug and close any warm backend session."""
+        self.model = model
+        self.close()
+
+    def mark_synced(self, item_count: int) -> None:
+        """Record the transcript item count already synced with the backend."""
+
     def step(
         self,
         items: list[dict[str, Any]],
@@ -184,6 +166,7 @@ class Provider(ABC):
         reset: bool = False,
     ) -> TurnResult:
         """Execute one model turn and return parsed text, tool calls, and usage."""
+        raise NotImplementedError
 
     def cancel(self) -> None:
         """Best-effort abort of an in-flight model call."""

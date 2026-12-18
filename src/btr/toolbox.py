@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.resources
 import json
 import os
@@ -71,9 +72,12 @@ def _write_shim_atomic(target: Path, content: str, *, executable: bool) -> None:
     """Atomically write *content* to *target* (chmod +x on POSIX) only when missing or changed."""
     desired = content.encode("utf-8")
     try:
-        if target.is_file() and target.read_bytes() == desired:
-            if not executable or os.name == "nt" or os.access(target, os.X_OK):
-                return
+        if (
+            target.is_file()
+            and target.read_bytes() == desired
+            and (not executable or os.name == "nt" or os.access(target, os.X_OK))
+        ):
+            return
     except OSError:
         pass
 
@@ -94,10 +98,8 @@ def _write_shim_atomic(target: Path, content: str, *, executable: bool) -> None:
         os.replace(tmp_path, target)
     except BaseException:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
         raise
 
 
@@ -145,7 +147,7 @@ def parse_tool_md_text(text: str) -> tuple[dict[str, Any], str]:
     normalized = text.replace("\r\n", "\n")
     meta: dict[str, Any] = {}
     body = normalized
-    m = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)(.*)$", normalized, re.S)
+    m = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)(.*)$", normalized, re.DOTALL)
     if not m:
         return meta, body.strip()
     front, body = m.group(1), m.group(2).strip()
@@ -242,7 +244,7 @@ def _discover_builtin_tools(home: Path | None = None) -> dict[str, ToolEntry]:
     builtin_root = importlib.resources.files("btr").joinpath("builtin_tools")
     entries: dict[str, ToolEntry] = {}
     for name, _module in BUILTIN_TOOLS:
-        doc_res = builtin_root.joinpath(name, "TOOL.md")
+        doc_res = builtin_root.joinpath(name).joinpath("TOOL.md")
         try:
             text = doc_res.read_text(encoding="utf-8")
             meta, body = parse_tool_md_text(text)

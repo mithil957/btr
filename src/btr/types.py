@@ -1,0 +1,330 @@
+"""Core immutable domain types and enums shared across `btr`."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Literal, Self
+
+
+class ProviderKind(StrEnum):
+    AUTO = "auto"
+    AGY = "agy"
+    COPILOT = "copilot"
+
+
+class ShellKind(StrEnum):
+    AUTO = "auto"
+    BASH = "bash"
+    PWSH = "pwsh"
+    POWERSHELL = "powershell"
+
+
+class ReasoningEffort(StrEnum):
+    NONE = "none"
+    MINIMAL = "minimal"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
+
+
+class SessionStatus(StrEnum):
+    IDLE = "idle"
+    RUNNING = "running"
+    INTERRUPTED = "interrupted"
+    ERROR = "error"
+    STOPPED_MAX_TURNS = "stopped_max_turns"
+
+
+class EventType(StrEnum):
+    USER = "user"
+    ASSISTANT = "assistant"
+    THINKING = "thinking"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    HARNESS_NOTE = "harness_note"
+    TRANSCRIPT_EDIT = "transcript_edit"
+    REWIND = "rewind"
+    SESSION_FORK = "session_fork"
+    SYSTEM = "system"
+    CHECKPOINT = "checkpoint"
+    ERROR = "error"
+
+
+@dataclass(slots=True, frozen=True)
+class Usage:
+    """Single-turn or cumulative token usage reported by a provider."""
+
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class ToolCall:
+    """A shell tool invocation emitted by the model."""
+
+    id: str
+    name: str
+    command: str
+    description: str
+    timeout_s: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "command": self.command,
+            "description": self.description,
+        }
+        if self.timeout_s is not None:
+            d["timeout_s"] = self.timeout_s
+        return d
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        raw_t = data.get("timeout_s")
+        timeout_s: int | None
+        if raw_t is None:
+            timeout_s = None
+        elif isinstance(raw_t, bool) or not isinstance(raw_t, int):
+            raise ValueError(f"tool_call.timeout_s must be an integer, got {type(raw_t).__name__}")
+        else:
+            timeout_s = raw_t
+        return cls(
+            id=str(data.get("id") or ""),
+            name=str(data.get("name") or "shell"),
+            command=str(data.get("command") or ""),
+            description=str(data.get("description") or ""),
+            timeout_s=timeout_s,
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class TurnResult:
+    """Parsed model turn output returned by a `Provider`."""
+
+    text: str
+    tool_calls: list[ToolCall]
+    usage: Usage
+    thoughts: str = ""
+    model: str = ""
+    provider_session_id: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True, frozen=True)
+class ShellContextPaths:
+    """Shell-visible paths advertised in `[SESSION CONTEXT]` (mapped by containerized shells)."""
+
+    workdir: str
+    session_dir: str
+    transcript_path: str
+    memory_db: str
+
+
+@dataclass(slots=True, frozen=True)
+class ShellResult:
+    """Result of executing a single shell command with spillover truncation metadata."""
+
+    exit_code: int
+    duration_s: float
+    killed: bool
+    output_path: str
+    shown_output: str
+    full_text: str
+    full_chars: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class UserItem:
+    id: str
+    content: str
+    role: Literal["user"] = "user"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "role": self.role, "content": self.content}
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AssistantItem:
+    id: str
+    content: str
+    tool_calls: tuple[ToolCall, ...] = ()
+    role: Literal["assistant"] = "assistant"
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"id": self.id, "role": self.role, "content": self.content}
+        if self.tool_calls:
+            d["tool_calls"] = [tc.to_dict() for tc in self.tool_calls]
+        return d
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ToolResultItem:
+    id: str
+    call_id: str
+    command: str = ""
+    exit_code: int = 0
+    output: str = ""
+    output_path: str = ""
+    role: Literal["tool"] = "tool"
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "id": self.id,
+            "role": self.role,
+            "call_id": self.call_id,
+            "command": self.command,
+            "exit_code": self.exit_code,
+            "output": self.output,
+        }
+        if self.output_path:
+            d["output_path"] = self.output_path
+        return d
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class HarnessNote:
+    id: str
+    content: str
+    role: Literal["harness"] = "harness"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "role": self.role, "content": self.content}
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class CustomItem:
+    """Arbitrary model-written transcript object with a valid non-empty custom `role` (e.g. `summary`)."""
+
+    role: str
+    data: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not self.role or not self.role.strip():
+            raise ValueError("CustomItem.role must be a non-empty string")
+
+    @property
+    def content(self) -> str | None:
+        raw = self.data.get("content")
+        return raw if isinstance(raw, str) else None
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self.data)
+        out["role"] = self.role
+        return out
+
+
+type TranscriptItem = UserItem | AssistantItem | ToolResultItem | HarnessNote | CustomItem
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class EventRecord:
+    """Normalized row stored in SQLite `events` (replaces positional 8-tuples)."""
+
+    session_id: str
+    seq: int
+    ts: str
+    source: str
+    event_type: EventType | str
+    role: str = ""
+    content: str = ""
+    payload_json: str = "{}"
+
+    def to_row(self) -> tuple[str, int, str, str, str, str, str, str]:
+        return (
+            self.session_id,
+            self.seq,
+            self.ts,
+            self.source,
+            str(self.event_type),
+            self.role,
+            self.content,
+            self.payload_json,
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SessionMeta:
+    """Persisted metadata stored in `<session_dir>/.state/meta.json`."""
+
+    session_id: str
+    workdir: str
+    parent_id: str = ""
+    title: str = ""
+    provider: str = ""
+    shell: str = ""
+    model: str = ""
+    t0: float = 0.0
+    elapsed_s: float = 0.0
+    turn: int = 0
+    model_calls: int = 0
+    tool_calls: int = 0
+    transcript_edits: int = 0
+    last_context_tokens: int = 0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    status: SessionStatus = SessionStatus.IDLE
+    provider_session_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "parent_id": self.parent_id,
+            "title": self.title,
+            "workdir": self.workdir,
+            "provider": self.provider,
+            "shell": self.shell,
+            "model": self.model,
+            "t0": self.t0,
+            "elapsed_s": self.elapsed_s,
+            "turn": self.turn,
+            "model_calls": self.model_calls,
+            "tool_calls": self.tool_calls,
+            "transcript_edits": self.transcript_edits,
+            "last_context_tokens": self.last_context_tokens,
+            "input_tokens": self.input_tokens,
+            "cached_tokens": self.cached_tokens,
+            "output_tokens": self.output_tokens,
+            "thinking_tokens": self.thinking_tokens,
+            "status": str(self.status),
+            "provider_session_ids": list(self.provider_session_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        raw_status = str(data.get("status") or SessionStatus.IDLE)
+        try:
+            status = SessionStatus(raw_status)
+        except ValueError:
+            status = SessionStatus.IDLE
+        raw_pids = data.get("provider_session_ids") or ()
+        pids = tuple(str(x) for x in raw_pids if x) if isinstance(raw_pids, (list, tuple)) else ()
+        return cls(
+            session_id=str(data.get("session_id") or ""),
+            workdir=str(data.get("workdir") or ""),
+            parent_id=str(data.get("parent_id") or ""),
+            title=str(data.get("title") or ""),
+            provider=str(data.get("provider") or ""),
+            shell=str(data.get("shell") or ""),
+            model=str(data.get("model") or ""),
+            t0=float(data.get("t0") or 0.0),
+            elapsed_s=float(data.get("elapsed_s") or 0.0),
+            turn=int(data.get("turn") or 0),
+            model_calls=int(data.get("model_calls") or 0),
+            tool_calls=int(data.get("tool_calls") or 0),
+            transcript_edits=int(data.get("transcript_edits") or 0),
+            last_context_tokens=int(data.get("last_context_tokens") or 0),
+            input_tokens=int(data.get("input_tokens") or 0),
+            cached_tokens=int(data.get("cached_tokens") or 0),
+            output_tokens=int(data.get("output_tokens") or 0),
+            thinking_tokens=int(data.get("thinking_tokens") or 0),
+            status=status,
+            provider_session_ids=pids,
+        )

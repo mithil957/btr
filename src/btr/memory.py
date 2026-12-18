@@ -9,7 +9,6 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from .config import memory_db_path
 
@@ -96,7 +95,7 @@ CREATE TABLE IF NOT EXISTS import_checkpoints (
 
 def utc_now_iso() -> str:
     """Return current UTC time in ISO-8601 format with Z suffix."""
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _ro_uri(path: Path) -> str:
@@ -329,7 +328,7 @@ class MemoryReader:
                 try:
                     obj = json.loads(sr["payload_json"] or "{}")
                     if isinstance(obj, dict):
-                        keys.update(str(k) for k in obj.keys())
+                        keys.update(str(k) for k in obj)
                 except ValueError:
                     pass
             groups.append({

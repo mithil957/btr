@@ -10,26 +10,20 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover (Windows)
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover (POSIX)
-    msvcrt = None  # type: ignore[assignment]
-
-from .config import btr_home, ensure_home, load_config, memory_db_path, write_json_atomic
+from .config import Config, ensure_home, load_config, memory_db_path, save_config, write_json_atomic
 from .memory import MemoryStore, utc_now_iso
+from .protocols import Provider as ProviderProtocol
+from .protocols import ShellExecutor as ShellExecutorProtocol
 from .providers.agy import AgyProvider
-from .providers.base import Provider, ProviderError, TurnResult
+from .providers.base import ProviderError
 from .providers.copilot import CopilotProvider
-from .shell import ShellExecutor, build_shell_env, default_shell_executor
+from .shell import build_shell_env, default_shell_executor
 from .transcript import EditEvent, TranscriptManager
+from .types import ProviderKind, TurnResult
 
 
 def resolve_provider_name(pref: str | None = None) -> str:
@@ -74,10 +68,12 @@ class Agent:
         model: str | None = None,
         reasoning_effort: str | None = None,
         max_turns: int | None = None,
+        shell_timeout_s: int | None = None,
+        provider_timeout_s: int | None = None,
+        tool_output_max_chars: int | None = None,
         cleanup_sessions: bool | None = None,
-        cleanup_agy_sessions: bool | None = None,
-        provider: Provider | None = None,
-        shell: ShellExecutor | None = None,
+        provider: ProviderProtocol | None = None,
+        shell: ShellExecutorProtocol | None = None,
         store: MemoryStore | None = None,
         observer: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
@@ -88,62 +84,69 @@ class Agent:
         self.log_dir = self.session_dir / "log"
         self.out_dir = self.log_dir / "outputs"
 
-        self.cfg = load_config(self.home, self.session_dir)
+        cfg: Config = load_config(self.home, self.session_dir)
+        overrides: dict[str, Any] = {}
         if workdir is not None:
-            self.cfg["workdir"] = str(Path(workdir).expanduser().resolve())
-        elif not self.cfg.get("workdir"):
-            self.cfg["workdir"] = str(Path.cwd().resolve())
+            overrides["workdir"] = str(Path(workdir).expanduser().resolve())
+        elif cfg.workdir is None:
+            overrides["workdir"] = str(Path.cwd().resolve())
         if provider_name is not None:
-            self.cfg["provider"] = provider_name
+            overrides["provider"] = provider_name
         if shell_name is not None:
-            self.cfg["shell"] = shell_name
+            overrides["shell"] = shell_name
         if model is not None:
-            self.cfg["model"] = model
+            overrides["model"] = model
         if reasoning_effort is not None:
-            self.cfg["reasoning_effort"] = reasoning_effort
+            overrides["reasoning_effort"] = reasoning_effort
         if max_turns is not None:
-            self.cfg["max_turns"] = max_turns
-        eff_cleanup = cleanup_sessions if cleanup_sessions is not None else cleanup_agy_sessions
-        if eff_cleanup is not None:
-            self.cfg["cleanup_sessions"] = eff_cleanup
-            self.cfg["cleanup_agy_sessions"] = eff_cleanup
+            overrides["max_turns"] = max_turns
+        if shell_timeout_s is not None:
+            overrides["shell_timeout_s"] = shell_timeout_s
+        if provider_timeout_s is not None:
+            overrides["provider_timeout_s"] = provider_timeout_s
+        if tool_output_max_chars is not None:
+            overrides["tool_output_max_chars"] = tool_output_max_chars
+        if cleanup_sessions is not None:
+            overrides["cleanup_sessions"] = cleanup_sessions
+        if overrides:
+            cfg = cfg.with_overrides(**overrides)
+        self.cfg: Config = cfg
 
         # Validate shell availability before creating session state or spending tokens.
-        self.shell: ShellExecutor = shell if shell is not None else default_shell_executor(self.cfg.get("shell"))
+        self.shell: ShellExecutorProtocol = shell if shell is not None else default_shell_executor(self.cfg.shell.value)
         self.shell.validate()
 
         for d in (self.state_dir, self.log_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        self.workdir = Path(self.cfg["workdir"]).expanduser().resolve()
+        assert self.cfg.workdir is not None
+        self.workdir = Path(self.cfg.workdir).expanduser().resolve()
         self.db_path = memory_db_path(self.home)
         self._owns_store = store is None
         self.store = store if store is not None else MemoryStore(self.db_path)
         self.transcript = TranscriptManager(self.session_dir)
         self.observer = observer
 
-        cleanup_flag = bool(
-            self.cfg.get("cleanup_sessions", self.cfg.get("cleanup_agy_sessions", True))
-        )
         if provider is not None:
-            self.provider = provider
+            self.provider: ProviderProtocol = provider
             self._owns_provider = False
         else:
-            resolved_provider = resolve_provider_name(self.cfg.get("provider"))
-            self.cfg["provider"] = resolved_provider
+            resolved_provider = resolve_provider_name(self.cfg.provider.value)
+            self.cfg = self.cfg.with_overrides(provider=ProviderKind(resolved_provider))
             if resolved_provider == "copilot":
                 self.provider = CopilotProvider(
                     home=self.home,
-                    model=self.cfg.get("model"),
-                    reasoning_effort=self.cfg.get("reasoning_effort"),
-                    cleanup_sessions=cleanup_flag,
+                    model=self.cfg.model,
+                    reasoning_effort=self.cfg.reasoning_effort.value if self.cfg.reasoning_effort else None,
+                    cleanup_sessions=self.cfg.cleanup_sessions,
                     shell_name=self.shell.shell_name,
+                    timeout_s=self.cfg.provider_timeout_s,
                 )
             else:
                 self.provider = AgyProvider(
                     home=self.home,
-                    model=self.cfg.get("model"),
-                    cleanup_sessions=cleanup_flag,
+                    model=self.cfg.model,
+                    cleanup_sessions=self.cfg.cleanup_sessions,
                     shell_name=self.shell.shell_name,
                 )
             self._owns_provider = True
@@ -155,7 +158,7 @@ class Agent:
             "workdir": str(self.workdir),
             "provider": self.provider.name,
             "shell": self.shell.shell_name,
-            "model": self.cfg.get("model") or "",
+            "model": self.cfg.model or "",
             "t0": time.time(),
             "elapsed_s": 0.0,
             "turn": 0,
@@ -181,10 +184,8 @@ class Agent:
 
     def _emit(self, kind: str, **data: Any) -> None:
         if self.observer:
-            try:
+            with contextlib.suppress(Exception):
                 self.observer(kind, data)
-            except Exception:
-                pass
 
     def _log_file(self, msg: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {msg}\n"
@@ -192,9 +193,11 @@ class Agent:
             f.write(line)
 
     @contextlib.contextmanager
-    def _session_lock(self) -> Iterator[None]:
+    def _session_lock(self) -> Generator[None]:
         lock_path = self.state_dir / "session.lock"
-        if fcntl is not None:
+        if sys.platform != "win32":
+            import fcntl
+
             with lock_path.open("a+") as f:
                 try:
                     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -205,13 +208,13 @@ class Agent:
                 finally:
                     fcntl.flock(f, fcntl.LOCK_UN)
             return
-        if msvcrt is not None:
+        if sys.platform == "win32":
+            import msvcrt
+
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             if not lock_path.exists() or lock_path.stat().st_size == 0:
-                try:
+                with contextlib.suppress(OSError):
                     lock_path.write_bytes(b"0")
-                except OSError:
-                    pass
             with lock_path.open("r+b") as f:
                 f.seek(0)
                 try:
@@ -221,11 +224,9 @@ class Agent:
                 try:
                     yield
                 finally:
-                    try:
+                    with contextlib.suppress(OSError):
                         f.seek(0)
                         msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
             return
         yield
 
@@ -251,7 +252,7 @@ class Agent:
     def _save_meta(self) -> None:
         self.meta["elapsed_s"] = round(time.time() - float(self.meta["t0"]), 1)
         write_json_atomic(self.state_dir / "meta.json", self.meta)
-        write_json_atomic(self.session_dir / "config.json", self.cfg)
+        save_config(self.session_dir / "config.toml", self.cfg, comment_none=False)
 
     def _load_meta(self) -> bool:
         p = self.state_dir / "meta.json"
@@ -263,8 +264,8 @@ class Agent:
                 self.meta.update(loaded)
                 # Keep current CLI overrides for model/workdir if explicitly changed.
                 self.meta["workdir"] = str(self.workdir)
-                if self.cfg.get("model"):
-                    self.meta["model"] = self.cfg["model"]
+                if self.cfg.model is not None:
+                    self.meta["model"] = self.cfg.model
                 return True
         except (OSError, ValueError):
             pass
@@ -289,7 +290,7 @@ class Agent:
             source="btr",
             cwd=str(self.workdir),
             title=str(self.meta.get("title") or ""),
-            model=str(self.meta.get("model") or self.cfg.get("model") or ""),
+            model=str(self.meta.get("model") or self.cfg.model or ""),
             parent_id=str(self.meta.get("parent_id") or ""),
             started_at=utc_now_iso(),
             meta={
@@ -336,7 +337,7 @@ class Agent:
             source="btr",
             cwd=str(self.workdir),
             title=clean,
-            model=str(self.meta.get("model") or self.cfg.get("model") or ""),
+            model=str(self.meta.get("model") or self.cfg.model or ""),
             parent_id=str(self.meta.get("parent_id") or ""),
         )
         self._record_event("harness_note", role="harness", content=f"Renamed session to: {clean}", payload={"title": clean})
@@ -376,7 +377,7 @@ class Agent:
             self._save_meta()
         return {**info, "turn_number": turn_number_1based}
 
-    def fork(self, title: str | None = None, *, provider: Provider | None = None) -> Agent:
+    def fork(self, title: str | None = None, *, provider: ProviderProtocol | None = None) -> Agent:
         """Clone the current conversation into a new independent session linked via parent_id."""
         if not self._started:
             self.start()
@@ -395,7 +396,7 @@ class Agent:
         else:
             shutil.copyfile(new_dir / "transcript.json", new_dir / ".state" / "transcript.last_good.json")
 
-        write_json_atomic(new_dir / "config.json", self.cfg)
+        save_config(new_dir / "config.toml", self.cfg, comment_none=False)
         base_title = str(self.meta.get("title") or self.session_id)
         fork_title = (title or "").strip() or f"{base_title} (fork)"
         fork_meta = dict(self.meta)
@@ -415,12 +416,15 @@ class Agent:
             workdir=self.workdir,
             session_id=new_id,
             home=self.home,
-            provider_name=self.cfg.get("provider"),
-            shell_name=self.cfg.get("shell"),
-            model=self.cfg.get("model"),
-            reasoning_effort=self.cfg.get("reasoning_effort"),
-            max_turns=self.cfg.get("max_turns"),
-            cleanup_sessions=self.cfg.get("cleanup_sessions", self.cfg.get("cleanup_agy_sessions")),
+            provider_name=self.cfg.provider.value,
+            shell_name=self.cfg.shell.value,
+            model=self.cfg.model,
+            reasoning_effort=self.cfg.reasoning_effort.value if self.cfg.reasoning_effort else None,
+            max_turns=self.cfg.max_turns,
+            shell_timeout_s=self.cfg.shell_timeout_s,
+            provider_timeout_s=self.cfg.provider_timeout_s,
+            tool_output_max_chars=self.cfg.tool_output_max_chars,
+            cleanup_sessions=self.cfg.cleanup_sessions,
             provider=provider,
             shell=self.shell,
             observer=self.observer,
@@ -516,11 +520,9 @@ class Agent:
             self.shell.kill_proc(proc)
 
     def switch_model(self, model: str | None) -> None:
-        self.cfg["model"] = model
-        self.meta["model"] = model or ""
-        if hasattr(self.provider, "model"):
-            self.provider.model = model  # type: ignore[attr-defined]
-        self.provider.close()
+        self.cfg = self.cfg.with_overrides(model=model)
+        self.meta["model"] = self.cfg.model or ""
+        self.provider.set_model(self.cfg.model)
         self._need_reset = True
         self._save_meta()
 
@@ -589,7 +591,7 @@ class Agent:
                 self.session_id,
                 source="btr",
                 cwd=str(self.workdir),
-                model=str(m.get("model") or self.cfg.get("model") or ""),
+                model=str(m.get("model") or self.cfg.model or ""),
                 meta={
                     "session_dir": str(self.session_dir),
                     "provider": self.provider.name,
@@ -618,7 +620,7 @@ class Agent:
                         source="btr",
                         cwd=str(self.workdir),
                         title=first_line,
-                        model=str(self.meta.get("model") or self.cfg.get("model") or ""),
+                        model=str(self.meta.get("model") or self.cfg.model or ""),
                         parent_id=str(self.meta.get("parent_id") or ""),
                     )
                 self.meta["status"] = "running"
@@ -653,14 +655,14 @@ class Agent:
 
     def _run_turn_loop(self) -> tuple[str, str]:
         start_turn = int(self.meta["turn"])
-        max_turns = int(self.cfg.get("max_turns") or 100)
+        max_turns = self.cfg.max_turns
         empty_replies = 0
 
         shell_env = build_shell_env(
             home=self.home,
             memory_db=self.db_path,
             session_dir=self.session_dir,
-            scrub_secrets=bool(self.cfg.get("env_scrub_secrets", False)),
+            scrub_secrets=self.cfg.env_scrub_secrets,
         )
 
         while True:
@@ -704,8 +706,7 @@ class Agent:
 
             tc_dicts = [tc.to_dict() for tc in res.tool_calls]
             self.transcript.append_assistant(res.text, tc_dicts if tc_dicts else None)
-            if hasattr(self.provider, "mark_synced"):
-                self.provider.mark_synced(len(self.transcript.items))  # type: ignore[attr-defined]
+            self.provider.mark_synced(len(self.transcript.items))
 
             for k, tc in enumerate(res.tool_calls, 1):
                 self.meta["tool_calls"] += 1
@@ -718,7 +719,7 @@ class Agent:
                 out_file = self.out_dir / f"t{turn_num:03d}_c{k}.txt"
                 self._emit("tool_start", index=k, call=tc.to_dict(), output_path=str(out_file))
 
-                timeout_s = tc.timeout_s if tc.timeout_s is not None else int(self.cfg.get("shell_timeout_s") or 120)
+                timeout_s = tc.timeout_s if tc.timeout_s is not None else self.cfg.shell_timeout_s
                 if timeout_s < 1 or timeout_s > 86400:
                     shown = f"shell: timeout_s must be between 1 and 86400, got {timeout_s}; command not run"
                     self.transcript.append_tool_result(tc.id, command=tc.command, exit_code=-1, output=shown)
@@ -732,7 +733,7 @@ class Agent:
                     timeout_s=timeout_s,
                     out_file=out_file,
                     env=shell_env,
-                    max_chars=int(self.cfg.get("tool_output_max_chars") or 40_000),
+                    max_chars=self.cfg.tool_output_max_chars,
                     cancel_event=self._cancel,
                     on_proc=self._set_active_proc,
                 )
@@ -772,7 +773,7 @@ class Agent:
             self._handle_edit(self.transcript.detect_and_load_edit("mid_turn"))
 
             meter = self.status_line()
-            if self.cfg.get("status_line", True):
+            if self.cfg.status_line:
                 self.transcript.append_harness_note(meter)
             self.transcript.save()
             self._save_meta()

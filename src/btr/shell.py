@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import fnmatch
 import os
 import shutil
@@ -11,12 +12,11 @@ import sys
 import threading
 import time
 import uuid
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from .toolbox import tool_bin_dirs
+from .types import ShellContextPaths, ShellResult
 
 DEFAULT_SECRET_PATTERNS = ("*KEY*", "*SECRET*", "*TOKEN*")
 MAX_READ_BYTES = 4_000_000
@@ -25,27 +25,6 @@ _PWSH_MAX_ENCODED_CHARS = 12_000
 
 class ShellNotFoundError(FileNotFoundError):
     """Raised when the requested shell executable cannot be found or executed."""
-
-
-@dataclass(frozen=True, slots=True)
-class ShellContextPaths:
-    """Shell-visible paths advertised in `[SESSION CONTEXT]` (mapped by containerized shells)."""
-
-    workdir: str
-    session_dir: str
-    transcript_path: str
-    memory_db: str
-
-
-@dataclass
-class ShellResult:
-    exit_code: int
-    duration_s: float
-    killed: bool
-    output_path: str
-    shown_output: str
-    full_text: str
-    full_chars: int
 
 
 def _resolve_shell_binary(binary: str) -> str | None:
@@ -132,7 +111,7 @@ def _finalize_shell_output(
             half = MAX_READ_BYTES // 2
             raw = (
                 f.read(half)
-                + f"\n…[{body_size - MAX_READ_BYTES} bytes omitted here; full output: {shown_path}]…\n".encode("utf-8")
+                + f"\n…[{body_size - MAX_READ_BYTES} bytes omitted here; full output: {shown_path}]…\n".encode()
             )
             f.seek(size - half)
             raw += f.read()
@@ -213,7 +192,9 @@ def _wait_with_timeout(
         raise
 
 
-class ShellExecutor(ABC):
+class ShellExecutor:
+    """Base shell executor providing pass-through path mapping and default hooks."""
+
     shell_name: str = "shell"
 
     def validate(self) -> None:
@@ -240,7 +221,6 @@ class ShellExecutor(ABC):
             memory_db=self.map_path(memory_db),
         )
 
-    @abstractmethod
     def run(
         self,
         command: str,
@@ -252,13 +232,12 @@ class ShellExecutor(ABC):
         max_chars: int = 40_000,
         cancel_event: threading.Event | None = None,
         on_proc: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
-    ) -> ShellResult: ...
+    ) -> ShellResult:
+        raise NotImplementedError
 
     def kill_proc(self, proc: subprocess.Popen[bytes]) -> None:
-        try:
+        with contextlib.suppress(OSError):
             proc.kill()
-        except OSError:
-            pass
 
 
 class PosixBashExecutor(ShellExecutor):
@@ -282,10 +261,8 @@ class PosixBashExecutor(ShellExecutor):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError, AttributeError):
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except OSError:
-                pass
 
     def kill_proc(self, proc: subprocess.Popen[bytes]) -> None:
         self._kill_group(proc)
@@ -378,7 +355,7 @@ class PowerShellExecutor(ShellExecutor):
     @staticmethod
     def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
         if os.name == "nt":
-            try:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
                     ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                     stdout=subprocess.DEVNULL,
@@ -387,8 +364,6 @@ class PowerShellExecutor(ShellExecutor):
                     timeout=5,
                     check=False,
                 )
-            except (OSError, subprocess.SubprocessError):
-                pass
             try:
                 if proc.poll() is None:
                     proc.kill()
@@ -461,27 +436,33 @@ class PowerShellExecutor(ShellExecutor):
                 str(temp_script),
             ]
 
-        popen_kwargs: dict[str, object] = {}
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        else:
-            popen_kwargs["start_new_session"] = True
-
         display_out = self.map_path(out_file)
         try:
             with out_file.open("wb") as f:
                 f.write(prefix.encode("utf-8", errors="replace"))
                 f.flush()
 
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(cwd),
-                    stdout=f,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    **popen_kwargs,
-                )
+                if sys.platform == "win32":
+                    creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(cwd),
+                        stdout=f,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env=env,
+                        creationflags=creationflags,
+                    )
+                else:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(cwd),
+                        stdout=f,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env=env,
+                        start_new_session=True,
+                    )
                 if on_proc:
                     on_proc(proc)
                 try:
@@ -505,10 +486,8 @@ class PowerShellExecutor(ShellExecutor):
             )
         finally:
             if temp_script is not None:
-                try:
+                with contextlib.suppress(OSError):
                     temp_script.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
         dur = time.monotonic() - t0
         return _finalize_shell_output(

@@ -25,7 +25,7 @@ class TestAgyLive(unittest.TestCase):
                 home=home,
                 model="gemini-4-hydrogen-low",
                 max_turns=6,
-                cleanup_agy_sessions=True,
+                cleanup_sessions=True,
             )
             try:
                 status, reply = agent.submit(

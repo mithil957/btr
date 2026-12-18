@@ -19,8 +19,6 @@ from .memory import main as mem_main
 from .render import (
     BOLD,
     CYAN,
-    DIM,
-    GREEN,
     RED,
     RESET,
     YELLOW,
@@ -271,13 +269,13 @@ def _print_banner(agent: Agent, *, resumed: bool, err_color: bool) -> None:
         title=str(agent.meta.get("title") or ""),
         provider=agent.provider.name,
         shell=agent.shell.shell_name,
-        model=str(agent.meta.get("model") or agent.cfg.get("model") or ""),
+        model=str(agent.meta.get("model") or agent.cfg.model or ""),
         workdir=str(agent.workdir),
         memory_sessions=s_count,
         memory_events=e_count,
         resumed=resumed,
         parent_id=str(agent.meta.get("parent_id") or ""),
-        show_thinking=bool(agent.cfg.get("show_thinking", True)),
+        show_thinking=agent.cfg.show_thinking,
         color=err_color,
     )
     print(banner, file=sys.stderr, flush=True)
@@ -299,7 +297,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
     err_color = supports_color(sys.stderr)
     out_color = supports_color(sys.stdout)
 
-    state = {"show_thinking": bool(agent.cfg.get("show_thinking", True))}
+    state = {"show_thinking": agent.cfg.show_thinking}
 
     def _make_obs() -> Any:
         if quiet:
@@ -312,7 +310,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
 
     agent.observer = _make_obs()
     resumed = agent.start()
-    state["show_thinking"] = bool(agent.cfg.get("show_thinking", True))
+    state["show_thinking"] = agent.cfg.show_thinking
     _print_banner(agent, resumed=resumed, err_color=err_color)
     if resumed:
         recap = render_refresher(agent.transcript.recent_exchanges(2), color=err_color)
@@ -356,7 +354,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     f"title:      {agent.meta.get('title') or '(untitled)'}\n"
                     f"{parent_line}"
                     f"backend:    {agent.provider.name} ({agent.shell.shell_name})\n"
-                    f"model:      {agent.meta.get('model') or agent.cfg.get('model') or f'({agent.provider.name} default)'}\n"
+                    f"model:      {agent.meta.get('model') or agent.cfg.model or f'({agent.provider.name} default)'}\n"
                     f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
                     f"transcript: {agent.transcript.path}\n"
                     f"memory_db:  {agent.db_path}\n"
@@ -379,7 +377,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     else:
                         print("Usage: /thinking [on|off]", file=sys.stderr)
                         continue
-                    agent.cfg["show_thinking"] = state["show_thinking"]
+                    agent.cfg = agent.cfg.with_overrides(show_thinking=state["show_thinking"])
                     agent._save_meta()
                     print(f"thinking display: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
                 continue
@@ -400,12 +398,12 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                 parts = line.split(maxsplit=1)
                 fork_title = parts[1].strip() if len(parts) > 1 else None
                 old_id = agent.session_id
-                old_cleanup = bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True)))
+                old_cleanup = agent.cfg.cleanup_sessions
                 forked = agent.fork(title=fork_title)
                 forked.observer = _make_obs()
                 agent.close(cleanup=old_cleanup)
                 agent = forked
-                state["show_thinking"] = bool(agent.cfg.get("show_thinking", True))
+                state["show_thinking"] = agent.cfg.show_thinking
                 _print_banner(agent, resumed=False, err_color=err_color)
                 print(f"Forked from {old_id}. Run `/resume {old_id}` to jump back anytime.", file=sys.stderr)
                 continue
@@ -494,7 +492,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     continue
 
                 old_home = agent.home
-                old_cleanup = bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True)))
+                old_cleanup = agent.cfg.cleanup_sessions
                 agent.close(cleanup=old_cleanup)
                 agent = Agent(
                     session_id=target_id,
@@ -502,7 +500,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     observer=_make_obs(),
                 )
                 agent.start()
-                state["show_thinking"] = bool(agent.cfg.get("show_thinking", True))
+                state["show_thinking"] = agent.cfg.show_thinking
                 _print_banner(agent, resumed=True, err_color=err_color)
                 recap = render_refresher(agent.transcript.recent_exchanges(2), color=err_color)
                 if recap:
@@ -513,21 +511,21 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                 parts = line.split(maxsplit=1)
                 default_lbl = f"({agent.provider.name} default)"
                 if len(parts) == 1:
-                    print(f"model: {agent.meta.get('model') or agent.cfg.get('model') or default_lbl}", file=sys.stderr)
+                    print(f"model: {agent.meta.get('model') or agent.cfg.model or default_lbl}", file=sys.stderr)
                 else:
                     new_m = parts[1].strip()
                     agent.switch_model(None if new_m.lower() in ("default", "none") else new_m)
-                    print(f"switched model to: {agent.cfg.get('model') or default_lbl}", file=sys.stderr)
+                    print(f"switched model to: {agent.cfg.model or default_lbl}", file=sys.stderr)
                 continue
 
             if line == "/new":
                 old_workdir = agent.workdir
                 old_home = agent.home
-                old_provider = agent.cfg.get("provider")
-                old_shell = agent.cfg.get("shell")
-                old_model = agent.cfg.get("model")
-                old_effort = agent.cfg.get("reasoning_effort")
-                old_cleanup = bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True)))
+                old_provider = agent.cfg.provider.value
+                old_shell = agent.cfg.shell.value
+                old_model = agent.cfg.model
+                old_effort = agent.cfg.reasoning_effort.value if agent.cfg.reasoning_effort else None
+                old_cleanup = agent.cfg.cleanup_sessions
                 old_thinking = state["show_thinking"]
                 agent.close(cleanup=old_cleanup)
                 agent = Agent(
@@ -540,7 +538,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                     cleanup_sessions=old_cleanup,
                     observer=_make_obs(),
                 )
-                agent.cfg["show_thinking"] = old_thinking
+                agent.cfg = agent.cfg.with_overrides(show_thinking=old_thinking)
                 agent.start()
                 _print_banner(agent, resumed=False, err_color=err_color)
                 continue
@@ -565,7 +563,7 @@ def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
                 print()
                 print(render_markdown(reply, color=out_color))
     finally:
-        agent.close(cleanup=bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True))))
+        agent.close(cleanup=agent.cfg.cleanup_sessions)
 
 
 def _build_root_parser() -> argparse.ArgumentParser:
@@ -653,11 +651,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"btr: {exc}", file=sys.stderr)
         return 1
     if args.no_thinking:
-        agent.cfg["show_thinking"] = False
+        agent.cfg = agent.cfg.with_overrides(show_thinking=False)
 
     if args.prompt is not None:
         if not args.quiet:
-            show_t = bool(agent.cfg.get("show_thinking", True))
+            show_t = agent.cfg.show_thinking
             agent.observer = make_observer(stream=sys.stderr, get_show_thinking=lambda: show_t)
         t0 = time.monotonic()
         try:
@@ -670,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\n[btr] interrupted.", file=sys.stderr)
             return 130
         finally:
-            agent.close(cleanup=bool(agent.cfg.get("cleanup_sessions", agent.cfg.get("cleanup_agy_sessions", True))))
+            agent.close(cleanup=agent.cfg.cleanup_sessions)
 
         if args.json:
             envelope = {

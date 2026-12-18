@@ -78,9 +78,8 @@ class TestShellHelpers(unittest.TestCase):
             default_shell_executor("fish")
 
         # Missing shell fails fast at resolution time.
-        with mock.patch("btr.shell.shutil.which", return_value=None):
-            with self.assertRaises(ShellNotFoundError):
-                default_shell_executor("pwsh")
+        with mock.patch("btr.shell.shutil.which", return_value=None), self.assertRaises(ShellNotFoundError):
+            default_shell_executor("pwsh")
 
         # Available pwsh binary passes validation.
         with tempfile.TemporaryDirectory() as tmp:

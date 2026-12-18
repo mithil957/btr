@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import threading
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -399,10 +399,8 @@ class AgyProvider(Provider):
             pass
         for pipe in (proc.stdout, proc.stderr):
             if pipe and not pipe.closed:
-                try:
+                with contextlib.suppress(OSError):
                     pipe.close()
-                except OSError:
-                    pass
 
     def cleanup(self) -> None:
         """Delete ephemeral `btr-bare` AGY conversations spawned by this provider."""
@@ -411,7 +409,7 @@ class AgyProvider(Provider):
             return
         ids = list(dict.fromkeys(self.spawned_conversation_ids))
         self.spawned_conversation_ids.clear()
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 [self.agy_bin, "conversations", "clean", "--yes", *ids],
                 stdout=subprocess.DEVNULL,
@@ -421,5 +419,3 @@ class AgyProvider(Provider):
                 env=_clean_agy_env(),
                 check=False,
             )
-        except (OSError, subprocess.SubprocessError):
-            pass
