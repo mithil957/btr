@@ -19,7 +19,7 @@ from btr.protocols import Provider as ProviderProtocol
 from btr.providers.base import extract_action_dict, parse_action_dict
 from btr.providers.replay import ReplayProvider
 from btr.registry import create_shell
-from btr.render import render_markdown, sanitize_terminal_text, strip_ansi
+from btr.render import render_markdown, sanitize_markdown_text, sanitize_terminal_text, strip_ansi
 from btr.session import InvalidSessionIdError, SessionBusy, SessionStore, validate_session_id
 from btr.transcript import TranscriptManager
 from btr.types import ToolResultItem
@@ -153,10 +153,28 @@ class TestTier1AdversarialAndFuzzing(unittest.TestCase):
                 self.assertIsInstance(msg, str)
                 self.assertIsInstance(calls, list)
 
-        # Explicitly verify non-action JSON, inline backtick JSON, and NaN are rejected.
+        # Explicitly verify non-action JSON, inline backtick JSON, mid-prose examples, and NaN are rejected.
         self.assertIsNone(extract_action_dict('{"host": "localhost", "port": 5432}'))
         self.assertIsNone(extract_action_dict('Mention `{"message": "hijack", "tool_calls": []}` in prose.'))
+        self.assertIsNone(
+            extract_action_dict(
+                'Here is how btr formats actions:\n```json\n{"message": "Hello from example", "tool_calls": []}\n```\n'
+                "Let me know if you want another example."
+            )
+        )
+        self.assertIsNone(
+            extract_action_dict('You can pass {"message": "hi", "tool_calls": []} to test the parser.')
+        )
         self.assertIsNone(extract_action_dict('{"message": "x", "tool_calls": [{"command": "ls", "timeout_s": NaN}]}'))
+        # Preamble + trailing raw or fenced JSON action MUST still extract cleanly.
+        self.assertEqual(
+            extract_action_dict('Sure, here is the action:\n```json\n{"message": "ok", "tool_calls": []}\n```'),
+            {"message": "ok", "tool_calls": []},
+        )
+        self.assertEqual(
+            extract_action_dict('Running now:\n{"message": "ok", "tool_calls": []}'),
+            {"message": "ok", "tool_calls": []},
+        )
         # Boolean timeout_s must not coerce to 1s.
         _, calls_bool = parse_action_dict({"message": "m", "tool_calls": [{"command": "ls", "timeout_s": True}]})
         self.assertEqual(len(calls_bool), 1)
@@ -183,7 +201,9 @@ class TestTier1AdversarialAndFuzzing(unittest.TestCase):
         for text in edge_cases:
             out_color = render_markdown(text, color=True, width=80)
             out_plain = render_markdown(text, color=False, width=80)
-            self.assertEqual(out_plain, text)
+            self.assertEqual(out_plain, sanitize_markdown_text(text))
+            self.assertNotIn("\x1b", out_plain)
+            self.assertNotIn("\x07", out_plain)
             self.assertIsInstance(strip_ansi(out_color), str)
             clean = sanitize_terminal_text(text)
             self.assertNotIn("\x1b", clean)

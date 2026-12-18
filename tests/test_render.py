@@ -23,6 +23,7 @@ from btr.render import (
     render_refresher,
     render_rewind_picker,
     render_session_picker,
+    sanitize_markdown_text,
     sanitize_terminal_text,
     strip_ansi,
 )
@@ -139,22 +140,43 @@ class TestRender(unittest.TestCase):
         self.assertIn("✓ exit 0 (0.4s)", out)
         self.assertIn("-80%", out)
 
-    def test_markdown_preserves_python_dunders_and_handles_real_underscore_bold(self) -> None:
-        src = (
-            "Edit __init__.py and __main__.py now, check src/btr/__pycache__/x.pyc, "
-            "call __repr__(self), and inspect foo__bar__baz."
-        )
-        rendered = render_markdown(src, color=True)
-        self.assertEqual(strip_ansi(rendered), src)
-        self.assertNotIn(BOLD, rendered)
+    def test_markdown_preserves_python_dunders_and_bolds_asterisks_only(self) -> None:
+        cases = [
+            'if __name__ == "__main__": pass',
+            "Edit __init__.py and __real bold__",
+            (
+                "Edit __init__.py and __main__.py now, check src/btr/__pycache__/x.pyc, "
+                "call __repr__(self), and inspect foo__bar__baz."
+            ),
+        ]
+        for src in cases:
+            rendered = render_markdown(src, color=True)
+            self.assertEqual(strip_ansi(rendered), src)
+            self.assertNotIn(BOLD, rendered)
 
-        # Genuine underscore bold and asterisk bold still style properly.
-        bold_src = "This is __important note__ and __bold__. Also **strong**."
+        # Asterisk bold continues to style properly.
+        bold_src = "This is **important note** and **strong**."
         bold_out = render_markdown(bold_src, color=True)
-        self.assertEqual(strip_ansi(bold_out), "This is important note and bold. Also strong.")
+        self.assertEqual(strip_ansi(bold_out), "This is important note and strong.")
         self.assertIn(f"{BOLD}important note{RESET}", bold_out)
-        self.assertIn(f"{BOLD}bold{RESET}", bold_out)
         self.assertIn(f"{BOLD}strong{RESET}", bold_out)
+
+    def test_markdown_strips_untrusted_osc_csi_escapes_preserving_structure(self) -> None:
+        raw = "Normal text with \x1b]52;c;ZXZpbA==\x07 OSC and \x1b[31mred\x1b[0m\n\tIndented **bold**\x00"
+        out_color = render_markdown(raw, color=True)
+        self.assertNotIn("\x1b]52", out_color)
+        self.assertNotIn("\x07", out_color)
+        self.assertNotIn("ZXZpbA==", out_color)
+        self.assertNotIn("\x00", out_color)
+        self.assertIn("\n\tIndented ", out_color)
+        self.assertIn(f"{BOLD}bold{RESET}", out_color)
+        self.assertEqual(strip_ansi(out_color), "Normal text with  OSC and red\n\tIndented bold")
+
+        out_plain = render_markdown(raw, color=False)
+        self.assertEqual(out_plain, sanitize_markdown_text(raw))
+        self.assertNotIn("\x1b", out_plain)
+        self.assertNotIn("\x07", out_plain)
+        self.assertIn("\n\tIndented **bold**", out_plain)
 
     def test_markdown_table_preserves_pipes_in_code_and_escaped_pipes(self) -> None:
         md = (

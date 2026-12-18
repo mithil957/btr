@@ -39,6 +39,7 @@ _CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ESC_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_KEEP_WS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
@@ -48,7 +49,7 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$
 
 _INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
-_BOLD_RE = re.compile(r"\*\*(?!\s)(.+?)(?<!\s)\*\*|(?<![\w/\\])__(?!\s)(.+?)(?<!\s)__(?![\w/\\(]|\.\w)")
+_BOLD_RE = re.compile(r"\*\*(?!\s)(.+?)(?<!\s)\*\*")
 _ITALIC_RE = re.compile(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
 
 
@@ -57,11 +58,20 @@ def strip_ansi(text: str) -> str:
 
 
 def sanitize_terminal_text(text: str) -> str:
-    """Strip ANSI CSI/OSC escape sequences and ASCII control bytes from untrusted terminal labels."""
+    """Strip ANSI CSI/OSC escape sequences and ASCII control bytes from untrusted single-line terminal labels."""
     s = _OSC_RE.sub("", text)
     s = _CSI_RE.sub("", s)
     s = _ESC_OTHER_RE.sub("", s)
     return _CTRL_RE.sub(" ", s)
+
+
+def sanitize_markdown_text(text: str) -> str:
+    """Strip untrusted OSC/CSI/ESC sequences and C0 control bytes while preserving newlines and tabs."""
+    s = _OSC_RE.sub("", text)
+    s = _CSI_RE.sub("", s)
+    s = _ESC_OTHER_RE.sub("", s)
+    s = s.replace("\r\n", "\n").replace("\r", "")
+    return _CTRL_KEEP_WS_RE.sub("", s)
 
 
 def _enable_windows_vt(stream: TextIO) -> bool:
@@ -212,7 +222,7 @@ def _render_inline(text: str, *, color: bool, base_style: str = "") -> str:
             out.append(f"{prefix}{part[1:-1]}{restore}")
             continue
         seg = _LINK_RE.sub(lambda m: f"{BOLD}{m.group(1)}{RESET}{DIM} ({m.group(2)}){restore}", part)
-        seg = _BOLD_RE.sub(lambda m: f"{BOLD}{m.group(1) or m.group(2)}{restore}", seg)
+        seg = _BOLD_RE.sub(lambda m: f"{BOLD}{m.group(1)}{restore}", seg)
         seg = _ITALIC_RE.sub(lambda m: f"{ITALIC}{m.group(1)}{restore}", seg)
         out.append(seg)
     return "".join(out)
@@ -293,12 +303,15 @@ def _render_table(rows: list[list[str]], *, color: bool) -> list[str]:
 
 
 def render_markdown(text: str, *, color: bool = True, width: int | None = None) -> str:
-    """Pretty-print Markdown with pure ANSI styling. When color=False, returns plain text untouched."""
-    if not color or not text:
+    """Pretty-print Markdown with pure ANSI styling after stripping untrusted terminal escape sequences."""
+    if not text:
         return text
+    clean = sanitize_markdown_text(text)
+    if not color or not clean:
+        return clean
 
     w = min(max(_term_width(width), 40), 100)
-    raw_lines = text.splitlines()
+    raw_lines = clean.splitlines()
     out: list[str] = []
     i = 0
     n = len(raw_lines)

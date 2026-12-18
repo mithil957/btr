@@ -144,6 +144,7 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
 
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
+_TRAILING_FENCE_ONLY_RE = re.compile(r"^\s*(?:```+\s*)?$")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -201,8 +202,8 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
         if _is_action_dict(obj):
             return obj
 
-    # 3. Embedded standalone JSON action object (e.g. model added brief wrapper text around JSON).
-    # Require BOTH `message` (str) and `tool_calls` (list), and ignore inline-code snippets inside prose.
+    # 3. Embedded trailing JSON action object (tolerates brief model preamble before a trailing JSON action,
+    #    while refusing to hijack JSON examples embedded mid-prose with text both before and after).
     dec = json.JSONDecoder(parse_constant=_reject_json_constant)
     candidates: list[dict[str, Any]] = []
     idx = 0
@@ -215,7 +216,11 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
         except ValueError:
             idx = pos + 1
             continue
-        if _is_action_dict(obj, require_both=True) and not _is_inline_code_wrapped(s, pos, end):
+        if (
+            _is_action_dict(obj, require_both=True)
+            and not _is_inline_code_wrapped(s, pos, end)
+            and _TRAILING_FENCE_ONLY_RE.fullmatch(s[end:]) is not None
+        ):
             candidates.append(obj)
         idx = max(pos + 1, end)
 

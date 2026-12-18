@@ -13,14 +13,34 @@ from typing import Any
 from .shell import (
     ShellExecutor,
     ShellNotFoundError,
-    _failed_launch_result,
-    _finalize_shell_output,
-    _kill_process_tree_async,
+    failed_launch_result,
+    finalize_shell_output,
+    kill_process_tree_async,
 )
 from .toolbox import ensure_builtin_shims, tool_bin_dirs
 from .types import ShellContextPaths, ShellResult
 
 __all__ = ["DockerShellExecutor"]
+
+# Starts `bash -c <cmd>` in a brand-new POSIX session (`setsid`) so its PID is guaranteed to be
+# the process-group leader for clean timeout/cancel tree kills across all Linux container images.
+_GUEST_EXEC_LAUNCHER = (
+    "import os, subprocess, sys\n"
+    "pgid_file, cmd = sys.argv[1], sys.argv[2]\n"
+    "tool_path = os.environ.get('BTR_TOOL_PATH', '')\n"
+    "if tool_path:\n"
+    "    os.environ['PATH'] = tool_path + ':' + os.environ.get('PATH', '')\n"
+    "proc = subprocess.Popen(['bash', '-c', cmd], start_new_session=True)\n"
+    "with open(pgid_file, 'w', encoding='utf-8') as f:\n"
+    "    f.write(f'{proc.pid}\\n')\n"
+    "try:\n"
+    "    raise SystemExit(proc.wait())\n"
+    "finally:\n"
+    "    try:\n"
+    "        os.unlink(pgid_file)\n"
+    "    except OSError:\n"
+    "        pass\n"
+)
 
 
 class DockerShellExecutor(ShellExecutor):
@@ -146,6 +166,7 @@ class DockerShellExecutor(ShellExecutor):
             "run",
             "-d",
             "--rm",
+            "--init",
             "-v",
             f"{self.host_workdir}:{self.guest_workdir}",
             "-v",
@@ -232,16 +253,12 @@ class DockerShellExecutor(ShellExecutor):
         command: str,
         guest_cwd: str,
         guest_session_dir: str,
+        guest_session_id: str,
+        guest_transcript: str,
         guest_memory_db: str,
         guest_tool_path: str,
         pgid_file: str,
     ) -> list[str]:
-        wrapper = (
-            'export PATH="$BTR_TOOL_PATH:$PATH"; '
-            f'echo $$ > "{pgid_file}"; '
-            f'trap \'rm -f "{pgid_file}"\' EXIT; '
-            'bash -c "$1"'
-        )
         return [
             self.docker_bin,
             "exec",
@@ -258,29 +275,48 @@ class DockerShellExecutor(ShellExecutor):
             "-e",
             f"BTR_SESSION_DIR={guest_session_dir}",
             "-e",
+            f"BTR_SESSION_ID={guest_session_id}",
+            "-e",
+            f"BTR_TRANSCRIPT={guest_transcript}",
+            "-e",
             f"BTR_TOOL_PATH={guest_tool_path}",
             container_id,
-            "bash",
+            self.guest_python,
             "-c",
-            wrapper,
-            "_",
+            _GUEST_EXEC_LAUNCHER,
+            pgid_file,
             command,
         ]
 
     async def _kill_guest_pgid(self, container_id: str, pgid_file: str) -> None:
-        kill_script = (
-            f'p=$(cat "{pgid_file}" 2>/dev/null); '
-            f'rm -f "{pgid_file}"; '
-            '[ -n "$p" ] && kill -KILL -"$p" "$p" 2>/dev/null || true'
+        kill_code = (
+            "import os, signal, sys\n"
+            "pf = sys.argv[1]\n"
+            "try:\n"
+            "    raw = open(pf, encoding='utf-8').read().strip()\n"
+            "except OSError:\n"
+            "    raw = ''\n"
+            "try:\n"
+            "    os.unlink(pf)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "if raw.isdigit():\n"
+            "    pgid = int(raw)\n"
+            "    for fn in (os.killpg, os.kill):\n"
+            "        try:\n"
+            "            fn(pgid, signal.SIGKILL)\n"
+            "        except OSError:\n"
+            "            pass\n"
         )
-        with contextlib.suppress(OSError, asyncio.TimeoutError):
+        with contextlib.suppress(OSError, TimeoutError):
             proc = await asyncio.create_subprocess_exec(
                 self.docker_bin,
                 "exec",
                 container_id,
-                "sh",
+                self.guest_python,
                 "-c",
-                kill_script,
+                kill_code,
+                pgid_file,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -304,6 +340,13 @@ class DockerShellExecutor(ShellExecutor):
         guest_cwd = self.map_path(cwd)
         raw_sess = env.get("BTR_SESSION_DIR")
         guest_sess = self.map_path(Path(raw_sess)) if raw_sess else f"{self.guest_home}/sessions"
+        guest_sess_id = env.get("BTR_SESSION_ID") or (Path(raw_sess).name if raw_sess else "")
+        raw_transcript = env.get("BTR_TRANSCRIPT")
+        guest_transcript = (
+            self.map_path(Path(raw_transcript))
+            if raw_transcript
+            else f"{guest_sess.rstrip('/')}/transcript.json"
+        )
         raw_db = env.get("BTR_MEMORY_DB")
         guest_db = self.map_path(Path(raw_db)) if raw_db else f"{self.guest_home}/memory.db"
         guest_tool_path = self._guest_tool_path()
@@ -314,6 +357,8 @@ class DockerShellExecutor(ShellExecutor):
             command=command,
             guest_cwd=guest_cwd,
             guest_session_dir=guest_sess,
+            guest_session_id=guest_sess_id,
+            guest_transcript=guest_transcript,
             guest_memory_db=guest_db,
             guest_tool_path=guest_tool_path,
             pgid_file=pgid_file,
@@ -342,17 +387,17 @@ class DockerShellExecutor(ShellExecutor):
                 except TimeoutError:
                     killed = True
                     await self._kill_guest_pgid(cid, pgid_file)
-                    await _kill_process_tree_async(proc)
+                    await kill_process_tree_async(proc)
                     rc = -1
                 except asyncio.CancelledError:
                     await self._kill_guest_pgid(cid, pgid_file)
-                    await _kill_process_tree_async(proc)
+                    await kill_process_tree_async(proc)
                     raise
                 finally:
                     if self._active_proc is proc:
                         self._active_proc = None
         except OSError as exc:
-            return _failed_launch_result(
+            return failed_launch_result(
                 out_file=out_file,
                 prefix=prefix,
                 exc=exc,
@@ -361,7 +406,7 @@ class DockerShellExecutor(ShellExecutor):
             )
 
         dur = time.monotonic() - t0
-        return _finalize_shell_output(
+        return finalize_shell_output(
             out_file=out_file,
             prefix=prefix,
             rc=rc,

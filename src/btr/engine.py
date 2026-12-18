@@ -259,6 +259,8 @@ class TurnEngine:
                 home=self.session.home,
                 memory_db=self.session.db_path,
                 session_dir=self.session.session_dir,
+                session_id=self.session.session_id,
+                transcript_path=self.session.transcript.path,
                 scrub_secrets=self.session.config.env_scrub_secrets,
             )
 
@@ -282,28 +284,31 @@ class TurnEngine:
 
                 header = format_session_header(self.session, self.shell)
                 try:
-                    self._has_called_provider = True
-                    res = await self.provider.step(
-                        self.session.transcript.items,
-                        session_header=header,
-                        reset=self._need_reset,
-                    )
-                    self._need_reset = False
-                    self.session.transcript.mark_accepted()
-                except ProviderTransientError as exc:
-                    self.session.append_log(
-                        f"transient provider error ({exc}); retrying without discarding transcript edit"
-                    )
-                    self._need_reset = True
-                    res = await self.provider.step(
-                        self.session.transcript.items,
-                        session_header=header,
-                        reset=True,
-                    )
+                    try:
+                        self._has_called_provider = True
+                        res = await self.provider.step(
+                            self.session.transcript.items,
+                            session_header=header,
+                            reset=self._need_reset,
+                        )
+                    except ProviderTransientError as exc:
+                        self.session.append_log(
+                            f"transient provider error ({exc}); retrying without discarding transcript edit"
+                        )
+                        self._need_reset = True
+                        res = await self.provider.step(
+                            self.session.transcript.items,
+                            session_header=header,
+                            reset=True,
+                        )
                     self._need_reset = False
                     self.session.transcript.mark_accepted()
                 except ProviderError as exc:
-                    if self.session.transcript.edited_pending and self.session.transcript.rollback_to_last_good():
+                    if (
+                        not isinstance(exc, ProviderTransientError)
+                        and self.session.transcript.edited_pending
+                        and self.session.transcript.rollback_to_last_good()
+                    ):
                         note = (
                             f"[btr] model call failed after transcript.json edit ({exc}); "
                             "restored last accepted transcript."

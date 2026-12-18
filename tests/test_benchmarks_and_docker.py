@@ -21,7 +21,7 @@ from benchmarks.runner import _prepare_sandbox, _run_verifier_local, discover_ta
 
 from btr.docker_shell import DockerShellExecutor
 from btr.protocols import ShellExecutor as ShellExecutorProtocol
-from btr.shell import ShellNotFoundError
+from btr.shell import ShellNotFoundError, build_shell_env
 from btr.types import ShellContextPaths
 
 
@@ -175,22 +175,39 @@ class TestBenchmarksAndDockerShell(unittest.TestCase):
             self.assertEqual(dsh.map_path(Path("/unmounted/outside.txt")), "/unmounted/outside.txt")
 
             start_cmd = dsh._build_start_cmd()
+            self.assertIn("--init", start_cmd)
             self.assertIn(f"{work}:/workspace", start_cmd)
             self.assertIn(f"{home}:/btr_home", start_cmd)
             self.assertTrue(any(arg.endswith(":/btr_src/btr:ro") for arg in start_cmd))
+
+            # Verify build_shell_env exposes BTR_SESSION_ID and BTR_TRANSCRIPT alongside BTR_SESSION_DIR.
+            env = build_shell_env(
+                home=home,
+                memory_db=home / "memory.db",
+                session_dir=home / "sessions" / "s1",
+                session_id="s1",
+                transcript_path=home / "sessions" / "s1" / "transcript.json",
+            )
+            self.assertEqual(env["BTR_SESSION_ID"], "s1")
+            self.assertEqual(env["BTR_TRANSCRIPT"], str(home / "sessions" / "s1" / "transcript.json"))
 
             exec_cmd = dsh._build_exec_cmd(
                 container_id="cid-123",
                 command="echo 'hi $USER'",
                 guest_cwd="/workspace",
                 guest_session_dir="/btr_home/sessions/s1",
+                guest_session_id="s1",
+                guest_transcript="/btr_home/sessions/s1/transcript.json",
                 guest_memory_db="/btr_home/memory.db",
                 guest_tool_path="/btr_home/bin",
                 pgid_file="/tmp/.btr_pgid_test",
             )
             self.assertIn("PYTHONPATH=/btr_src", exec_cmd)
             self.assertIn("BTR_PYTHON=python3", exec_cmd)
-            self.assertEqual(exec_cmd[-2:], ["_", "echo 'hi $USER'"])
+            self.assertIn("BTR_SESSION_ID=s1", exec_cmd)
+            self.assertIn("BTR_TRANSCRIPT=/btr_home/sessions/s1/transcript.json", exec_cmd)
+            self.assertIn("start_new_session=True", exec_cmd[-3])
+            self.assertEqual(exec_cmd[-2:], ["/tmp/.btr_pgid_test", "echo 'hi $USER'"])
 
             attached = DockerShellExecutor.attach("cid-ext", host_workdir=work, host_home=home)
             self.assertEqual(attached.container_id, "cid-ext")

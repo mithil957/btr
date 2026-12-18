@@ -36,6 +36,7 @@ class SessionRuntime:
         provider: Provider,
         session: Session | None = None,
         provider_factory: ProviderFactory | None = None,
+        injected_provider: bool = False,
         pending_title: str = "",
         resumed: bool = False,
     ) -> None:
@@ -47,6 +48,7 @@ class SessionRuntime:
         self.shell = shell
         self.provider = provider
         self.provider_factory = provider_factory
+        self._injected_provider = injected_provider
         self.resumed = resumed
         self._session: Session | None = session
         self._engine: TurnEngine | None = (
@@ -112,6 +114,7 @@ class SessionRuntime:
             provider=built_provider,
             session=None,
             provider_factory=provider_factory,
+            injected_provider=(provider is not None and provider_factory is None),
             pending_title=title,
             resumed=False,
         )
@@ -151,6 +154,7 @@ class SessionRuntime:
                 provider=built_provider,
                 session=session,
                 provider_factory=provider_factory,
+                injected_provider=(provider is not None and provider_factory is None),
                 resumed=session.resumed if resumed is None else resumed,
             )
         except BaseException:
@@ -295,16 +299,29 @@ class SessionRuntime:
         else:
             self._pending_config = self._pending_config.with_overrides(show_thinking=enabled)
 
-    def spawn_fork(self, title: str | None = None) -> SessionRuntime:
+    def spawn_fork(
+        self,
+        title: str | None = None,
+        *,
+        provider: Provider | None = None,
+        provider_factory: ProviderFactory | None = None,
+    ) -> SessionRuntime:
         """Fork a materialized session using Ring 3 `session_ops.fork()` and the active provider factory."""
         if self._session is None:
             raise ValueError("nothing to fork yet (submit a prompt first)")
+        effective_factory = provider_factory if provider_factory is not None else self.provider_factory
+        if self._injected_provider and provider is None and effective_factory is None:
+            raise ValueError(
+                "cannot fork a SessionRuntime constructed with an injected provider without supplying "
+                "`provider` or `provider_factory`"
+            )
         forked_session = session_ops.fork(self.store, self._session, title=title)
         return SessionRuntime.from_session(
             store=self.store,
             session=forked_session,
             shell=self.shell,
-            provider_factory=self.provider_factory,
+            provider_factory=effective_factory,
+            provider=provider,
             resumed=False,
         )
 

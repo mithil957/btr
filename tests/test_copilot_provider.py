@@ -112,8 +112,15 @@ class TestCopilotProvider(unittest.TestCase):
         fenced = '```json\n{"message": "fenced ok", "tool_calls": []}\n```'
         self.assertEqual((extract_action_dict(fenced) or {}).get("message"), "fenced ok")
 
-        embedded = 'Sure, here you go:\n{"message": "embedded", "tool_calls": []}\nDone.'
-        self.assertEqual((extract_action_dict(embedded) or {}).get("message"), "embedded")
+        trailing = 'Sure, here you go:\n{"message": "embedded", "tool_calls": []}'
+        self.assertEqual((extract_action_dict(trailing) or {}).get("message"), "embedded")
+
+        trailing_fenced = 'Sure, here you go:\n```json\n{"message": "embedded fenced", "tool_calls": []}\n```'
+        self.assertEqual((extract_action_dict(trailing_fenced) or {}).get("message"), "embedded fenced")
+
+        # JSON surrounded by prose both before AND after must NOT be hijacked.
+        surrounded = 'Sure, here you go:\n{"message": "embedded", "tool_calls": []}\nDone.'
+        self.assertIsNone(extract_action_dict(surrounded))
 
         self.assertIsNone(extract_action_dict("Just plain prose without any JSON."))
 

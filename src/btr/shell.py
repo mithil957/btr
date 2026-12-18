@@ -17,6 +17,21 @@ from pathlib import Path
 from .toolbox import tool_bin_dirs
 from .types import ShellContextPaths, ShellResult
 
+__all__ = [
+    "DEFAULT_SECRET_PATTERNS",
+    "MAX_READ_BYTES",
+    "PosixBashExecutor",
+    "PowerShellExecutor",
+    "ShellExecutor",
+    "ShellNotFoundError",
+    "build_shell_env",
+    "default_shell_executor",
+    "failed_launch_result",
+    "finalize_shell_output",
+    "kill_process_tree_async",
+    "truncate_middle",
+]
+
 DEFAULT_SECRET_PATTERNS = ("*KEY*", "*SECRET*", "*TOKEN*")
 MAX_READ_BYTES = 4_000_000
 _PWSH_MAX_ENCODED_CHARS = 12_000
@@ -57,6 +72,8 @@ def build_shell_env(
     home: Path,
     memory_db: Path,
     session_dir: Path,
+    session_id: str | None = None,
+    transcript_path: Path | None = None,
     scrub_secrets: bool = False,
     extra_bin_dirs: list[Path] | None = None,
 ) -> dict[str, str]:
@@ -79,10 +96,12 @@ def build_shell_env(
     env["BTR_HOME"] = str(home)
     env["BTR_MEMORY_DB"] = str(memory_db)
     env["BTR_SESSION_DIR"] = str(session_dir)
+    env["BTR_SESSION_ID"] = session_id if session_id is not None else session_dir.name
+    env["BTR_TRANSCRIPT"] = str(transcript_path if transcript_path is not None else session_dir / "transcript.json")
     return env
 
 
-def _finalize_shell_output(
+def finalize_shell_output(
     *,
     out_file: Path,
     prefix: str,
@@ -131,7 +150,7 @@ def _finalize_shell_output(
     )
 
 
-def _failed_launch_result(
+def failed_launch_result(
     *,
     out_file: Path,
     prefix: str,
@@ -174,7 +193,7 @@ def _kill_proc_now(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
-async def _kill_process_tree_async(proc: asyncio.subprocess.Process) -> int:
+async def kill_process_tree_async(proc: asyncio.subprocess.Process) -> int:
     """Terminate *proc* (and its entire process group/tree) asynchronously and reap it."""
     if proc.returncode is not None:
         return proc.returncode
@@ -213,10 +232,10 @@ async def _wait_proc_with_timeout(
             rc = await proc.wait()
             return rc, False
     except TimeoutError:
-        rc = await _kill_process_tree_async(proc)
+        rc = await kill_process_tree_async(proc)
         return rc, True
     except asyncio.CancelledError:
-        await _kill_process_tree_async(proc)
+        await kill_process_tree_async(proc)
         raise
 
 
@@ -326,7 +345,7 @@ class PosixBashExecutor(ShellExecutor):
                     if self._active_proc is proc:
                         self._active_proc = None
         except OSError as exc:
-            return _failed_launch_result(
+            return failed_launch_result(
                 out_file=out_file,
                 prefix=prefix,
                 exc=exc,
@@ -335,7 +354,7 @@ class PosixBashExecutor(ShellExecutor):
             )
 
         dur = time.monotonic() - t0
-        return _finalize_shell_output(
+        return finalize_shell_output(
             out_file=out_file,
             prefix=prefix,
             rc=rc,
@@ -459,7 +478,7 @@ class PowerShellExecutor(ShellExecutor):
                     if self._active_proc is proc:
                         self._active_proc = None
         except OSError as exc:
-            return _failed_launch_result(
+            return failed_launch_result(
                 out_file=out_file,
                 prefix=prefix,
                 exc=exc,
@@ -472,7 +491,7 @@ class PowerShellExecutor(ShellExecutor):
                     temp_script.unlink(missing_ok=True)
 
         dur = time.monotonic() - t0
-        return _finalize_shell_output(
+        return finalize_shell_output(
             out_file=out_file,
             prefix=prefix,
             rc=rc,

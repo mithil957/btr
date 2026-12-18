@@ -411,13 +411,52 @@ class TestSessionOpsAndThreeRingArchitecture(unittest.TestCase):
         }
         self.assertEqual(public_methods, {"run_turn", "cancel"})
 
-        # Zero legacy *_agy_* keys and zero `if provider == "agy"` branches in core runtime/engine/session/cli.
+        # Zero legacy *_agy_* keys, zero raw SQL outside memory/, and zero cross-module private `_` imports!
         for py_file in src_root.rglob("*.py"):
             text = py_file.read_text(encoding="utf-8")
             self.assertNotIn("agy_conversation_ids", text, msg=f"Legacy key found in {py_file}")
             self.assertNotIn("cleanup_agy_sessions", text, msg=f"Legacy key found in {py_file}")
             if py_file.parent.name != "memory":
                 self.assertNotIn(".conn.execute", text, msg=f"Raw SQL outside memory/ in {py_file}")
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name.startswith("_") and not alias.name.startswith("__"),
+                            msg=f"Cross-module private import {alias.name!r} in {py_file}",
+                        )
+
+    def test_runtime_spawn_fork_refuses_silent_default_provider_when_injected(self) -> None:
+        store = SessionStore(self.home)
+        p1 = _ScriptedProvider([("Reply 1", "Thought 1")])
+
+        async def _drive() -> None:
+            async with SessionRuntime.pending(
+                store=store,
+                config=Config(workdir=str(self.workdir)),
+                provider=p1,
+            ) as runtime:
+                async for _ in runtime.run_turn("Seed turn"):
+                    pass
+                sessions_before = {d.name for d in (self.home / "sessions").iterdir()}
+
+                # Forking without a provider or provider_factory must raise ValueError (and create no orphan dir!).
+                with self.assertRaises(ValueError):
+                    runtime.spawn_fork("Should Fail")
+                sessions_after_err = {d.name for d in (self.home / "sessions").iterdir()}
+                self.assertEqual(sessions_after_err, sessions_before)
+
+                # Supplying an explicit provider override (or factory) succeeds cleanly without spawning AgyProvider!
+                p2 = _ScriptedProvider([("Fork reply", "Fork thought")])
+                async with runtime.spawn_fork("Explicit Provider Fork", provider=p2) as forked:
+                    self.assertIs(forked.provider, p2)
+                    self.assertEqual(forked.parent_id, runtime.session_id)
+                    async for _ in forked.run_turn("Fork turn"):
+                        pass
+                self.assertEqual(len(p2.calls), 1)
+
+        asyncio.run(_drive())
 
 
 if __name__ == "__main__":

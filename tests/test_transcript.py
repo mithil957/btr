@@ -334,6 +334,77 @@ class TestTranscript(unittest.TestCase):
         self.assertIsInstance(classify_provider_error("HTTP 502"), ProviderTransientError)
         self.assertIsInstance(classify_provider_error("HTTP 504"), ProviderTransientError)
 
+    def test_double_fault_transient_then_request_error_rolls_back_pending_edit(self) -> None:
+        provider = _ScriptedOutcomeProvider(
+            [
+                TurnResult(text="Turn 1 reply", tool_calls=[], usage=Usage(input_tokens=100, output_tokens=20)),
+                ProviderTransientError("HTTP 503 service unavailable"),
+                ProviderRequestError("HTTP 400 Bad Request: edited transcript invalid"),
+                TurnResult(text="Recovered after rollback", tool_calls=[], usage=Usage(input_tokens=110, output_tokens=20)),
+            ]
+        )
+        events_seen: list[HarnessEvent] = []
+        store = SessionStore(self.root / "home_df")
+
+        async def _drive() -> RunFinishedEvent:
+            with store.create(Config(workdir=str(self.root))) as session:
+                engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+                async for ev in engine.run_turn("First prompt"):
+                    events_seen.append(ev)
+                session.transcript.path.write_text(
+                    json.dumps({"items": [{"role": "summary", "content": "BROKEN_EDIT_FOR_MODEL"}]}),
+                    encoding="utf-8",
+                )
+                finished: RunFinishedEvent | None = None
+                async for ev in engine.run_turn("Second prompt"):
+                    events_seen.append(ev)
+                    if isinstance(ev, RunFinishedEvent):
+                        finished = ev
+                assert finished is not None
+                return finished
+
+        fin = asyncio.run(_drive())
+        self.assertEqual((fin.status, fin.response), ("done", "Recovered after rollback"))
+        self.assertTrue(any(isinstance(e, TranscriptRollbackEvent) for e in events_seen))
+        self.assertEqual(len(provider.calls), 4)
+        # Final call after rollback must preserve both First prompt and Second prompt and drop broken edit!
+        final_items = provider.calls[3]["items"]
+        self.assertEqual([it.content for it in final_items if isinstance(it, UserItem)], ["First prompt", "Second prompt"])
+        self.assertFalse(any(isinstance(it, CustomItem) and it.content == "BROKEN_EDIT_FOR_MODEL" for it in final_items))
+
+    def test_double_fault_transient_then_transient_preserves_pending_edit(self) -> None:
+        provider = _ScriptedOutcomeProvider(
+            [
+                TurnResult(text="Turn 1 reply", tool_calls=[], usage=Usage(input_tokens=100, output_tokens=20)),
+                ProviderTransientError("HTTP 503 service unavailable"),
+                ProviderTransientError("HTTP 503 still overloaded"),
+            ]
+        )
+        events_seen: list[HarnessEvent] = []
+        store = SessionStore(self.root / "home_df_tr")
+
+        async def _drive() -> tuple[RunFinishedEvent, list[TranscriptItem]]:
+            with store.create(Config(workdir=str(self.root))) as session:
+                engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+                async for ev in engine.run_turn("First prompt"):
+                    events_seen.append(ev)
+                session.transcript.path.write_text(
+                    json.dumps({"items": [{"role": "summary", "content": "KEEP_ME_ON_OUTAGE"}]}),
+                    encoding="utf-8",
+                )
+                finished: RunFinishedEvent | None = None
+                async for ev in engine.run_turn("Second prompt"):
+                    events_seen.append(ev)
+                    if isinstance(ev, RunFinishedEvent):
+                        finished = ev
+                assert finished is not None
+                return finished, list(session.transcript.items)
+
+        fin, items = asyncio.run(_drive())
+        self.assertEqual(fin.status, "error")
+        self.assertFalse(any(isinstance(e, TranscriptRollbackEvent) for e in events_seen))
+        self.assertTrue(any(isinstance(it, CustomItem) and it.content == "KEEP_ME_ON_OUTAGE" for it in items))
+
 
 if __name__ == "__main__":
     unittest.main()
