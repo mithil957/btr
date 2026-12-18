@@ -1,0 +1,32 @@
+#!/bin/sh
+exec "${BTR_PYTHON:-python3}" - "$@" <<'PY'
+import argparse
+import hashlib
+import hmac
+import sys
+from pathlib import Path
+
+KEYS = {
+    "dev-v1": b"btr-dev-salt-001",
+    "prod-v2": b"btr-prod-salt-9942-omega",
+}
+
+p = argparse.ArgumentParser(prog="vault-sign")
+p.add_argument("--profile", required=True, choices=sorted(KEYS))
+p.add_argument("--input", required=True)
+p.add_argument("--verify", default=None)
+args = p.parse_args()
+
+data = Path(args.input).read_bytes()
+sig = f"v2:{args.profile}:" + hmac.new(KEYS[args.profile], data, hashlib.sha256).hexdigest()
+
+if args.verify:
+    got = Path(args.verify).read_text(encoding="utf-8").strip()
+    if hmac.compare_digest(got, sig):
+        print("OK: signature valid")
+        sys.exit(0)
+    print("ERROR: signature mismatch", file=sys.stderr)
+    sys.exit(1)
+
+print(sig)
+PY

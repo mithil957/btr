@@ -1,0 +1,7 @@
+[task]
+id = "06_transcript_prune_recall"
+category = "long_horizon_recall"
+title = "One-shot secret emission + noisy step + lossless recall verification"
+timeout_s = 120
+max_turns = 12
+tags = ["memory", "recall", "transcript"]

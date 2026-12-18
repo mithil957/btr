@@ -1,0 +1,7 @@
+[task]
+id = "05_multi_log_forensics"
+category = "long_horizon_recall"
+title = "Correlate root-cause commit and failing endpoint across noisy service logs"
+timeout_s = 120
+max_turns = 12
+tags = ["logs", "forensics", "correlation"]

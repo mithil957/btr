@@ -1,0 +1,7 @@
+[task]
+id = "01_bugfix_rate_limiter"
+category = "bugfix"
+title = "Fix token-bucket rate limiter refill & burst bugs"
+timeout_s = 120
+max_turns = 12
+tags = ["python", "bugfix", "unittest"]

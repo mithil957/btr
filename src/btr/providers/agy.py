@@ -209,6 +209,45 @@ def _parse_action_payload(result_obj: dict[str, Any]) -> tuple[str, list[ToolCal
     return parse_action_dict(structured)
 
 
+parse_action_payload = _parse_action_payload
+
+
+def extract_usage_from_steps(steps: Sequence[dict[str, Any]]) -> tuple[Usage, str, str]:
+    """Aggregate usage (uncached + cache_read), thoughts, and resolved model from AGY transcript steps."""
+    in_tok = 0
+    cached_tok = 0
+    out_tok = 0
+    think_tok = 0
+    thoughts: list[str] = []
+    model = ""
+    for step in steps:
+        if step.get("type") != "PLANNER_RESPONSE":
+            continue
+        if step.get("model"):
+            model = str(step["model"])
+        t = str(step.get("thinking") or "").strip()
+        if t:
+            thoughts.append(t)
+        raw_u = step.get("usage")
+        if isinstance(raw_u, dict):
+            uncached = int(raw_u.get("input_tokens") or 0)
+            cached = int(raw_u.get("cache_read_tokens") or raw_u.get("cache_read_input_tokens") or 0)
+            in_tok += uncached + cached
+            cached_tok += cached
+            out_tok += int(raw_u.get("output_tokens") or 0)
+            think_tok += int(raw_u.get("thinking_tokens") or 0)
+    return (
+        Usage(
+            input_tokens=in_tok,
+            cached_tokens=cached_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+        ),
+        "\n\n".join(thoughts),
+        model,
+    )
+
+
 class AgyProvider(Provider):
     """Persistent async `agy --agent btr-bare --input-format stream-json --output-format stream-json --json-schema`."""
 

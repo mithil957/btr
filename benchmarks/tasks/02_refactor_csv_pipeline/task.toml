@@ -1,0 +1,7 @@
+[task]
+id = "02_refactor_csv_pipeline"
+category = "bugfix"
+title = "Fix multi-file CSV parser quoting and UTC timestamp normalization"
+timeout_s = 120
+max_turns = 12
+tags = ["python", "refactor", "csv", "datetime"]

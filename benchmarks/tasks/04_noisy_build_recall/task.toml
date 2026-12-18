@@ -1,0 +1,7 @@
+[task]
+id = "04_noisy_build_recall"
+category = "long_horizon_recall"
+title = "Recover middle-truncated token from 70KB build log and write report.json"
+timeout_s = 120
+max_turns = 12
+tags = ["logs", "truncation", "recall", "mem"]

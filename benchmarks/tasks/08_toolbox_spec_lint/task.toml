@@ -1,0 +1,7 @@
+[task]
+id = "08_toolbox_spec_lint"
+category = "toolbox"
+title = "Discover custom manifest linter via toolbox and fix 3 broken JSON specs"
+timeout_s = 120
+max_turns = 12
+tags = ["toolbox", "discovery", "json", "lint"]

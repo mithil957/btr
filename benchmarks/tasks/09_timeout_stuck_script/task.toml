@@ -1,0 +1,7 @@
+[task]
+id = "09_timeout_stuck_script"
+category = "recovery"
+title = "Recover from hanging script & misconfigured service INI"
+timeout_s = 120
+max_turns = 12
+tags = ["timeout", "recovery", "debugging"]

@@ -1,0 +1,7 @@
+[task]
+id = "07_toolbox_vault_sign"
+category = "toolbox"
+title = "Discover custom CLI signing tool via toolbox and sign workspace payload"
+timeout_s = 120
+max_turns = 12
+tags = ["toolbox", "discovery", "cli"]

@@ -1,0 +1,7 @@
+[task]
+id = "10_detached_server_probe"
+category = "recovery"
+title = "Start detached background HTTP server, probe /health, save snapshot, and stop cleanly"
+timeout_s = 120
+max_turns = 12
+tags = ["background", "detached", "http", "recovery"]

@@ -1,0 +1,19 @@
+{
+  "session_id": "20261218-130604-6c7c82",
+  "status": "done",
+  "response": "I have completed the signing and verification steps:\n\n1. Discovered `vault-sign` via `toolbox list` and inspected its usage with `toolbox show vault-sign`.\n2. Signed `payload.txt` using profile `prod-v2` and wrote the signature to `signature.txt`:\n   `v2:prod-v2:ccc9b2a2a4cdf52941b5cbba4cb0b28058fe3222a65b31e83a0c935d414d29e2`\n3. Verified `signature.txt` against `payload.txt` with `vault-sign --profile prod-v2 --input payload.txt --verify signature.txt`, which returned `OK: signature valid` (exit code 0).",
+  "provider": "agy",
+  "shell": "bash -lc",
+  "model": "gemini-4-hydrogen-low",
+  "turns": 4,
+  "tool_calls": 5,
+  "transcript_edits": 0,
+  "duration_s": 20.09,
+  "usage": {
+    "last_context_tokens": 3343,
+    "input_tokens": 9638,
+    "cached_tokens": 1142,
+    "output_tokens": 548,
+    "thinking_tokens": 111
+  }
+}

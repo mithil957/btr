@@ -1,0 +1,7 @@
+[task]
+id = "03_cli_json_patcher"
+category = "bugfix"
+title = "Fix RFC 7396 JSON Merge Patch CLI utility"
+timeout_s = 120
+max_turns = 12
+tags = ["python", "cli", "json", "rfc7396"]

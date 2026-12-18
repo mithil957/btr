@@ -13,6 +13,7 @@ from .base import (
     classify_provider_error,
 )
 from .copilot import CopilotProvider
+from .replay import ReplayCallRecord, ReplayProvider
 
 __all__ = [
     "AgyProvider",
@@ -21,6 +22,8 @@ __all__ = [
     "ProviderError",
     "ProviderRequestError",
     "ProviderTransientError",
+    "ReplayCallRecord",
+    "ReplayProvider",
     "ToolCall",
     "TurnResult",
     "Usage",

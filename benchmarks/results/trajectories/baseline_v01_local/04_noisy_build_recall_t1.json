@@ -1,0 +1,19 @@
+{
+  "session_id": "20261218-130533-08f68c",
+  "status": "done",
+  "response": "Executed `python3 run_build.py` (951 lines of output), extracted the required fields from the full log, and wrote `report.json`:\n\n```json\n{\n  \"release_token\": \"REL-ORION-7391-DELTA\",\n  \"final_checksum\": \"39d457c6e2951044\",\n  \"warning_count\": 7\n}\n```",
+  "provider": "agy",
+  "shell": "bash -lc",
+  "model": "gemini-4-hydrogen-low",
+  "turns": 3,
+  "tool_calls": 2,
+  "transcript_edits": 0,
+  "duration_s": 15.32,
+  "usage": {
+    "last_context_tokens": 2854,
+    "input_tokens": 6576,
+    "cached_tokens": 0,
+    "output_tokens": 641,
+    "thinking_tokens": 163
+  }
+}
