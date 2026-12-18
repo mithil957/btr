@@ -32,15 +32,10 @@ def btr_home(override: str | Path | None = None) -> Path:
     return (Path.home() / ".btr").resolve()
 
 
-def repo_root() -> Path:
-    """Return the root directory of the btr repository (parent of src/btr)."""
-    return Path(__file__).resolve().parents[2]
-
-
 def ensure_home(home: Path | None = None) -> Path:
     """Ensure ~/.btr and its standard subdirectories exist."""
     root = btr_home(home)
-    for sub in ("sessions", "tools", "agy-runtime", "copilot-runtime"):
+    for sub in ("bin", "sessions", "tools", "agy-runtime", "copilot-runtime"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     cfg_path = root / "config.json"
     if not cfg_path.exists():

@@ -23,6 +23,20 @@ MAX_READ_BYTES = 4_000_000
 _PWSH_MAX_ENCODED_CHARS = 12_000
 
 
+class ShellNotFoundError(FileNotFoundError):
+    """Raised when the requested shell executable cannot be found or executed."""
+
+
+@dataclass(frozen=True, slots=True)
+class ShellContextPaths:
+    """Shell-visible paths advertised in `[SESSION CONTEXT]` (mapped by containerized shells)."""
+
+    workdir: str
+    session_dir: str
+    transcript_path: str
+    memory_db: str
+
+
 @dataclass
 class ShellResult:
     exit_code: int
@@ -32,6 +46,21 @@ class ShellResult:
     shown_output: str
     full_text: str
     full_chars: int
+
+
+def _resolve_shell_binary(binary: str) -> str | None:
+    """Resolve *binary* to an executable path, or return None if missing/non-executable."""
+    if not binary:
+        return None
+    has_sep = os.path.sep in binary or (os.altsep is not None and os.altsep in binary)
+    if has_sep or Path(binary).is_absolute():
+        p = Path(binary)
+        if not p.is_file():
+            return None
+        if os.name != "nt" and not os.access(p, os.X_OK):
+            return None
+        return str(p)
+    return shutil.which(binary)
 
 
 def truncate_middle(text: str, limit: int, full_path: str | None = None) -> str:
@@ -84,35 +113,72 @@ def _finalize_shell_output(
     killed: bool,
     timeout_s: int,
     max_chars: int,
+    display_output_path: str | None = None,
 ) -> ShellResult:
+    shown_path = display_output_path or str(out_file)
     size = out_file.stat().st_size
+    prefix_bytes = prefix.encode("utf-8", errors="replace")
     with out_file.open("rb") as f:
-        if size <= MAX_READ_BYTES:
+        head_check = f.read(len(prefix_bytes))
+        if head_check == prefix_bytes:
+            body_offset = len(prefix_bytes)
+        else:
+            body_offset = 0
+            f.seek(0)
+        body_size = max(0, size - body_offset)
+        if body_size <= MAX_READ_BYTES:
             raw = f.read()
         else:
             half = MAX_READ_BYTES // 2
             raw = (
                 f.read(half)
-                + f"\n…[{size - MAX_READ_BYTES} bytes omitted here; full output: {out_file}]…\n".encode("utf-8")
+                + f"\n…[{body_size - MAX_READ_BYTES} bytes omitted here; full output: {shown_path}]…\n".encode("utf-8")
             )
             f.seek(size - half)
             raw += f.read()
 
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    if text.startswith(prefix):
-        text = text[len(prefix):]
 
-    shown = truncate_middle(text, max_chars, str(out_file))
+    shown = truncate_middle(text, max_chars, shown_path)
     tail = f"[killed after {timeout_s}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
     formatted = (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
     return ShellResult(
         exit_code=rc,
         duration_s=dur,
         killed=killed,
-        output_path=str(out_file),
+        output_path=shown_path,
         shown_output=formatted,
         full_text=text,
         full_chars=len(text),
+    )
+
+
+def _failed_launch_result(
+    *,
+    out_file: Path,
+    prefix: str,
+    exc: OSError,
+    dur: float,
+    display_output_path: str | None = None,
+) -> ShellResult:
+    """Record a subprocess launch OSError to *out_file* and return a clean exit_code=-1 ShellResult."""
+    shown_path = display_output_path or str(out_file)
+    msg = f"shell: failed to execute command: {exc}"
+    try:
+        with out_file.open("wb") as f:
+            f.write(prefix.encode("utf-8", errors="replace"))
+            f.write((msg + "\n").encode("utf-8", errors="replace"))
+    except OSError:
+        pass
+    full_text = msg + "\n"
+    return ShellResult(
+        exit_code=-1,
+        duration_s=dur,
+        killed=False,
+        output_path=shown_path,
+        shown_output=f"{msg}\n[exit -1, {dur:.1f}s]",
+        full_text=full_text,
+        full_chars=len(full_text),
     )
 
 
@@ -150,6 +216,30 @@ def _wait_with_timeout(
 class ShellExecutor(ABC):
     shell_name: str = "shell"
 
+    def validate(self) -> None:
+        """Validate that the configured shell backend is available before starting turns."""
+
+    def map_path(self, host_path: Path) -> str:
+        """Map a host filesystem path to the path visible inside this shell (pass-through locally)."""
+        return str(host_path)
+
+    def context_paths(
+        self,
+        *,
+        workdir: Path,
+        session_dir: Path,
+        memory_db: Path,
+        transcript_path: Path | None = None,
+    ) -> ShellContextPaths:
+        """Return the shell-visible paths advertised in `[SESSION CONTEXT]`."""
+        tpath = transcript_path if transcript_path is not None else (session_dir / "transcript.json")
+        return ShellContextPaths(
+            workdir=self.map_path(workdir),
+            session_dir=self.map_path(session_dir),
+            transcript_path=self.map_path(tpath),
+            memory_db=self.map_path(memory_db),
+        )
+
     @abstractmethod
     def run(
         self,
@@ -172,12 +262,20 @@ class ShellExecutor(ABC):
 
 
 class PosixBashExecutor(ShellExecutor):
-    """Runs commands via `bash -lc` in an isolated process group, spilling full output to disk."""
+    """Runs commands via non-login `bash -c` in an isolated process group, spilling full output to disk."""
 
-    shell_name = "bash -lc"
+    shell_name = "bash -c"
 
     def __init__(self, bash_path: str | None = None) -> None:
         self.bash_path = bash_path or shutil.which("bash") or shutil.which("sh") or "/bin/bash"
+        base = Path(self.bash_path).name.lower()
+        self.shell_name = "sh -c" if base == "sh" else "bash -c"
+
+    def validate(self) -> None:
+        if _resolve_shell_binary(self.bash_path) is None:
+            raise ShellNotFoundError(
+                f"POSIX shell executable not found or not executable: {self.bash_path!r}"
+            )
 
     @staticmethod
     def _kill_group(proc: subprocess.Popen[bytes]) -> None:
@@ -208,34 +306,43 @@ class PosixBashExecutor(ShellExecutor):
         out_file.parent.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
         prefix = f"$ {command}\n"
+        display_out = self.map_path(out_file)
 
-        with out_file.open("wb") as f:
-            f.write(prefix.encode("utf-8", errors="replace"))
-            f.flush()
+        try:
+            with out_file.open("wb") as f:
+                f.write(prefix.encode("utf-8", errors="replace"))
+                f.flush()
 
-            exec_cmd = f'PATH="$BTR_TOOL_PATH:$PATH"\n{command}' if env.get("BTR_TOOL_PATH") else command
-            proc = subprocess.Popen(
-                [self.bash_path, "-lc", exec_cmd],
-                cwd=str(cwd),
-                stdout=f,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                env=env,
-            )
-            if on_proc:
-                on_proc(proc)
-            try:
-                rc, killed = _wait_with_timeout(
-                    proc,
-                    t0=t0,
-                    timeout_s=timeout_s,
-                    cancel_event=cancel_event,
-                    kill_fn=self._kill_group,
+                proc = subprocess.Popen(
+                    [self.bash_path, "-c", command],
+                    cwd=str(cwd),
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=env,
                 )
-            finally:
                 if on_proc:
-                    on_proc(None)
+                    on_proc(proc)
+                try:
+                    rc, killed = _wait_with_timeout(
+                        proc,
+                        t0=t0,
+                        timeout_s=timeout_s,
+                        cancel_event=cancel_event,
+                        kill_fn=self._kill_group,
+                    )
+                finally:
+                    if on_proc:
+                        on_proc(None)
+        except OSError as exc:
+            return _failed_launch_result(
+                out_file=out_file,
+                prefix=prefix,
+                exc=exc,
+                dur=time.monotonic() - t0,
+                display_output_path=display_out,
+            )
 
         dur = time.monotonic() - t0
         return _finalize_shell_output(
@@ -246,6 +353,7 @@ class PosixBashExecutor(ShellExecutor):
             killed=killed,
             timeout_s=timeout_s,
             max_chars=max_chars,
+            display_output_path=display_out,
         )
 
 
@@ -259,6 +367,13 @@ class PowerShellExecutor(ShellExecutor):
         self.pwsh_path = resolved
         base = Path(resolved).stem.lower()
         self.shell_name = "pwsh" if "pwsh" in base else "powershell"
+
+    def validate(self) -> None:
+        if _resolve_shell_binary(self.pwsh_path) is None:
+            raise ShellNotFoundError(
+                f"PowerShell executable not found: {self.pwsh_path!r}. "
+                "Install PowerShell (`pwsh`) or select another shell with `--shell`."
+            )
 
     @staticmethod
     def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -352,6 +467,7 @@ class PowerShellExecutor(ShellExecutor):
         else:
             popen_kwargs["start_new_session"] = True
 
+        display_out = self.map_path(out_file)
         try:
             with out_file.open("wb") as f:
                 f.write(prefix.encode("utf-8", errors="replace"))
@@ -379,6 +495,14 @@ class PowerShellExecutor(ShellExecutor):
                 finally:
                     if on_proc:
                         on_proc(None)
+        except OSError as exc:
+            return _failed_launch_result(
+                out_file=out_file,
+                prefix=prefix,
+                exc=exc,
+                dur=time.monotonic() - t0,
+                display_output_path=display_out,
+            )
         finally:
             if temp_script is not None:
                 try:
@@ -395,20 +519,22 @@ class PowerShellExecutor(ShellExecutor):
             killed=killed,
             timeout_s=timeout_s,
             max_chars=max_chars,
+            display_output_path=display_out,
         )
 
 
 def default_shell_executor(shell_pref: str | None = None) -> ShellExecutor:
-    """Instantiate the appropriate ShellExecutor from config/CLI preference."""
+    """Instantiate and validate the appropriate ShellExecutor from config/CLI preference."""
     pref = (shell_pref or "auto").strip().lower()
     if pref in ("bash", "sh", "posix"):
-        return PosixBashExecutor()
-    if pref == "pwsh":
-        return PowerShellExecutor(shutil.which("pwsh") or "pwsh")
-    if pref == "powershell":
-        return PowerShellExecutor(shutil.which("powershell") or "powershell")
-    if pref != "auto":
+        executor: ShellExecutor = PosixBashExecutor()
+    elif pref == "pwsh":
+        executor = PowerShellExecutor(shutil.which("pwsh") or "pwsh")
+    elif pref == "powershell":
+        executor = PowerShellExecutor(shutil.which("powershell") or "powershell")
+    elif pref == "auto":
+        executor = PowerShellExecutor() if os.name == "nt" else PosixBashExecutor()
+    else:
         raise ValueError(f"Unknown shell {shell_pref!r} (expected: auto, bash, pwsh, powershell)")
-    if os.name == "nt":
-        return PowerShellExecutor()
-    return PosixBashExecutor()
+    executor.validate()
+    return executor

@@ -2,7 +2,7 @@
 
 A minimal, zero-dependency Python (3.10+) agent harness combining:
 
-* **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -lc` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
+* **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
 * **Hatchery's Bitter Lesson memory:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), exposed read-only via `mem` (`describe`, `search`, `query`).
 * **CLI-native `toolbox` discovery:** standalone executables (POSIX scripts + Windows `.cmd` wrappers) and `TOOL.md` docs on `PATH` (`toolbox list`, `toolbox search`, `toolbox show`), with `mem` as Tool #1.
 * **Bare CLI backends:**

@@ -17,4 +17,4 @@ btr = "btr.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-btr = ["prompt.md"]
+btr = ["prompt.md", "builtin_tools/*/TOOL.md"]

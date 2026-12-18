@@ -4,7 +4,7 @@ description: Discover local CLI tools on PATH and inspect their usage and runnab
 tags: [discovery, tools, registry]
 ---
 
-`toolbox` lists, searches, and documents standalone CLI tools registered in `btr`'s built-in `tools/` directory and your personal `~/.btr/tools/` directory.
+`toolbox` lists, searches, and documents standalone CLI tools registered as built-in `btr` tools and in your personal `~/.btr/tools/` directory.
 
 ## Commands
 

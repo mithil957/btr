@@ -1,21 +1,50 @@
 """Tests for POSIX bash & PowerShell executors, spillover truncation, timeouts, and toolbox PATH wiring."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from btr.agent import Agent
+from btr.cli import main as cli_main
 from btr.memory import MemoryStore
+from btr.providers.base import Provider, TurnResult, Usage
 from btr.shell import (
     PosixBashExecutor,
     PowerShellExecutor,
+    ShellContextPaths,
+    ShellNotFoundError,
     build_shell_env,
     default_shell_executor,
     truncate_middle,
 )
+
+
+class _DummyProvider(Provider):
+    name = "dummy"
+
+    def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
+        return TurnResult(text="ok", tool_calls=[], usage=Usage())
+
+
+class _MappedPosixShell(PosixBashExecutor):
+    """Test double simulating DockerShellExecutor host->guest path translation."""
+
+    def __init__(self, host_root: Path, guest_root: str = "/guest") -> None:
+        super().__init__()
+        self._host_root = host_root.resolve()
+        self._guest_root = guest_root.rstrip("/")
+
+    def map_path(self, host_path: Path) -> str:
+        rel = host_path.resolve().relative_to(self._host_root).as_posix()
+        return f"{self._guest_root}/{rel}"
 
 
 class TestShellHelpers(unittest.TestCase):
@@ -36,16 +65,102 @@ class TestShellHelpers(unittest.TestCase):
         self.assertIn("LASTEXITCODE", wrapped)
         self.assertIn("Write-Output 'hi'", wrapped)
 
-    def test_default_shell_executor_selection(self) -> None:
+    def test_default_shell_executor_selection_and_validation(self) -> None:
         sh = default_shell_executor("auto")
         if os.name == "nt":
             self.assertIsInstance(sh, PowerShellExecutor)
         else:
             self.assertIsInstance(sh, PosixBashExecutor)
-        self.assertIsInstance(default_shell_executor("bash"), PosixBashExecutor)
-        self.assertIsInstance(default_shell_executor("pwsh"), PowerShellExecutor)
+            self.assertEqual(sh.shell_name, "bash -c")
+            self.assertIsInstance(default_shell_executor("bash"), PosixBashExecutor)
+
         with self.assertRaises(ValueError):
             default_shell_executor("fish")
+
+        # Missing shell fails fast at resolution time.
+        with mock.patch("btr.shell.shutil.which", return_value=None):
+            with self.assertRaises(ShellNotFoundError):
+                default_shell_executor("pwsh")
+
+        # Available pwsh binary passes validation.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pwsh = Path(tmp) / ("pwsh.exe" if os.name == "nt" else "pwsh")
+            fake_pwsh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            if os.name != "nt":
+                fake_pwsh.chmod(fake_pwsh.stat().st_mode | stat.S_IXUSR)
+            with mock.patch("btr.shell.shutil.which", return_value=str(fake_pwsh)):
+                pwsh_exec = default_shell_executor("pwsh")
+                self.assertIsInstance(pwsh_exec, PowerShellExecutor)
+
+    def test_missing_shell_fails_fast_at_cli_without_creating_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("btr.shell.shutil.which", return_value=None),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = cli_main(["--home", str(home), "--shell", "pwsh", "-p", "hello"])
+            self.assertEqual(rc, 1)
+            self.assertIn("not found", stderr_buf.getvalue().lower())
+            sessions_dir = home / "sessions"
+            self.assertEqual(list(sessions_dir.iterdir()) if sessions_dir.is_dir() else [], [])
+
+    def test_shell_run_catches_oserror_as_failed_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ)
+
+            bad_bash = PosixBashExecutor("/nonexistent/btr_missing_bash")
+            res_b = bad_bash.run("echo hi", cwd=root, timeout_s=5, out_file=root / "b.txt", env=env)
+            self.assertEqual(res_b.exit_code, -1)
+            self.assertFalse(res_b.killed)
+            self.assertIn("[exit -1,", res_b.shown_output)
+
+            bad_pwsh = PowerShellExecutor("/nonexistent/btr_missing_pwsh")
+            res_p = bad_pwsh.run("Write-Output hi", cwd=root, timeout_s=5, out_file=root / "p.txt", env=env)
+            self.assertEqual(res_p.exit_code, -1)
+            self.assertFalse(res_p.killed)
+            self.assertIn("[exit -1,", res_p.shown_output)
+
+    def test_context_paths_mapping_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            workdir = root / "work"
+            workdir.mkdir()
+
+            local = PosixBashExecutor()
+            local_paths = local.context_paths(
+                workdir=workdir,
+                session_dir=home / "sessions" / "s1",
+                memory_db=home / "memory.db",
+            )
+            self.assertEqual(
+                local_paths,
+                ShellContextPaths(
+                    workdir=str(workdir),
+                    session_dir=str(home / "sessions" / "s1"),
+                    transcript_path=str(home / "sessions" / "s1" / "transcript.json"),
+                    memory_db=str(home / "memory.db"),
+                ),
+            )
+
+            mapped = _MappedPosixShell(root, guest_root="/workspace_mount")
+            agent = Agent(
+                workdir=workdir,
+                session_id="s-map",
+                home=home,
+                provider=_DummyProvider(),
+                shell=mapped,
+            )
+            try:
+                header = agent.session_header()
+                self.assertIn("workdir: /workspace_mount/work", header)
+                self.assertIn("transcript_path: /workspace_mount/home/sessions/s-map/transcript.json", header)
+                self.assertIn("memory_db: /workspace_mount/home/memory.db", header)
+            finally:
+                agent.close(cleanup=False)
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "POSIX bash not available")
@@ -82,6 +197,22 @@ class TestPosixBashShell(unittest.TestCase):
         self.assertIn("chars truncated; full output:", res.shown_output)
         self.assertIn("[exit 0,", res.shown_output)
         self.assertGreaterEqual(res.full_chars, 1000)
+
+    def test_non_login_shell_has_low_overhead(self) -> None:
+        env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
+        out = self.sess_dir / "out_fast.txt"
+        res = self.sh.run("true", cwd=self.workdir, timeout_s=5, out_file=out, env=env)
+        self.assertEqual(res.exit_code, 0)
+        self.assertLess(res.duration_s, 0.25, f"expected fast non-login bash -c, took {res.duration_s:.3f}s")
+
+    def test_crlf_command_does_not_leak_prefix(self) -> None:
+        env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)
+        out = self.sess_dir / "out_crlf.txt"
+        res = self.sh.run("echo alpha # crlf\r\necho beta", cwd=self.workdir, timeout_s=5, out_file=out, env=env)
+        self.assertEqual(res.exit_code, 0, msg=res.shown_output)
+        self.assertNotIn("$ echo", res.shown_output)
+        self.assertNotIn("$ echo", res.full_text)
+        self.assertEqual(res.full_text, "alpha\nbeta\n")
 
     def test_timeout_kills_process_group(self) -> None:
         env = build_shell_env(home=self.home, memory_db=self.db_path, session_dir=self.sess_dir)

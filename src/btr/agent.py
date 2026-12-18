@@ -87,8 +87,6 @@ class Agent:
         self.state_dir = self.session_dir / ".state"
         self.log_dir = self.session_dir / "log"
         self.out_dir = self.log_dir / "outputs"
-        for d in (self.state_dir, self.log_dir, self.out_dir):
-            d.mkdir(parents=True, exist_ok=True)
 
         self.cfg = load_config(self.home, self.session_dir)
         if workdir is not None:
@@ -110,11 +108,17 @@ class Agent:
             self.cfg["cleanup_sessions"] = eff_cleanup
             self.cfg["cleanup_agy_sessions"] = eff_cleanup
 
+        # Validate shell availability before creating session state or spending tokens.
+        self.shell: ShellExecutor = shell if shell is not None else default_shell_executor(self.cfg.get("shell"))
+        self.shell.validate()
+
+        for d in (self.state_dir, self.log_dir, self.out_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
         self.workdir = Path(self.cfg["workdir"]).expanduser().resolve()
         self.db_path = memory_db_path(self.home)
         self._owns_store = store is None
         self.store = store if store is not None else MemoryStore(self.db_path)
-        self.shell: ShellExecutor = shell if shell is not None else default_shell_executor(self.cfg.get("shell"))
         self.transcript = TranscriptManager(self.session_dir)
         self.observer = observer
 
@@ -435,13 +439,19 @@ class Agent:
         return forked
 
     def session_header(self) -> str:
+        paths = self.shell.context_paths(
+            workdir=self.workdir,
+            session_dir=self.session_dir,
+            memory_db=self.db_path,
+            transcript_path=self.transcript.path,
+        )
         return (
             "[SESSION CONTEXT]\n"
             f"session_id: {self.session_id}\n"
-            f"workdir: {self.workdir}\n"
+            f"workdir: {paths.workdir}\n"
             f"shell: {self.shell.shell_name}\n"
-            f"transcript_path: {self.transcript.path}\n"
-            f"memory_db: {self.db_path}"
+            f"transcript_path: {paths.transcript_path}\n"
+            f"memory_db: {paths.memory_db}"
         )
 
     def status_line(self) -> str:

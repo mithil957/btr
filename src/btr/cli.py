@@ -32,6 +32,7 @@ from .render import (
     render_session_picker,
     supports_color,
 )
+from .shell import ShellNotFoundError
 from .toolbox import main as toolbox_main
 
 SLASH_COMMANDS = (
@@ -636,17 +637,21 @@ def main(argv: list[str] | None = None) -> int:
     cleanup_override = False if args.no_cleanup else None
     agent_workdir = workdir if (args.workdir or session_id is None) else None
 
-    agent = Agent(
-        workdir=agent_workdir,
-        session_id=session_id,
-        home=home,
-        provider_name=args.provider,
-        shell_name=args.shell,
-        model=args.model,
-        reasoning_effort=args.reasoning_effort,
-        max_turns=args.max_turns,
-        cleanup_sessions=cleanup_override,
-    )
+    try:
+        agent = Agent(
+            workdir=agent_workdir,
+            session_id=session_id,
+            home=home,
+            provider_name=args.provider,
+            shell_name=args.shell,
+            model=args.model,
+            reasoning_effort=args.reasoning_effort,
+            max_turns=args.max_turns,
+            cleanup_sessions=cleanup_override,
+        )
+    except (ShellNotFoundError, ValueError) as exc:
+        print(f"btr: {exc}", file=sys.stderr)
+        return 1
     if args.no_thinking:
         agent.cfg["show_thinking"] = False
 

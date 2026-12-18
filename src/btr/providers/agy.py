@@ -44,7 +44,7 @@ ACTION_JSON_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to execute via bash -lc in the session workdir.",
+                        "description": "Shell command to execute via bash -c in the session workdir.",
                     },
                     "description": {
                         "type": "string",
@@ -63,7 +63,7 @@ ACTION_JSON_SCHEMA: dict[str, Any] = {
 }
 
 
-def load_prompt_template(shell_name: str = "bash -lc") -> str:
+def load_prompt_template(shell_name: str = "bash -c") -> str:
     return render_prompt(shell_name=shell_name, response_mode="agy_finish_tool")
 
 
@@ -71,7 +71,7 @@ def ensure_agy_runtime(
     home: Path | None = None,
     prompt_text: str | None = None,
     *,
-    shell_name: str = "bash -lc",
+    shell_name: str = "bash -c",
 ) -> tuple[Path, Path, Path]:
     """Ensure `~/.btr/agy-runtime` has an up-to-date `btr-bare.md` agent and `action_schema.json`."""
     root = btr_home(home)
@@ -168,7 +168,7 @@ class AgyProvider(Provider):
         cleanup_sessions: bool = True,
         agy_bin: str | None = None,
         prompt_text: str | None = None,
-        shell_name: str = "bash -lc",
+        shell_name: str = "bash -c",
     ) -> None:
         self.home = btr_home(home)
         self.model = model

@@ -31,7 +31,7 @@ class TestCopilotLive(unittest.TestCase):
                 copilot_bin=copilot_bin,
                 copilot_home=cop_home,
                 cleanup_sessions=True,
-                shell_name="pwsh" if os.name == "nt" else "bash -lc",
+                shell_name="pwsh" if os.name == "nt" else "bash -c",
             )
             agent = Agent(workdir=workdir, home=home, max_turns=6, provider=provider)
             try:

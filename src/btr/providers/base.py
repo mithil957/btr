@@ -1,12 +1,12 @@
 """Provider interface, shared prompt rendering, and structured action payload helpers."""
 from __future__ import annotations
 
+import importlib.resources
 import json
 import re
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 
@@ -53,10 +53,9 @@ class TurnResult:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
-def render_prompt(*, shell_name: str = "bash -lc", response_mode: str = "agy_finish_tool") -> str:
+def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_finish_tool") -> str:
     """Render the minimal btr system prompt for the active shell and provider protocol."""
-    prompt_file = Path(__file__).resolve().parents[1] / "prompt.md"
-    template = prompt_file.read_text(encoding="utf-8").strip()
+    template = importlib.resources.files("btr").joinpath("prompt.md").read_text(encoding="utf-8").strip()
 
     is_pwsh = "pwsh" in shell_name.lower() or "powershell" in shell_name.lower()
     if is_pwsh:

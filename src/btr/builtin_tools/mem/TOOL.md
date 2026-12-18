@@ -4,7 +4,7 @@ description: Read-only SQLite + FTS5 memory tool (describe, search, query) over 
 tags: [memory, sqlite, fts5, search, history]
 ---
 
-`mem` provides strictly read-only access to `btr`'s unified SQLite event log (`$BTR_MEMORY_DB` or `~/.btr/memory.db`), containing all `btr` sessions plus backfilled Antigravity transcripts.
+`mem` provides strictly read-only access to `btr`'s unified SQLite event log (`$BTR_MEMORY_DB` or `~/.btr/memory.db`), containing all `btr` sessions plus backfilled Antigravity and Copilot transcripts.
 
 ## Commands
 
