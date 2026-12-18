@@ -12,8 +12,7 @@ from typing import Any
 from . import __version__
 from .agent import Agent, SessionBusy, list_recent_sessions
 from .config import ensure_home, memory_db_path
-from .importers.agy import ImportSummary, default_agy_sources, import_agy
-from .importers.copilot import default_copilot_sources, import_copilot
+from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
 from .memory import MemoryStore
 from .memory import main as mem_main
 from .render import (
@@ -129,13 +128,9 @@ def _find_latest_session_for_cwd(home: Path, workdir: Path) -> str | None:
     db_path = memory_db_path(home)
     if db_path.is_file():
         with MemoryStore(db_path) as store:
-            row = store.conn.execute(
-                "SELECT session_id FROM sessions WHERE source = 'btr' AND cwd = ? "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (str(workdir.resolve()),),
-            ).fetchone()
-            if row is not None and (home / "sessions" / row["session_id"]).is_dir():
-                return str(row["session_id"])
+            found = store.find_latest_session_for_cwd(str(workdir.resolve()))
+            if found is not None and (home / "sessions" / found).is_dir():
+                return found
     sessions_dir = home / "sessions"
     if not sessions_dir.is_dir():
         return None
@@ -241,18 +236,7 @@ def _cmd_sessions(argv: list[str]) -> int:
 
     home = ensure_home(args.home)
     with MemoryStore(memory_db_path(home)) as store:
-        if args.all_sources:
-            rows = store.conn.execute(
-                "SELECT session_id, source, updated_at, cwd, title FROM sessions "
-                "ORDER BY updated_at DESC LIMIT ?",
-                (max(1, args.limit),),
-            ).fetchall()
-        else:
-            rows = store.conn.execute(
-                "SELECT session_id, source, updated_at, cwd, title FROM sessions "
-                "WHERE source = 'btr' ORDER BY updated_at DESC LIMIT ?",
-                (max(1, args.limit),),
-            ).fetchall()
+        rows = store.list_sessions(source=None if args.all_sources else "btr", limit=max(1, args.limit))
     if not rows:
         print("(no sessions yet)")
         return 0

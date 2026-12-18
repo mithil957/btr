@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from btr.importers.agy import import_agy
+from btr.importers.agy import _extract_user_text, _parse_workspace_cwd, import_agy
 from btr.memory import MemoryReader, MemoryStore
 
 
@@ -138,14 +138,16 @@ class TestAgyImporter(unittest.TestCase):
                 "content": "<USER_REQUEST>\nRewound prompt with alternate approach\n</USER_REQUEST>",
             },
         ]
-        (logs1 / "transcript_full.jsonl").write_text(
+        self.real_transcript = logs1 / "transcript_full.jsonl"
+        self.real_transcript.write_text(
             "\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8"
         )
 
         # Write wrapper conversation that must be skipped
         logs2 = self.agy_dir / "brain" / "conv-wrapper-1" / ".system_generated" / "logs"
         logs2.mkdir(parents=True)
-        (logs2 / "transcript_full.jsonl").write_text(
+        self.wrap_transcript = logs2 / "transcript_full.jsonl"
+        self.wrap_transcript.write_text(
             json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "internal"}) + "\n",
             encoding="utf-8",
         )
@@ -166,11 +168,17 @@ class TestAgyImporter(unittest.TestCase):
             self.assertEqual(res1.sessions_skipped_btr_wrapper, 1)
             self.assertEqual(res1.events_inserted, 9)
 
-            # Second run with unchanged files skips via checkpoint
+            # Second run with unchanged files skips via checkpoint (including skipped wrapper!).
             res2 = import_agy(store, sources=[("agy-cli", self.agy_dir)])
             self.assertEqual(res2.sessions_imported, 0)
             self.assertEqual(res2.sessions_skipped_unchanged, 1)
+            self.assertEqual(res2.sessions_skipped_btr_wrapper, 1)
             self.assertEqual(res2.events_inserted, 0)
+
+            wrap_cp = store.get_checkpoint(str(self.wrap_transcript.resolve()))
+            self.assertIsNotNone(wrap_cp)
+            assert wrap_cp is not None
+            self.assertTrue(wrap_cp.skipped)
 
             # Force re-run is still idempotent (0 duplicate inserts)
             res3 = import_agy(store, sources=[("agy-cli", self.agy_dir)], force=True)
@@ -191,6 +199,108 @@ class TestAgyImporter(unittest.TestCase):
             tool_hits = reader.search("tokenize")
             self.assertEqual(len(tool_hits["hits"]), 1)
             self.assertEqual(tool_hits["hits"][0]["event_type"], "tool_result")
+
+    def test_windows_uri_and_nested_user_request_tag(self) -> None:
+        self.assertEqual(_parse_workspace_cwd("file:///C:/Users/mithil/proj"), "C:/Users/mithil/proj")
+        self.assertEqual(_parse_workspace_cwd('["file:///D:/My%20Work/btr"]'), "D:/My Work/btr")
+        self.assertEqual(_parse_workspace_cwd("file:///Users/mithil/myproj"), "/Users/mithil/myproj")
+        self.assertEqual(
+            _extract_user_text(
+                "<USER_REQUEST>\nFix why </USER_REQUEST> truncates prompts!\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"
+            ),
+            "Fix why </USER_REQUEST> truncates prompts!",
+        )
+
+    def test_wrapper_after_system_message_skipped_and_checkpointed(self) -> None:
+        logs = self.agy_dir / "brain" / "conv-sneaky-wrapper" / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        path = logs / "transcript_full.jsonl"
+        lines = [
+            "",  # blank line 0
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "init"}),
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\n[SESSION CONTEXT]\nsession_id: btr-42\n</USER_REQUEST>",
+                }
+            ),
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "wrapped"}),
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        with MemoryStore(self.db_path) as store:
+            res = import_agy(store, sources=[("agy-cli", self.agy_dir)])
+            self.assertEqual(res.sessions_skipped_btr_wrapper, 2)
+            cp = store.get_checkpoint(str(path.resolve()))
+            self.assertIsNotNone(cp)
+            assert cp is not None
+            self.assertTrue(cp.skipped)
+            self.assertIsNone(store.get_session("conv-sneaky-wrapper", source="agy-cli"))
+
+    def test_over_98_tool_calls_and_byte_offset_incremental_resume(self) -> None:
+        logs = self.agy_dir / "brain" / "conv-many-tools" / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        path = logs / "transcript_full.jsonl"
+        many_calls = [{"name": "run_command", "args": {"cmd": f"echo {i}"}} for i in range(110)]
+        initial_steps = [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-16T11:00:00Z",
+                "content": "Running 110 commands.",
+                "tool_calls": many_calls,
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "created_at": "2026-12-16T11:00:05Z",
+                "content": "after_110_tools_result_canary",
+            },
+        ]
+        path.write_text("\n".join(json.dumps(s) for s in initial_steps) + "\n", encoding="utf-8")
+        initial_size = path.stat().st_size
+
+        with MemoryStore(self.db_path) as store:
+            res1 = import_agy(store, sources=[("agy-cli", self.agy_dir)])
+            # conv-real-1 (9) + conv-many-tools (1 assistant + 110 tool_calls + 1 tool_result = 112)
+            self.assertEqual(res1.events_inserted, 9 + 112)
+            cp1 = store.get_checkpoint(str(path.resolve()))
+            assert cp1 is not None
+            self.assertEqual(cp1.byte_offset, initial_size)
+            self.assertEqual(cp1.next_seq, 112)
+
+            # Append 1 complete line + 1 partial incomplete JSON line (simulating live writer).
+            extra_complete = json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-16T11:01:00Z",
+                    "content": "<USER_REQUEST>\nincremental_resume_canary_1\n</USER_REQUEST>",
+                }
+            )
+            partial_prefix = '{"step_index": 3, "type": "USER_INPUT", "content": "incomp'
+            with path.open("a", encoding="utf-8") as f:
+                f.write(extra_complete + "\n" + partial_prefix)
+
+            res2 = import_agy(store, sources=[("agy-cli", self.agy_dir)])
+            self.assertEqual(res2.events_inserted, 1)
+            cp2 = store.get_checkpoint(str(path.resolve()))
+            assert cp2 is not None
+            self.assertEqual(cp2.next_seq, 113)
+            self.assertEqual(cp2.byte_offset, initial_size + len((extra_complete + "\n").encode("utf-8")))
+
+            # Finish writing the partial line and import again -> picks up exactly that 1 event!
+            with path.open("a", encoding="utf-8") as f:
+                f.write('lete_line_finished_canary"}\n')
+            res3 = import_agy(store, sources=[("agy-cli", self.agy_dir)])
+            self.assertEqual(res3.events_inserted, 1)
+
+        with MemoryReader(self.db_path) as reader:
+            self.assertEqual(len(reader.search("after_110_tools_result_canary")["hits"]), 1)
+            self.assertEqual(len(reader.search("incremental_resume_canary_1")["hits"]), 1)
+            self.assertEqual(len(reader.search("incomplete_line_finished_canary")["hits"]), 1)
 
 
 if __name__ == "__main__":

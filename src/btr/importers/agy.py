@@ -4,26 +4,18 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from ..memory import MemoryStore
+from ..memory import MemoryStore, normalize_utc_iso
+from ..types import EventRecord, EventType
+from .base import ImportSummary, SessionCandidate, SessionRecordMeta, import_jsonl_sessions
 
-_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
-_BTR_BARE_AGENT_NAMES = {"btr-bare"}
-
-
-@dataclass
-class ImportSummary:
-    sources_scanned: list[str] = field(default_factory=list)
-    sessions_seen: int = 0
-    sessions_imported: int = 0
-    sessions_skipped_unchanged: int = 0
-    sessions_skipped_btr_wrapper: int = 0
-    events_inserted: int = 0
-    errors: list[str] = field(default_factory=list)
+# Greedy match up to the LAST `</USER_REQUEST>` so user prompts mentioning the tag aren't truncated.
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*)\s*</USER_REQUEST>", re.DOTALL)
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_BTR_BARE_AGENT_NAMES = frozenset({"btr-bare"})
 
 
 def default_agy_sources() -> list[tuple[str, Path]]:
@@ -56,9 +48,16 @@ def _parse_workspace_cwd(raw_uris: str) -> str:
     for uri in candidates:
         if uri.startswith("file://"):
             parsed = urlparse(uri)
-            if parsed.path:
-                return unquote(parsed.path)
-        elif uri.startswith("/"):
+            path = unquote(parsed.path or "")
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                if len(parsed.netloc) == 2 and parsed.netloc[0].isalpha() and parsed.netloc[1] == ":":
+                    return f"{parsed.netloc}{path}"
+                return f"//{parsed.netloc}{path}"
+            if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == ":":
+                return path[1:]
+            if path:
+                return path
+        elif uri.startswith("/") or _WIN_DRIVE_PATH_RE.match(uri):
             return uri
     return candidates[0] if candidates else ""
 
@@ -88,99 +87,249 @@ def _load_summary_metadata(app_data_dir: Path) -> dict[str, dict[str, Any]]:
     return meta
 
 
-def _known_btr_wrapper_ids(store: MemoryStore) -> set[str]:
-    """Collect underlying AGY conversation IDs spawned by btr itself so backfill skips them."""
-    ids: set[str] = set()
-    rows = store.conn.execute("SELECT meta_json FROM sessions WHERE source = 'btr'").fetchall()
-    for r in rows:
-        try:
-            data = json.loads(r["meta_json"] or "{}")
-            for key in ("agy_conversation_ids", "provider_session_ids"):
-                for cid in data.get(key) or []:
-                    if cid:
-                        ids.add(str(cid))
-        except ValueError:
-            pass
-    return ids
-
-
-def _step_to_event_rows(
+def _step_to_records(
     step: dict[str, Any],
     *,
     session_id: str,
     source: str,
-    line_idx: int,
-) -> list[tuple[str, int, str, str, str, str, str, str]]:
-    """Convert one AGY JSONL transcript step into one or more unified `events` tuples.
-
-    Uses append-only `seq = line_idx * 100 + offset` so `/rewind` branches that reuse a `step_index`
-    are preserved losslessly while remaining strictly idempotent across incremental re-imports.
-    """
-    idx = int(step.get("step_index", line_idx))
-    base_seq = line_idx * 100
-    ts = str(step.get("created_at") or "")
+    start_seq: int,
+) -> list[EventRecord]:
+    """Convert one AGY JSONL transcript step into one or more sequential `EventRecord`s."""
+    idx = int(step.get("step_index", start_seq))
+    ts = normalize_utc_iso(str(step.get("created_at") or ""))
     step_source = str(step.get("source") or "")
     step_type = str(step.get("type") or "")
     raw_json = json.dumps(step, ensure_ascii=False)
-    out: list[tuple[str, int, str, str, str, str, str, str]] = []
+    out: list[EventRecord] = []
+    seq = start_seq
 
-    if step_type == "USER_INPUT":
-        text = _extract_user_text(str(step.get("content") or ""))
-        out.append((session_id, base_seq, ts, source, "user", "user", text, raw_json))
-        return out
-
-    if step_type == "PLANNER_RESPONSE":
-        thinking = str(step.get("thinking") or "").strip()
-        content = str(step.get("content") or "").strip()
-        tool_calls = step.get("tool_calls") or []
-        model = str(step.get("model") or "")
-
-        if thinking:
-            payload = json.dumps({"step_index": idx, "model": model, "thinking": thinking}, ensure_ascii=False)
-            out.append((session_id, base_seq, ts, source, "thinking", "assistant", thinking, payload))
-
-        if content or (not thinking and not tool_calls):
-            out.append((session_id, base_seq + 1, ts, source, "assistant", "assistant", content, raw_json))
-
-        for k, tc in enumerate(tool_calls):
-            if not isinstance(tc, dict):
-                continue
-            name = str(tc.get("name") or "")
-            args = tc.get("args")
-            args_str = json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args
-            tc_content = f"{name}({args_str})" if name else args_str
-            tc_payload = json.dumps(
-                {"step_index": idx, "model": model, "tool_name": name, "args": args},
-                ensure_ascii=False,
+    match step_type:
+        case "USER_INPUT":
+            text = _extract_user_text(str(step.get("content") or ""))
+            out.append(
+                EventRecord(
+                    session_id=session_id,
+                    seq=seq,
+                    ts=ts,
+                    source=source,
+                    event_type=EventType.USER,
+                    role="user",
+                    content=text,
+                    payload_json=raw_json,
+                )
             )
-            out.append((session_id, base_seq + 2 + k, ts, source, "tool_call", "assistant", tc_content, tc_payload))
-        return out
+            return out
 
-    if step_type == "GENERIC":
-        content = str(step.get("content") or "")
-        err = str(step.get("error") or "")
-        text = content if content else err
-        out.append((session_id, base_seq, ts, source, "tool_result", "tool", text, raw_json))
-        return out
+        case "PLANNER_RESPONSE":
+            thinking = str(step.get("thinking") or "").strip()
+            content = str(step.get("content") or "").strip()
+            tool_calls = step.get("tool_calls") or []
+            model = str(step.get("model") or "")
 
-    if step_type == "SYSTEM_MESSAGE":
-        out.append((session_id, base_seq, ts, source, "system", "system", str(step.get("content") or ""), raw_json))
-        return out
+            if thinking:
+                payload = json.dumps({"step_index": idx, "model": model, "thinking": thinking}, ensure_ascii=False)
+                out.append(
+                    EventRecord(
+                        session_id=session_id,
+                        seq=seq,
+                        ts=ts,
+                        source=source,
+                        event_type=EventType.THINKING,
+                        role="assistant",
+                        content=thinking,
+                        payload_json=payload,
+                    )
+                )
+                seq += 1
 
-    if step_type == "CHECKPOINT":
-        out.append((session_id, base_seq, ts, source, "checkpoint", "system", str(step.get("content") or ""), raw_json))
-        return out
+            if content or (not thinking and not tool_calls):
+                out.append(
+                    EventRecord(
+                        session_id=session_id,
+                        seq=seq,
+                        ts=ts,
+                        source=source,
+                        event_type=EventType.ASSISTANT,
+                        role="assistant",
+                        content=content,
+                        payload_json=raw_json,
+                    )
+                )
+                seq += 1
 
-    if step_type == "ERROR_MESSAGE":
-        text = str(step.get("error") or step.get("content") or "")
-        out.append((session_id, base_seq, ts, source, "error", "system", text, raw_json))
-        return out
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = str(tc.get("name") or "")
+                    args = tc.get("args")
+                    args_str = json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args
+                    tc_content = f"{name}({args_str})" if name else args_str
+                    tc_payload = json.dumps(
+                        {"step_index": idx, "model": model, "tool_name": name, "args": args},
+                        ensure_ascii=False,
+                    )
+                    out.append(
+                        EventRecord(
+                            session_id=session_id,
+                            seq=seq,
+                            ts=ts,
+                            source=source,
+                            event_type=EventType.TOOL_CALL,
+                            role="assistant",
+                            content=tc_content,
+                            payload_json=tc_payload,
+                        )
+                    )
+                    seq += 1
+            return out
 
-    fallback_type = step_type.lower() or "unknown"
-    fallback_role = step_source.lower()
-    fallback_text = str(step.get("content") or step.get("error") or "")
-    out.append((session_id, base_seq, ts, source, fallback_type, fallback_role, fallback_text, raw_json))
-    return out
+        case "GENERIC":
+            content = str(step.get("content") or "")
+            err = str(step.get("error") or "")
+            text = content if content else err
+            out.append(
+                EventRecord(
+                    session_id=session_id,
+                    seq=seq,
+                    ts=ts,
+                    source=source,
+                    event_type=EventType.TOOL_RESULT,
+                    role="tool",
+                    content=text,
+                    payload_json=raw_json,
+                )
+            )
+            return out
+
+        case "SYSTEM_MESSAGE":
+            out.append(
+                EventRecord(
+                    session_id=session_id,
+                    seq=seq,
+                    ts=ts,
+                    source=source,
+                    event_type=EventType.SYSTEM,
+                    role="system",
+                    content=str(step.get("content") or ""),
+                    payload_json=raw_json,
+                )
+            )
+            return out
+
+        case "CHECKPOINT":
+            out.append(
+                EventRecord(
+                    session_id=session_id,
+                    seq=seq,
+                    ts=ts,
+                    source=source,
+                    event_type=EventType.CHECKPOINT,
+                    role="system",
+                    content=str(step.get("content") or ""),
+                    payload_json=raw_json,
+                )
+            )
+            return out
+
+        case "ERROR_MESSAGE":
+            text = str(step.get("error") or step.get("content") or "")
+            out.append(
+                EventRecord(
+                    session_id=session_id,
+                    seq=seq,
+                    ts=ts,
+                    source=source,
+                    event_type=EventType.ERROR,
+                    role="system",
+                    content=text,
+                    payload_json=raw_json,
+                )
+            )
+            return out
+
+        case _:
+            fallback_type = step_type.lower() or "unknown"
+            fallback_role = step_source.lower()
+            fallback_text = str(step.get("content") or step.get("error") or "")
+            out.append(
+                EventRecord(
+                    session_id=session_id,
+                    seq=seq,
+                    ts=ts,
+                    source=source,
+                    event_type=fallback_type,
+                    role=fallback_role,
+                    content=fallback_text,
+                    payload_json=raw_json,
+                )
+            )
+            return out
+
+
+class _AgySessionParser:
+    """Stateful parser for a single AGY `transcript(_full).jsonl` file."""
+
+    def __init__(
+        self,
+        *,
+        candidate: SessionCandidate,
+        meta: dict[str, Any],
+        resuming: bool,
+    ) -> None:
+        self.candidate = candidate
+        self.meta = meta
+        self.resuming = resuming
+        self.is_wrapper = False
+        self._checked_first_user = resuming
+        self._started_at = ""
+        self._updated_at = normalize_utc_iso(str(meta.get("last_modified_time") or ""))
+        self._detected_model = ""
+        self._first_user_preview = ""
+
+    def feed(self, obj: dict[str, Any], next_seq: int) -> list[EventRecord]:
+        ts = normalize_utc_iso(str(obj.get("created_at") or ""))
+        if ts and not self._started_at:
+            self._started_at = ts
+        if ts and ts > self._updated_at:
+            self._updated_at = ts
+        if not self._detected_model and obj.get("model"):
+            self._detected_model = str(obj["model"])
+
+        records = _step_to_records(
+            obj,
+            session_id=self.candidate.session_id,
+            source=self.candidate.source,
+            start_seq=next_seq,
+        )
+        for rec in records:
+            if rec.event_type == EventType.USER:
+                if not self._checked_first_user:
+                    self._checked_first_user = True
+                    if rec.content.startswith("[SESSION CONTEXT]\nsession_id:"):
+                        self.is_wrapper = True
+                        return []
+                if not self._first_user_preview and rec.content:
+                    self._first_user_preview = rec.content.splitlines()[0][:120]
+        return records
+
+    def build_session_meta(self) -> SessionRecordMeta:
+        title = str(self.meta.get("title") or self.meta.get("preview") or self._first_user_preview or "").strip()
+        cwd = _parse_workspace_cwd(str(self.meta.get("workspace_uris") or ""))
+        parent_id = str(self.meta.get("parent_conversation_id") or "")
+        return SessionRecordMeta(
+            cwd=cwd,
+            title=title,
+            model=self._detected_model,
+            parent_id=parent_id,
+            started_at=self._started_at,
+            updated_at=self._updated_at,
+            meta={
+                "project_id": str(self.meta.get("project_id") or ""),
+                "agent_name": str(self.meta.get("agent_name") or ""),
+                "transcript_path": str(self.candidate.path),
+            },
+        )
 
 
 def _choose_transcript_file(conv_brain_dir: Path) -> Path | None:
@@ -205,9 +354,12 @@ def import_agy(
     """Incrementally backfill Antigravity CLI/App transcripts into *store*."""
     summary = ImportSummary()
     scan_sources = sources if sources is not None else default_agy_sources()
-    skip_ids = _known_btr_wrapper_ids(store)
+    skip_ids = store.known_provider_session_ids()
     if extra_skip_ids:
         skip_ids.update(extra_skip_ids)
+
+    candidates: list[SessionCandidate] = []
+    meta_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
     for source_name, app_dir in scan_sources:
         app_dir = Path(app_dir).expanduser().resolve()
@@ -224,110 +376,30 @@ def import_agy(
             transcript_path = _choose_transcript_file(conv_dir)
             if transcript_path is None:
                 continue
-
-            summary.sessions_seen += 1
             meta = meta_map.get(conv_id, {})
             agent_name = str(meta.get("agent_name") or "")
-            if agent_name in _BTR_BARE_AGENT_NAMES or conv_id in skip_ids:
-                summary.sessions_skipped_btr_wrapper += 1
-                continue
-
-            try:
-                st = transcript_path.stat()
-            except OSError as exc:
-                summary.errors.append(f"{transcript_path}: {exc}")
-                continue
-
-            cp = None if force else store.get_checkpoint(str(transcript_path))
-            if cp and cp["mtime_ns"] == st.st_mtime_ns and cp["file_size"] == st.st_size:
-                summary.sessions_skipped_unchanged += 1
-                continue
-
-            rows: list[tuple[str, int, str, str, str, str, str, str]] = []
-            started_at = ""
-            updated_at = str(meta.get("last_modified_time") or "")
-            detected_model = ""
-            first_user_preview = ""
-            max_seq = -1
-
-            try:
-                with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
-                    for line_idx, line in enumerate(f):
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            step = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(step, dict):
-                            continue
-                        ts = str(step.get("created_at") or "")
-                        if ts and not started_at:
-                            started_at = ts
-                        if ts and ts > updated_at:
-                            updated_at = ts
-                        if not detected_model and step.get("model"):
-                            detected_model = str(step["model"])
-                        step_rows = _step_to_event_rows(
-                            step, session_id=conv_id, source=source_name, line_idx=line_idx
-                        )
-                        if (
-                            line_idx == 0
-                            and step_rows
-                            and step_rows[0][4] == "user"
-                            and step_rows[0][6].startswith("[SESSION CONTEXT]\nsession_id:")
-                        ):
-                            rows = []
-                            summary.sessions_skipped_btr_wrapper += 1
-                            break
-                        for r in step_rows:
-                            if not first_user_preview and r[4] == "user" and r[6]:
-                                first_user_preview = r[6].splitlines()[0][:120]
-                            if r[1] > max_seq:
-                                max_seq = r[1]
-                        rows.extend(step_rows)
-            except OSError as exc:
-                summary.errors.append(f"{transcript_path}: {exc}")
-                continue
-
-            if not rows:
-                continue
-
-            if dry_run:
-                summary.sessions_imported += 1
-                summary.events_inserted += len(rows)
-                continue
-
-            title = str(meta.get("title") or meta.get("preview") or first_user_preview or "").strip()
-            cwd = _parse_workspace_cwd(str(meta.get("workspace_uris") or ""))
-            parent_id = str(meta.get("parent_conversation_id") or "")
-            session_meta = {
-                "project_id": str(meta.get("project_id") or ""),
-                "agent_name": agent_name,
-                "transcript_path": str(transcript_path),
-            }
-            store.upsert_session(
-                conv_id,
-                source=source_name,
-                cwd=cwd,
-                title=title,
-                model=detected_model,
-                parent_id=parent_id,
-                started_at=started_at,
-                updated_at=updated_at,
-                meta=session_meta,
+            meta_by_key[(source_name, conv_id)] = meta
+            candidates.append(
+                SessionCandidate(
+                    source=source_name,
+                    session_id=conv_id,
+                    path=transcript_path,
+                    skip_as_wrapper=(agent_name in _BTR_BARE_AGENT_NAMES or conv_id in skip_ids),
+                )
             )
-            inserted = store.append_events_batch(rows)
-            store.set_checkpoint(
-                str(transcript_path),
-                source=source_name,
-                session_id=conv_id,
-                mtime_ns=st.st_mtime_ns,
-                file_size=st.st_size,
-                max_seq=max_seq,
-            )
-            summary.sessions_imported += 1
-            summary.events_inserted += inserted
 
-    return summary
+    def _make_parser(cand: SessionCandidate, *, resuming: bool) -> _AgySessionParser:
+        return _AgySessionParser(
+            candidate=cand,
+            meta=meta_by_key.get((cand.source, cand.session_id), {}),
+            resuming=resuming,
+        )
+
+    return import_jsonl_sessions(
+        store,
+        candidates=candidates,
+        parser_factory=_make_parser,
+        summary=summary,
+        dry_run=dry_run,
+        force=force,
+    )

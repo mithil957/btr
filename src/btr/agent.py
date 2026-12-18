@@ -303,10 +303,7 @@ class Agent:
         )
         # Backfill title/parent_id from memory.db if resuming an older session whose meta.json omitted them.
         if resumed and (not self.meta.get("title") or not self.meta.get("parent_id")):
-            row = self.store.conn.execute(
-                "SELECT title, parent_id FROM sessions WHERE session_id = ?",
-                (self.session_id,),
-            ).fetchone()
+            row = self.store.get_session(self.session_id, source="btr")
             if row is not None:
                 if not self.meta.get("title") and row["title"]:
                     self.meta["title"] = str(row["title"])
@@ -320,9 +317,7 @@ class Agent:
 
     def memory_stats(self) -> tuple[int, int]:
         """Return `(sessions_count, events_count)` currently stored in memory.db."""
-        s_count = int(self.store.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
-        e_count = int(self.store.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-        return s_count, e_count
+        return self.store.stats()
 
     def rename(self, title: str) -> str:
         """Rename the active session in meta.json and memory.db."""
@@ -801,11 +796,7 @@ def list_recent_sessions(home: Path, *, limit: int = 15) -> list[dict[str, Any]]
     seen: set[str] = set()
     if db_path.is_file():
         with MemoryStore(db_path) as store:
-            rows = store.conn.execute(
-                "SELECT session_id, cwd, title, model, parent_id, updated_at FROM sessions "
-                "WHERE source = 'btr' ORDER BY updated_at DESC LIMIT ?",
-                (max(1, limit * 2),),
-            ).fetchall()
+            rows = store.list_sessions(source="btr", limit=max(1, limit * 2))
             for r in rows:
                 sid = str(r["session_id"])
                 if not (sessions_dir / sid).is_dir():

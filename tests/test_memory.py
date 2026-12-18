@@ -1,16 +1,20 @@
-"""Tests for unified SQLite + FTS5 memory store and read-only `mem` CLI."""
+"""Tests for unified SQLite + FTS5 memory store (v2) and read-only `mem` CLI."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from btr.memory import MemoryReader, MemoryStore
+from btr.memory import SCHEMA_VERSION, MemoryReader, MemoryStore, normalize_utc_iso
 from btr.memory import main as mem_main
+from btr.types import EventRecord, EventType
 
 
 class TestMemory(unittest.TestCase):
@@ -20,7 +24,14 @@ class TestMemory(unittest.TestCase):
         with MemoryStore(self.db_path) as store:
             store.upsert_session("s1", source="btr", cwd="/proj/a", title="Auth fix", model="gemini-4-neon")
             store.upsert_session("s2", source="agy-cli", cwd="/proj/b", title="DB migration", model="gemini-4-carbon")
-            store.append_event("s1", 0, source="btr", event_type="user", role="user", content="Fix the rate-limiter bug in auth.py")
+            store.append_event(
+                "s1",
+                0,
+                source="btr",
+                event_type="user",
+                role="user",
+                content="Fix the rate-limiter bug in auth.py",
+            )
             store.append_event(
                 "s1",
                 1,
@@ -71,38 +82,211 @@ class TestMemory(unittest.TestCase):
             self.assertEqual(res1["hits"][0]["session_id"], "s2")
             self.assertEqual(res1["hits"][0]["source"], "agy-cli")
 
-            # Hyphenated query would fail raw FTS5 syntax without safe fallback
             res2 = reader.search("rate-limiter")
             self.assertEqual(len(res2["hits"]), 1)
             self.assertEqual(res2["hits"][0]["session_id"], "s1")
 
-            # Source filtering
             res3 = reader.search("prc_v2", source="btr")
             self.assertEqual(len(res3["hits"]), 0)
 
-    def test_read_only_enforcement(self) -> None:
+    def test_read_only_authorizer_blocks_attach_pragmas_and_writes(self) -> None:
+        evil_db = Path(self.tmp.name) / "evil.db"
         with MemoryReader(self.db_path) as reader:
             for bad_sql in (
+                f"ATTACH DATABASE '{evil_db}' AS evil",
+                "PRAGMA table_info(sessions)",
+                "PRAGMA data_version",
+                "PRAGMA query_only = OFF",
                 "DELETE FROM events",
                 "DROP TABLE events",
-                "INSERT INTO sessions(session_id, source) VALUES ('x', 'btr')",
+                "INSERT INTO sessions(source, session_id) VALUES ('btr', 'x')",
                 "UPDATE sessions SET title = 'hacked'",
             ):
-                with self.assertRaises(sqlite3.Error):
+                with self.assertRaises(sqlite3.Error, msg=f"should deny: {bad_sql}"):
                     reader.query(bad_sql)
+            self.assertFalse(evil_db.exists(), "ATTACH must never create a file on disk")
 
-    def test_idempotent_append_and_cli_json(self) -> None:
+            # Legitimate read-only FTS5 SELECT through `query()` still works!
+            fts_res = reader.query("SELECT session_id FROM events_fts WHERE events_fts MATCH 'prc_v2'")
+            self.assertEqual(fts_res["rows"], [["s2"]])
+
+    def test_blob_serialization_and_negative_limit_rejection(self) -> None:
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            rc = mem_main(["--db", str(self.db_path), "query", "SELECT X'deadbeef' AS b", "--format", "json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf_json.getvalue())
+        expected_b64 = "base64:" + base64.b64encode(b"\xde\xad\xbe\xef").decode("ascii")
+        self.assertEqual(parsed["rows"], [[expected_b64]])
+
+        buf_tbl = io.StringIO()
+        with redirect_stdout(buf_tbl):
+            rc2 = mem_main(["--db", str(self.db_path), "query", "SELECT X'deadbeef' AS b", "--format", "table"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("0xdeadbeef", buf_tbl.getvalue())
+
+        # Negative limits rejected by argparse; search also rejects 0.
+        for bad_argv in (
+            ["--db", str(self.db_path), "query", "SELECT 1", "--limit", "-1"],
+            ["--db", str(self.db_path), "search", "auth", "--limit", "-1"],
+            ["--db", str(self.db_path), "search", "auth", "--limit", "0"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                mem_main(bad_argv)
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_cross_source_composite_pk_fk_and_search_join(self) -> None:
+        with MemoryStore(self.db_path) as store:
+            store.upsert_session(
+                "shared-conv",
+                source="agy-cli",
+                title="CLI Conversation",
+                updated_at="2026-12-17T01:00:00Z",
+            )
+            store.upsert_session(
+                "shared-conv",
+                source="agy-app",
+                title="App Conversation",
+                updated_at="2026-12-17T01:00:00Z",
+            )
+            store.append_event(
+                "shared-conv",
+                0,
+                source="agy-cli",
+                event_type="user",
+                content="cli_unique_marker_alpha",
+                ts="2026-12-17T02:00:00Z",
+            )
+            store.append_event(
+                "shared-conv",
+                0,
+                source="agy-app",
+                event_type="user",
+                content="app_unique_marker_beta",
+                ts="2026-12-17T03:00:00Z",
+            )
+
+            # Composite FK rejects event for a (source, session_id) pair not in `sessions`.
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.append_event("shared-conv", 0, source="btr", event_type="user", content="orphan")
+
+            cli_sess = store.get_session("shared-conv", source="agy-cli")
+            app_sess = store.get_session("shared-conv", source="agy-app")
+            assert cli_sess is not None and app_sess is not None
+            self.assertEqual(cli_sess["title"], "CLI Conversation")
+            self.assertEqual(cli_sess["updated_at"], "2026-12-17T02:00:00.000Z")
+            self.assertEqual(app_sess["title"], "App Conversation")
+            self.assertEqual(app_sess["updated_at"], "2026-12-17T03:00:00.000Z")
+
+        with MemoryReader(self.db_path) as reader:
+            hit_cli = reader.search("cli_unique_marker_alpha")["hits"][0]
+            hit_app = reader.search("app_unique_marker_beta")["hits"][0]
+            self.assertEqual(hit_cli["title"], "CLI Conversation")
+            self.assertEqual(hit_app["title"], "App Conversation")
+
+    def test_canonical_utc_ms_timestamp_ordering(self) -> None:
+        self.assertEqual(normalize_utc_iso("2026-12-17T04:20:07Z"), "2026-12-17T04:20:07.000Z")
+        self.assertEqual(normalize_utc_iso("2026-12-17T04:20:07.997Z"), "2026-12-17T04:20:07.997Z")
+        self.assertEqual(normalize_utc_iso("2026-12-16T22:20:07.500-06:00"), "2026-12-17T04:20:07.500Z")
+        self.assertEqual(normalize_utc_iso("2026-12-17T04:20:07.123456789Z"), "2026-12-17T04:20:07.123Z")
+
+        with MemoryStore(self.db_path) as store:
+            store.upsert_session("ts-sess", source="btr", title="Timestamp Ordering")
+            store.append_events_batch(
+                [
+                    EventRecord(
+                        session_id="ts-sess",
+                        seq=0,
+                        ts="2026-12-17T04:20:07.997Z",
+                        source="btr",
+                        event_type=EventType.USER,
+                        content="third",
+                    ),
+                    EventRecord(
+                        session_id="ts-sess",
+                        seq=1,
+                        ts="2026-12-17T04:20:07Z",
+                        source="btr",
+                        event_type=EventType.USER,
+                        content="first",
+                    ),
+                    EventRecord(
+                        session_id="ts-sess",
+                        seq=2,
+                        ts="2026-12-16T22:20:07.500-06:00",
+                        source="btr",
+                        event_type=EventType.USER,
+                        content="second",
+                    ),
+                ]
+            )
+        with MemoryReader(self.db_path) as reader:
+            rows = reader.query("SELECT content, ts FROM events WHERE session_id = 'ts-sess' ORDER BY ts ASC")["rows"]
+        self.assertEqual([r[0] for r in rows], ["first", "second", "third"])
+
+    def test_v1_database_rebuilt_cleanly_deleting_wal_and_shm(self) -> None:
+        v1_path = Path(self.tmp.name) / "legacy_v1.db"
+        conn = sqlite3.connect(str(v1_path))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT NOT NULL)")
+        conn.execute("INSERT INTO schema_meta VALUES ('schema_version', '1')")
+        conn.execute("INSERT INTO sessions VALUES ('old-v1-session', 'btr')")
+        conn.commit()
+        # Keep WAL sidecar files around explicitly to verify rebuild clears them.
+        wal_path = Path(f"{v1_path}-wal")
+        shm_path = Path(f"{v1_path}-shm")
+        conn.close()
+        wal_path.write_bytes(b"stale-v1-wal-bytes")
+        shm_path.write_bytes(b"stale-v1-shm-bytes")
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf), MemoryStore(v1_path) as store:
+            ver = store.conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
+            self.assertEqual(ver, SCHEMA_VERSION)
+            self.assertEqual(store.stats(), (0, 0))
+            # Composite PK works cleanly on the rebuilt DB.
+            store.upsert_session("dup", source="agy-cli", title="A")
+            store.upsert_session("dup", source="agy-app", title="B")
+            self.assertEqual(store.stats(), (2, 0))
+        self.assertIn("rebuilt v1 memory database", err_buf.getvalue())
+        self.assertIn("btr import all", err_buf.getvalue())
+
+        # Reopening v2 emits no rebuild warning and preserves data.
+        err_buf2 = io.StringIO()
+        with redirect_stderr(err_buf2), MemoryStore(v1_path) as store2:
+            self.assertEqual(store2.stats(), (2, 0))
+        self.assertEqual(err_buf2.getvalue(), "")
+
+    def test_append_live_event_batch_rowcount_and_module_entrypoint(self) -> None:
         with MemoryStore(self.db_path) as store:
             dup = store.append_event("s1", 0, source="btr", event_type="user", role="user", content="duplicate")
             self.assertIsNone(dup)
             self.assertEqual(store.next_seq("s1", "btr"), 3)
 
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = mem_main(["--db", str(self.db_path), "query", "SELECT COUNT(*) AS n FROM events", "--format", "json"])
-        self.assertEqual(rc, 0)
-        parsed = json.loads(buf.getvalue())
-        self.assertEqual(parsed["rows"], [[4]])
+            seq_a, _ = store.append_live_event("s1", event_type="user", role="user", content="live prompt 1")
+            seq_b, _ = store.append_live_event("s1", event_type="assistant", role="assistant", content="live reply 1")
+            self.assertEqual((seq_a, seq_b), (3, 4))
+
+            # Batch rowcount counts ONLY newly inserted rows, ignoring duplicates.
+            inserted = store.append_events_batch(
+                [
+                    EventRecord(session_id="s1", seq=0, ts="", source="btr", event_type=EventType.USER, content="dup"),
+                    EventRecord(session_id="s1", seq=5, ts="", source="btr", event_type=EventType.USER, content="new5"),
+                    EventRecord(session_id="s1", seq=6, ts="", source="btr", event_type=EventType.USER, content="new6"),
+                ]
+            )
+            self.assertEqual(inserted, 2)
+
+        # Verify `python -m btr.memory` works directly (used by ~/.btr/bin/mem).
+        proc = subprocess.run(
+            [sys.executable, "-m", "btr.memory", "--db", str(self.db_path), "query", "SELECT COUNT(*) FROM events"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(parsed["rows"], [[8]])
 
 
 if __name__ == "__main__":
