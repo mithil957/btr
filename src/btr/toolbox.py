@@ -378,27 +378,32 @@ def build_parser() -> argparse.ArgumentParser:
         prog="toolbox",
         description="Discover local CLI tools and runnable usage examples.",
     )
+    p.add_argument("--home", default=None, help="Override $BTR_HOME (default: ~/.btr)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="List available local CLI tools")
     p_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_list.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME (default: ~/.btr)")
 
     p_search = sub.add_parser("search", help="Search tool names, descriptions, tags, and examples")
     p_search.add_argument("query", help="Search keywords")
     p_search.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_search.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME (default: ~/.btr)")
 
     p_show = sub.add_parser("show", aliases=["example"], help="Show usage and examples for a tool")
     p_show.add_argument("name", help="Tool name")
     p_show.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_show.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME (default: ~/.btr)")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    home_override = Path(args.home) if args.home is not None else None
 
     if args.cmd == "list":
-        tools = discover_tools()
+        tools = discover_tools(home=home_override)
         if args.json:
             print(json.dumps([_tool_summary_dict(t) for t in tools], indent=2, ensure_ascii=False))
         elif not tools:
@@ -411,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "search":
-        hits = search_tools(args.query)
+        hits = search_tools(args.query, home=home_override)
         if args.json:
             print(json.dumps(
                 [
@@ -432,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd in ("show", "example"):
-        tool = show_tool(args.name)
+        tool = show_tool(args.name, home=home_override)
         if tool is None:
             print(f"toolbox: unknown tool {args.name!r}. Run `toolbox list` to see available tools.", file=sys.stderr)
             return 1

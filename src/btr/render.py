@@ -35,6 +35,10 @@ MAGENTA = "\x1b[35m"
 CYAN = "\x1b[36m"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ESC_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
@@ -44,12 +48,20 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$
 
 _INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
-_BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
+_BOLD_RE = re.compile(r"\*\*(?!\s)(.+?)(?<!\s)\*\*|(?<![\w/\\])__(?!\s)(.+?)(?<!\s)__(?![\w/\\(]|\.\w)")
 _ITALIC_RE = re.compile(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
 
 
 def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI CSI/OSC escape sequences and ASCII control bytes from untrusted terminal labels."""
+    s = _OSC_RE.sub("", text)
+    s = _CSI_RE.sub("", s)
+    s = _ESC_OTHER_RE.sub("", s)
+    return _CTRL_RE.sub(" ", s)
 
 
 def _enable_windows_vt(stream: TextIO) -> bool:
@@ -133,10 +145,12 @@ def render_banner(
     rule_len = max(6, w - len(header_label) - 5)
 
     default_model_label = f"{provider} default" if provider else "default"
-    model_label = model or default_model_label
+    model_label = sanitize_terminal_text(model) or default_model_label
     think_label = "on" if show_thinking else "off"
     state_tag = "resumed" if resumed else "new"
-    title_part = f"  ({title})" if title else ""
+    safe_title = sanitize_terminal_text(title)
+    safe_workdir = sanitize_terminal_text(workdir)
+    title_part = f"  ({safe_title})" if safe_title else ""
     mem_part = f"{memory_sessions:,} sessions / {memory_events:,} events"
 
     top = _style(" ╭─", DIM, color=color) + _style(header_label, BOLD, CYAN, color=color) + _style("─" * rule_len, DIM, color=color)
@@ -178,37 +192,72 @@ def render_banner(
             + _style("  ·  memory: ", DIM, color=color)
             + _style(mem_part, color=color)
         )
-    lines.append(rail + _style("workdir : ", DIM, color=color) + workdir)
+    lines.append(rail + _style("workdir : ", DIM, color=color) + safe_workdir)
     cmds = "/resume  /rewind  /fork  /rename  /thinking  /context  /model  /new  /quit"
     lines.append(_style(" ╰─ ", DIM, color=color) + _style(cmds, DIM, color=color))
     return "\n".join(lines)
 
 
-def _render_inline(text: str, *, color: bool) -> str:
+def _render_inline(text: str, *, color: bool, base_style: str = "") -> str:
     if not color:
         return text
     parts = _INLINE_CODE_SPLIT_RE.split(text)
     out: list[str] = []
+    restore = f"{RESET}{base_style}"
     for part in parts:
         if not part:
             continue
         if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
-            out.append(f"{CYAN}{part[1:-1]}{RESET}")
+            prefix = f"{RESET}{CYAN}" if base_style else CYAN
+            out.append(f"{prefix}{part[1:-1]}{restore}")
             continue
-        seg = _LINK_RE.sub(lambda m: f"{BOLD}{m.group(1)}{RESET}{DIM} ({m.group(2)}){RESET}", part)
-        seg = _BOLD_RE.sub(lambda m: f"{BOLD}{m.group(1) or m.group(2)}{RESET}", seg)
-        seg = _ITALIC_RE.sub(lambda m: f"{ITALIC}{m.group(1)}{RESET}", seg)
+        seg = _LINK_RE.sub(lambda m: f"{BOLD}{m.group(1)}{RESET}{DIM} ({m.group(2)}){restore}", part)
+        seg = _BOLD_RE.sub(lambda m: f"{BOLD}{m.group(1) or m.group(2)}{restore}", seg)
+        seg = _ITALIC_RE.sub(lambda m: f"{ITALIC}{m.group(1)}{restore}", seg)
         out.append(seg)
     return "".join(out)
 
 
 def _split_table_row(line: str) -> list[str]:
+    """Split a Markdown table row on `|` outside inline-code backticks and escaped `\\|`."""
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
-    if s.endswith("|"):
+    if s.endswith("|") and not s.endswith("\\|"):
         s = s[:-1]
-    return [cell.strip() for cell in s.split("|")]
+
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    in_code_ticks = 0
+    while i < n:
+        ch = s[i]
+        if ch == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            run = j - i
+            buf.append(s[i:j])
+            if in_code_ticks == 0:
+                in_code_ticks = run
+            elif in_code_ticks == run:
+                in_code_ticks = 0
+            i = j
+            continue
+        if in_code_ticks == 0 and ch == "\\" and i + 1 < n and s[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if in_code_ticks == 0 and ch == "|":
+            cells.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
 
 
 def _render_table(rows: list[list[str]], *, color: bool) -> list[str]:
@@ -216,7 +265,10 @@ def _render_table(rows: list[list[str]], *, color: bool) -> list[str]:
         return []
     ncols = max(len(r) for r in rows)
     norm = [r + [""] * (ncols - len(r)) for r in rows]
-    rendered = [[_render_inline(c, color=color) for c in r] for r in norm]
+    rendered = [
+        [_render_inline(c, color=color, base_style=BOLD) for c in norm[0]],
+        *[[_render_inline(c, color=color) for c in r] for r in norm[1:]],
+    ]
     widths = [0] * ncols
     for r in rendered:
         for j, cell in enumerate(r):
@@ -294,18 +346,17 @@ def render_markdown(text: str, *, color: bool = True, width: int | None = None) 
         hm = _HEADING_RE.match(line)
         if hm:
             level = len(hm.group(1))
-            body = _render_inline(hm.group(2).strip(), color=color)
-            if level <= 2:
-                out.append(f"{BOLD}{CYAN}{body}{RESET}")
-            else:
-                out.append(f"{BOLD}{body}{RESET}")
+            heading_style = f"{BOLD}{CYAN}" if level <= 2 else BOLD
+            body = _render_inline(hm.group(2).strip(), color=color, base_style=heading_style)
+            out.append(f"{heading_style}{body}{RESET}")
             i += 1
             continue
 
         # Blockquote
         if line.lstrip().startswith(">"):
             quote_body = re.sub(r"^\s*>\s?", "", line)
-            out.append(f"{DIM}│ {ITALIC}{_render_inline(quote_body, color=color)}{RESET}")
+            body = _render_inline(quote_body, color=color, base_style=ITALIC)
+            out.append(f"{DIM}│ {RESET}{ITALIC}{body}{RESET}")
             i += 1
             continue
 
@@ -365,7 +416,7 @@ def make_event_renderer(
                 if text:
                     _emit(_style("  ▸ ", DIM, color=use_color) + _style(text, DIM, color=use_color))
             case ToolStartEvent(call=call):
-                label = call.description or call.command or "shell"
+                label = sanitize_terminal_text(call.description or call.command or "shell")
                 _emit("  " + _style("$ ", CYAN, BOLD, color=use_color) + _style(label, CYAN, color=use_color))
             case ToolEndEvent(exit_code=rc, duration_s=dur, killed=killed):
                 if killed:
@@ -421,10 +472,10 @@ def render_session_picker(
         sid = str(s.get("session_id") or "")
         mark = _style("*", GREEN, BOLD, color=color) if sid == current_id else " "
         updated = str(s.get("updated_at") or "")[:19].replace("T", " ")
-        title = str(s.get("title") or "(untitled)").replace("\n", " ")
+        title = sanitize_terminal_text(str(s.get("title") or "(untitled)"))
         if len(title) > 52:
             title = title[:49] + "..."
-        cwd = str(s.get("cwd") or "")
+        cwd = sanitize_terminal_text(str(s.get("cwd") or ""))
         if len(cwd) > 32:
             cwd = "…" + cwd[-31:]
         lines.append(
@@ -444,7 +495,7 @@ def render_rewind_picker(turns: list[tuple[int, str]], *, color: bool = True) ->
         return "(no user turns in transcript to rewind)"
     lines = [_style("Rewind conversation to BEFORE which prompt? (workspace files stay untouched)", BOLD, color=color)]
     for idx, preview in turns:
-        short = preview.replace("\n", " ")
+        short = sanitize_terminal_text(preview)
         if len(short) > 76:
             short = short[:73] + "..."
         lines.append("  " + _style(f"{idx:>2}.", CYAN, BOLD, color=color) + f" {short}")
@@ -457,7 +508,7 @@ def render_refresher(exchanges: list[tuple[str, str]], *, color: bool = True) ->
         return ""
     lines = [_style("Recent context:", DIM, color=color)]
     for role, preview in exchanges:
-        short = preview.replace("\n", " ")
+        short = sanitize_terminal_text(preview)
         if len(short) > 96:
             short = short[:93] + "..."
         tag = _style("you: ", CYAN, BOLD, color=color) if role == "user" else _style("btr: ", GREEN, BOLD, color=color)

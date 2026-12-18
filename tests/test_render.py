@@ -13,12 +13,17 @@ from btr.events import (
     TurnDoneEvent,
 )
 from btr.render import (
+    BOLD,
+    CYAN,
+    ITALIC,
+    RESET,
     make_event_renderer,
     render_banner,
     render_markdown,
     render_refresher,
     render_rewind_picker,
     render_session_picker,
+    sanitize_terminal_text,
     strip_ansi,
 )
 from btr.types import ToolCall
@@ -133,6 +138,83 @@ class TestRender(unittest.TestCase):
         self.assertNotIn("Hidden thought", out)
         self.assertIn("✓ exit 0 (0.4s)", out)
         self.assertIn("-80%", out)
+
+    def test_markdown_preserves_python_dunders_and_handles_real_underscore_bold(self) -> None:
+        src = (
+            "Edit __init__.py and __main__.py now, check src/btr/__pycache__/x.pyc, "
+            "call __repr__(self), and inspect foo__bar__baz."
+        )
+        rendered = render_markdown(src, color=True)
+        self.assertEqual(strip_ansi(rendered), src)
+        self.assertNotIn(BOLD, rendered)
+
+        # Genuine underscore bold and asterisk bold still style properly.
+        bold_src = "This is __important note__ and __bold__. Also **strong**."
+        bold_out = render_markdown(bold_src, color=True)
+        self.assertEqual(strip_ansi(bold_out), "This is important note and bold. Also strong.")
+        self.assertIn(f"{BOLD}important note{RESET}", bold_out)
+        self.assertIn(f"{BOLD}bold{RESET}", bold_out)
+        self.assertIn(f"{BOLD}strong{RESET}", bold_out)
+
+    def test_markdown_table_preserves_pipes_in_code_and_escaped_pipes(self) -> None:
+        md = (
+            "| Expr | Status |\n"
+            "| --- | --- |\n"
+            "| `a | b` | ok |\n"
+            "| x \\| y | fine |\n"
+        )
+        out = render_markdown(md, color=True)
+        lines = [strip_ansi(ln) for ln in out.splitlines()]
+        self.assertEqual(len(lines), 4)
+        # Exactly 2 columns => exactly 1 column separator `│` per row (never 2 broken columns!).
+        for row_idx in (0, 2, 3):
+            self.assertEqual(lines[row_idx].count("│"), 1, msg=f"bad split in row {row_idx}: {lines[row_idx]!r}")
+        self.assertIn("a | b", lines[2])
+        self.assertIn("ok", lines[2])
+        self.assertIn("x | y", lines[3])
+        self.assertIn("fine", lines[3])
+
+    def test_markdown_nested_ansi_restores_outer_style(self) -> None:
+        # 1. Heading L2: BOLD+CYAN must be restored right after inline code.
+        h2 = render_markdown("## Hello `world` after", color=True)
+        self.assertIn(f"world{RESET}{BOLD}{CYAN} after", h2)
+        self.assertEqual(strip_ansi(h2), "Hello world after")
+
+        # 2. Heading L3: BOLD must be restored right after inline code / bold.
+        h3 = render_markdown("### Intro `code` tail", color=True)
+        self.assertIn(f"code{RESET}{BOLD} tail", h3)
+
+        # 3. Blockquote: ITALIC must be restored right after bold and inline code.
+        bq = render_markdown("> Note **bold** and `code` after", color=True)
+        self.assertIn(f"bold{RESET}{ITALIC} and ", bq)
+        self.assertIn(f"code{RESET}{ITALIC} after", bq)
+        self.assertEqual(strip_ansi(bq), "│ Note bold and code after")
+
+        # 4. Table header: BOLD must be restored right after inline code inside header cell.
+        tbl = render_markdown("| Name `id` col | Status |\n| --- | --- |\n| x | ok |\n", color=True)
+        header_line = tbl.splitlines()[0]
+        self.assertIn(f"id{RESET}{BOLD} col", header_line)
+
+    def test_sanitize_terminal_escapes_in_untrusted_labels(self) -> None:
+        malicious = "Title \x1b]0;PWNED\x07\x1b[31mRED\x1b[0m\r\nNext"
+        clean = sanitize_terminal_text(malicious)
+        self.assertNotIn("\x1b", clean)
+        self.assertNotIn("\x07", clean)
+        self.assertNotIn("PWNED", clean)
+        self.assertIn("Title", clean)
+        self.assertIn("RED", clean)
+
+        banner = render_banner(session_id="s1", title=malicious, workdir="/tmp/\x1b]2;bad\x07dir", color=False)
+        self.assertNotIn("\x1b", banner)
+        self.assertNotIn("\x07", banner)
+        self.assertNotIn("PWNED", banner)
+
+        buf = io.StringIO()
+        render_ev = make_event_renderer(stream=buf, color=False)
+        render_ev(ToolStartEvent(index=1, call=ToolCall(id="c1", name="shell", command="echo", description=malicious), output_path=""))
+        self.assertNotIn("\x1b", buf.getvalue())
+        self.assertNotIn("\x07", buf.getvalue())
+        self.assertNotIn("PWNED", buf.getvalue())
 
 
 if __name__ == "__main__":
