@@ -1,0 +1,278 @@
+"""Regression tests for Ticket 05: session boundaries, path safety, whole-session locking, crash recovery, and atomic seq."""
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from btr.agent import Agent
+from btr.cli import _run_repl
+from btr.cli import main as cli_main
+from btr.config import Config, ensure_home, load_config, write_json_atomic
+from btr.memory import MemoryReader, MemoryStore
+from btr.providers.base import Provider, TurnResult, Usage
+from btr.session import InvalidSessionIdError, SessionBusy, SessionStore, validate_session_id
+from btr.types import HarnessNote, SessionStatus, TranscriptItem
+
+
+class _SimpleProvider(Provider):
+    name = "mock"
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+
+    def step(
+        self,
+        items: Sequence[TranscriptItem | dict[str, Any]],
+        *,
+        session_header: str,
+        reset: bool = False,
+    ) -> TurnResult:
+        if self.error is not None:
+            raise self.error
+        return TurnResult(text="ok", tool_calls=[], usage=Usage(input_tokens=10, output_tokens=5))
+
+
+class TestSessionBoundariesAndLocking(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = ensure_home(self.root / "btr_home")
+        self.workdir = self.root / "work"
+        self.workdir.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_chain1_path_traversal_rejected_before_touching_filesystem(self) -> None:
+        global_cfg_before = (self.home / "config.toml").read_text(encoding="utf-8")
+        store = SessionStore(self.home)
+
+        bad_ids = ["..", ".", "/tmp", "/etc/passwd", "../config.toml", "foo/bar", "a\\b", ".hidden", ""]
+        for bad in bad_ids:
+            with self.assertRaises(InvalidSessionIdError, msg=f"validate_session_id should reject {bad!r}"):
+                validate_session_id(bad)
+            with self.assertRaises(InvalidSessionIdError, msg=f"resolve should reject {bad!r}"):
+                store.resolve(bad)
+            with self.assertRaises(InvalidSessionIdError, msg=f"Agent should reject {bad!r}"):
+                Agent(workdir=self.workdir, session_id=bad, home=self.home, provider=_SimpleProvider())
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = cli_main(["--home", str(self.home), "--session", bad or "..", "-p", "hi"])
+            self.assertEqual(rc, 1)
+            self.assertIn("invalid session identifier", err_buf.getvalue().lower())
+
+        # Global home config was untouched and no stray .state/log created in $BTR_HOME!
+        self.assertEqual((self.home / "config.toml").read_text(encoding="utf-8"), global_cfg_before)
+        self.assertFalse((self.home / ".state").exists())
+        self.assertFalse((self.home / "log").exists())
+
+        # Also verify `/resume ..` and `/resume /tmp` inside REPL are rejected safely.
+        agent = Agent(workdir=self.workdir, home=self.home, provider=_SimpleProvider())
+        orig_id = agent.session_id
+        inputs = iter(["/resume ..", "/resume /tmp", "/quit"])
+        err_buf = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+            mock.patch("btr.cli._setup_readline"),
+            contextlib.redirect_stderr(err_buf),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = _run_repl(agent)
+        self.assertEqual(rc, 0)
+        self.assertIn("invalid session identifier", err_buf.getvalue().lower())
+        self.assertEqual(agent.session_id, orig_id)
+        self.assertEqual((self.home / "config.toml").read_text(encoding="utf-8"), global_cfg_before)
+
+    def test_chain2_whole_session_lock_prevents_clobbering_and_reports_pid_timestamp(self) -> None:
+        # Create and close initial session with model-a.
+        store = SessionStore(self.home)
+        sess_init = store.create(Config(workdir=str(self.workdir), model="model-a"), session_id="sess-lock-1")
+        sid = sess_init.session_id
+        sess_init.close()
+
+        # Re-open Session A (holds whole-session lock).
+        with store.open(sid) as sess_a:
+            self.assertEqual(sess_a.config.model, "model-a")
+
+            # Attempt 1: SessionStore.open() with override fails BEFORE touching meta/config!
+            with self.assertRaises(SessionBusy) as cm:
+                store.open(sid, config_overrides={"model": "model-b"})
+            self.assertEqual(cm.exception.holder_pid, os.getpid())
+            self.assertTrue(cm.exception.acquired_at.endswith("Z"))
+            self.assertIn(f"pid={os.getpid()}", str(cm.exception))
+
+            # Attempt 2: Agent(session_id=sid, model="model-b") fails BEFORE start() or submit()!
+            with self.assertRaises(SessionBusy) as cm2:
+                Agent(workdir=self.workdir, session_id=sid, home=self.home, model="model-b", provider=_SimpleProvider())
+            self.assertIn(f"pid={os.getpid()}", str(cm2.exception))
+
+            # Attempt 3: CLI exits with code 2 and clean diagnostics!
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = cli_main(["--home", str(self.home), "--session", sid, "--model", "model-b", "-p", "hi"])
+            self.assertEqual(rc, 2)
+            self.assertIn(f"pid={os.getpid()}", err_buf.getvalue())
+
+            # Verify meta.json and config.toml on disk were NOT clobbered to "model-b"!
+            disk_meta = json.loads((sess_a.state_dir / "meta.json").read_text(encoding="utf-8"))
+            disk_cfg = load_config(self.home, sess_a.session_dir)
+            self.assertEqual(disk_meta["model"], "model-a")
+            self.assertEqual(disk_cfg.model, "model-a")
+
+        # After ExitStack releases lock on close, another open succeeds cleanly!
+        with store.open(sid, config_overrides={"model": "model-b"}) as sess_b:
+            self.assertEqual(sess_b.config.model, "model-b")
+
+    def test_chain2_cross_process_lock_reports_holder_pid(self) -> None:
+        store = SessionStore(self.home)
+        with store.create(Config(workdir=str(self.workdir)), session_id="sess-xproc"):
+            pass
+
+        holder_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from btr.session import SessionStore\n"
+            f"with SessionStore(Path({str(self.home)!r})).open('sess-xproc'):\n"
+            "    print('LOCKED', flush=True)\n"
+            "    sys.stdin.readline()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None and proc.stdin is not None
+            ready = proc.stdout.readline().strip()
+            self.assertEqual(ready, "LOCKED")
+
+            with self.assertRaises(SessionBusy) as cm:
+                store.open("sess-xproc")
+            self.assertEqual(cm.exception.holder_pid, proc.pid)
+            self.assertIn(f"pid={proc.pid}", str(cm.exception))
+        finally:
+            if proc.stdin:
+                proc.stdin.write("release\n")
+                proc.stdin.flush()
+            proc.wait(timeout=5)
+
+        # Once child process exits, lock is released cleanly.
+        with store.open("sess-xproc") as reopened:
+            self.assertEqual(reopened.session_id, "sess-xproc")
+
+    def test_chain3_atomic_live_seq_never_drops_interleaved_events(self) -> None:
+        agent = Agent(workdir=self.workdir, home=self.home, provider=_SimpleProvider())
+        try:
+            agent.submit("Prompt 1")
+
+            # Simulate another writer inserting events into memory.db for the same session while agent is idle.
+            with MemoryStore(self.home / "memory.db") as other_store:
+                seq_ext1, _ = other_store.append_live_event(
+                    agent.session_id, event_type="user", role="user", content="external_interleaved_prompt"
+                )
+                seq_ext2, _ = other_store.append_live_event(
+                    agent.session_id, event_type="assistant", role="assistant", content="external_interleaved_reply"
+                )
+                self.assertEqual(seq_ext2, seq_ext1 + 1)
+
+            # Now agent submits a new prompt — atomic SQLite seq allocation must NOT collide or drop it!
+            agent.submit("PROMPT_3_CANARY_LOST_IN_MEMORY")
+        finally:
+            agent.close()
+
+        with MemoryReader(self.home / "memory.db") as reader:
+            hits = reader.search("PROMPT_3_CANARY_LOST_IN_MEMORY")
+            self.assertEqual(len(hits["hits"]), 1)
+            ext_hits = reader.search("external_interleaved_prompt")
+            self.assertEqual(len(ext_hits["hits"]), 1)
+
+            seqs = [
+                r[0]
+                for r in reader.query(
+                    f"SELECT seq FROM events WHERE source = 'btr' AND session_id = '{agent.session_id}' ORDER BY seq"
+                )["rows"]
+            ]
+            self.assertEqual(seqs, list(range(len(seqs))))
+
+    def test_chain4_crash_recovery_from_running_to_interrupted_on_open(self) -> None:
+        store = SessionStore(self.home)
+        with store.create(Config(workdir=str(self.workdir)), session_id="sess-crash") as sess:
+            sess.update_meta(status=SessionStatus.RUNNING)
+            disk_before = json.loads((sess.state_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_before["status"], "running")
+
+        # Re-open unlocked session stuck in "running" -> transitions to "interrupted" and logs recovery note.
+        with store.open("sess-crash") as recovered:
+            self.assertTrue(recovered.recovered_from_crash)
+            self.assertEqual(recovered.meta.status, SessionStatus.INTERRUPTED)
+            disk_after = json.loads((recovered.state_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_after["status"], "interrupted")
+            self.assertTrue(
+                any(isinstance(it, HarnessNote) and "recovered session as interrupted" in it.content for it in recovered.transcript.items)
+            )
+
+        with MemoryReader(self.home / "memory.db") as reader:
+            hits = reader.search("recovered session as interrupted", session_id="sess-crash")
+            self.assertGreaterEqual(len(hits["hits"]), 1)
+
+    def test_chain4_unhandled_exception_in_turn_resets_status_in_finally(self) -> None:
+        agent = Agent(
+            workdir=self.workdir,
+            home=self.home,
+            provider=_SimpleProvider(error=RuntimeError("unexpected crash mid-turn")),
+        )
+        try:
+            with self.assertRaises(RuntimeError):
+                agent.submit("Trigger crash")
+            disk_meta = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_meta["status"], SessionStatus.ERROR.value)
+        finally:
+            agent.close()
+
+        with MemoryReader(self.home / "memory.db") as reader:
+            hits = reader.search("unexpected crash mid-turn", session_id=agent.session_id)
+            self.assertGreaterEqual(len(hits["hits"]), 1)
+
+    def test_chain4_write_json_atomic_unique_temps_and_cleanup_on_failure(self) -> None:
+        target = self.root / "atomic_test" / "state.json"
+
+        # Same-process concurrent writes must never collide on temp filenames.
+        def _writer(n: int) -> None:
+            for k in range(15):
+                write_json_atomic(target, {"thread": n, "step": k})
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_writer, i) for i in range(4)]
+            for f in futs:
+                f.result()
+
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertIn("thread", parsed)
+        leftover_tmps = list(target.parent.glob("*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+
+        # Failure during os.replace cleans up the unique temp file.
+        with (
+            mock.patch("btr.config.os.replace", side_effect=OSError("simulated replace failure")),
+            self.assertRaises(OSError),
+        ):
+            write_json_atomic(target, {"should": "fail"})
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

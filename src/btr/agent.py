@@ -6,11 +6,9 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
-import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +19,26 @@ from .protocols import ShellExecutor as ShellExecutorProtocol
 from .providers.agy import AgyProvider
 from .providers.base import ProviderError, ProviderTransientError
 from .providers.copilot import CopilotProvider
+from .session import (
+    InvalidSessionIdError,
+    SessionBusy,
+    SessionLock,
+    SessionStore,
+    new_session_id,
+    session_dir_for,
+)
 from .shell import build_shell_env, default_shell_executor
 from .transcript import EditEvent, TranscriptManager
-from .types import ProviderKind, TurnResult
+from .types import ProviderKind, SessionStatus, TurnResult
+
+__all__ = [
+    "Agent",
+    "InvalidSessionIdError",
+    "SessionBusy",
+    "list_recent_sessions",
+    "new_session_id",
+    "resolve_provider_name",
+]
 
 
 def resolve_provider_name(pref: str | None = None) -> str:
@@ -44,14 +59,6 @@ def resolve_provider_name(pref: str | None = None) -> str:
     if shutil.which("copilot"):
         return "copilot"
     return "agy"
-
-
-class SessionBusy(RuntimeError):
-    """Raised when another btr process holds the lock for this session directory."""
-
-
-def new_session_id() -> str:
-    return f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
 
 class Agent:
@@ -78,78 +85,87 @@ class Agent:
         observer: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.home = ensure_home(Path(home) if home else None)
-        self.session_id = session_id or new_session_id()
-        self.session_dir = self.home / "sessions" / self.session_id
+        self.session_id = session_id if session_id is not None else new_session_id()
+        # Validate session_id strictly inside <home>/sessions before touching the filesystem.
+        self.session_dir = session_dir_for(self.home, self.session_id)
         self.state_dir = self.session_dir / ".state"
         self.log_dir = self.session_dir / "log"
         self.out_dir = self.log_dir / "outputs"
 
-        cfg: Config = load_config(self.home, self.session_dir)
-        overrides: dict[str, Any] = {}
-        if workdir is not None:
-            overrides["workdir"] = str(Path(workdir).expanduser().resolve())
-        elif cfg.workdir is None:
-            overrides["workdir"] = str(Path.cwd().resolve())
-        if provider_name is not None:
-            overrides["provider"] = provider_name
-        if shell_name is not None:
-            overrides["shell"] = shell_name
-        if model is not None:
-            overrides["model"] = model
-        if reasoning_effort is not None:
-            overrides["reasoning_effort"] = reasoning_effort
-        if max_turns is not None:
-            overrides["max_turns"] = max_turns
-        if shell_timeout_s is not None:
-            overrides["shell_timeout_s"] = shell_timeout_s
-        if provider_timeout_s is not None:
-            overrides["provider_timeout_s"] = provider_timeout_s
-        if tool_output_max_chars is not None:
-            overrides["tool_output_max_chars"] = tool_output_max_chars
-        if cleanup_sessions is not None:
-            overrides["cleanup_sessions"] = cleanup_sessions
-        if overrides:
-            cfg = cfg.with_overrides(**overrides)
-        self.cfg: Config = cfg
-
-        # Validate shell availability before creating session state or spending tokens.
-        self.shell: ShellExecutorProtocol = shell if shell is not None else default_shell_executor(self.cfg.shell.value)
+        # Validate shell availability before acquiring locks or creating session directories.
+        prelim_cfg: Config = load_config(self.home, self.session_dir if self.session_dir.is_dir() else None)
+        prelim_shell = shell_name if shell_name is not None else prelim_cfg.shell.value
+        self.shell: ShellExecutorProtocol = shell if shell is not None else default_shell_executor(prelim_shell)
         self.shell.validate()
 
-        for d in (self.state_dir, self.log_dir, self.out_dir):
-            d.mkdir(parents=True, exist_ok=True)
+        with contextlib.ExitStack() as stack:
+            # Acquire whole-session lock BEFORE any disk or DB mutation.
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(SessionLock(self.state_dir / "session.lock", self.session_id))
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.out_dir.mkdir(parents=True, exist_ok=True)
 
-        assert self.cfg.workdir is not None
-        self.workdir = Path(self.cfg.workdir).expanduser().resolve()
-        self.db_path = memory_db_path(self.home)
-        self._owns_store = store is None
-        self.store = store if store is not None else MemoryStore(self.db_path)
-        self.transcript = TranscriptManager(self.session_dir)
-        self.observer = observer
+            cfg: Config = load_config(self.home, self.session_dir)
+            overrides: dict[str, Any] = {}
+            if workdir is not None:
+                overrides["workdir"] = str(Path(workdir).expanduser().resolve())
+            elif cfg.workdir is None:
+                overrides["workdir"] = str(Path.cwd().resolve())
+            if provider_name is not None:
+                overrides["provider"] = provider_name
+            if shell_name is not None:
+                overrides["shell"] = shell_name
+            if model is not None:
+                overrides["model"] = model
+            if reasoning_effort is not None:
+                overrides["reasoning_effort"] = reasoning_effort
+            if max_turns is not None:
+                overrides["max_turns"] = max_turns
+            if shell_timeout_s is not None:
+                overrides["shell_timeout_s"] = shell_timeout_s
+            if provider_timeout_s is not None:
+                overrides["provider_timeout_s"] = provider_timeout_s
+            if tool_output_max_chars is not None:
+                overrides["tool_output_max_chars"] = tool_output_max_chars
+            if cleanup_sessions is not None:
+                overrides["cleanup_sessions"] = cleanup_sessions
+            if overrides:
+                cfg = cfg.with_overrides(**overrides)
+            self.cfg: Config = cfg
 
-        if provider is not None:
-            self.provider: ProviderProtocol = provider
-            self._owns_provider = False
-        else:
-            resolved_provider = resolve_provider_name(self.cfg.provider.value)
-            self.cfg = self.cfg.with_overrides(provider=ProviderKind(resolved_provider))
-            if resolved_provider == "copilot":
-                self.provider = CopilotProvider(
-                    home=self.home,
-                    model=self.cfg.model,
-                    reasoning_effort=self.cfg.reasoning_effort.value if self.cfg.reasoning_effort else None,
-                    cleanup_sessions=self.cfg.cleanup_sessions,
-                    shell_name=self.shell.shell_name,
-                    timeout_s=self.cfg.provider_timeout_s,
-                )
+            assert self.cfg.workdir is not None
+            self.workdir = Path(self.cfg.workdir).expanduser().resolve()
+            self.db_path = memory_db_path(self.home)
+            self._owns_store = store is None
+            self.store = store if store is not None else stack.enter_context(MemoryStore(self.db_path))
+            self.transcript = TranscriptManager(self.session_dir)
+            self.observer = observer
+
+            if provider is not None:
+                self.provider: ProviderProtocol = provider
+                self._owns_provider = False
             else:
-                self.provider = AgyProvider(
-                    home=self.home,
-                    model=self.cfg.model,
-                    cleanup_sessions=self.cfg.cleanup_sessions,
-                    shell_name=self.shell.shell_name,
-                )
-            self._owns_provider = True
+                resolved_provider = resolve_provider_name(self.cfg.provider.value)
+                self.cfg = self.cfg.with_overrides(provider=ProviderKind(resolved_provider))
+                if resolved_provider == "copilot":
+                    self.provider = CopilotProvider(
+                        home=self.home,
+                        model=self.cfg.model,
+                        reasoning_effort=self.cfg.reasoning_effort.value if self.cfg.reasoning_effort else None,
+                        cleanup_sessions=self.cfg.cleanup_sessions,
+                        shell_name=self.shell.shell_name,
+                        timeout_s=self.cfg.provider_timeout_s,
+                    )
+                else:
+                    self.provider = AgyProvider(
+                        home=self.home,
+                        model=self.cfg.model,
+                        cleanup_sessions=self.cfg.cleanup_sessions,
+                        shell_name=self.shell.shell_name,
+                    )
+                self._owns_provider = True
+
+            self._stack = stack.pop_all()
 
         self.meta: dict[str, Any] = {
             "session_id": self.session_id,
@@ -170,7 +186,7 @@ class Agent:
             "cached_tokens": 0,
             "output_tokens": 0,
             "thinking_tokens": 0,
-            "status": "idle",
+            "status": SessionStatus.IDLE.value,
             "agy_conversation_ids": [],
             "provider_session_ids": [],
         }
@@ -178,9 +194,9 @@ class Agent:
         self._cancel = threading.Event()
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._proc_lock = threading.Lock()
-        self._next_seq = 0
         self._need_reset = True
         self._started = False
+        self._closed = False
 
     def _emit(self, kind: str, **data: Any) -> None:
         if self.observer:
@@ -192,44 +208,6 @@ class Agent:
         with (self.log_dir / "harness.log").open("a", encoding="utf-8") as f:
             f.write(line)
 
-    @contextlib.contextmanager
-    def _session_lock(self) -> Generator[None]:
-        lock_path = self.state_dir / "session.lock"
-        if sys.platform != "win32":
-            import fcntl
-
-            with lock_path.open("a+") as f:
-                try:
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise SessionBusy(f"session {self.session_id} is already running in another btr process") from None
-                try:
-                    yield
-                finally:
-                    fcntl.flock(f, fcntl.LOCK_UN)
-            return
-        if sys.platform == "win32":
-            import msvcrt
-
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            if not lock_path.exists() or lock_path.stat().st_size == 0:
-                with contextlib.suppress(OSError):
-                    lock_path.write_bytes(b"0")
-            with lock_path.open("r+b") as f:
-                f.seek(0)
-                try:
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    raise SessionBusy(f"session {self.session_id} is already running in another btr process") from None
-                try:
-                    yield
-                finally:
-                    with contextlib.suppress(OSError):
-                        f.seek(0)
-                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-            return
-        yield
-
     def _record_event(
         self,
         event_type: str,
@@ -238,16 +216,14 @@ class Agent:
         content: str = "",
         payload: dict[str, Any] | None = None,
     ) -> None:
-        self.store.append_event(
+        self.store.append_live_event(
             self.session_id,
-            self._next_seq,
             source="btr",
             event_type=event_type,
             role=role,
             content=content,
             payload=payload,
         )
-        self._next_seq += 1
 
     def _save_meta(self) -> None:
         self.meta["elapsed_s"] = round(time.time() - float(self.meta["t0"]), 1)
@@ -283,6 +259,16 @@ class Agent:
             self.transcript.append_harness_note(
                 f"[btr] {repaired} tool call(s) had no result from an interrupted run and received error results."
             )
+
+        recovered_from_running = self.meta.get("status") == SessionStatus.RUNNING.value
+        if recovered_from_running:
+            self.meta["status"] = SessionStatus.INTERRUPTED.value
+            recovery_note = (
+                "[btr] previous run ended unexpectedly while status was 'running'; recovered session as interrupted."
+            )
+            self.transcript.append_harness_note(recovery_note)
+            self.transcript.save()
+        elif repaired:
             self.transcript.save()
 
         self.store.upsert_session(
@@ -309,7 +295,16 @@ class Agent:
                     self.meta["title"] = str(row["title"])
                 if not self.meta.get("parent_id") and row["parent_id"]:
                     self.meta["parent_id"] = str(row["parent_id"])
-        self._next_seq = self.store.next_seq(self.session_id, "btr")
+        if recovered_from_running:
+            self._record_event(
+                "harness_note",
+                role="harness",
+                content=(
+                    "[btr] previous run ended unexpectedly while status was 'running'; "
+                    "recovered session as interrupted."
+                ),
+                payload={"recovered_from_status": "running", "repaired_calls": repaired},
+            )
         self._need_reset = True
         self._started = True
         self._save_meta()
@@ -353,23 +348,22 @@ class Agent:
         if turn_number_1based < 1 or turn_number_1based > len(turns):
             raise ValueError(f"turn number must be between 1 and {len(turns)}")
         item_idx, _ = turns[turn_number_1based - 1]
-        with self._session_lock():
-            info = self.transcript.rewind_to(item_idx)
-            self.provider.close()
-            self._need_reset = True
-            self._record_event(
-                "rewind",
-                role="harness",
-                content=f"Rewound conversation before prompt #{turn_number_1based}: {info['rewound_prompt'][:200]}",
-                payload={
-                    "turn_number": turn_number_1based,
-                    "item_index": item_idx,
-                    "removed_items": info["removed_items"],
-                    "remaining_items": info["remaining_items"],
-                    "rewound_prompt": info["rewound_prompt"],
-                },
-            )
-            self._save_meta()
+        info = self.transcript.rewind_to(item_idx)
+        self.provider.close()
+        self._need_reset = True
+        self._record_event(
+            "rewind",
+            role="harness",
+            content=f"Rewound conversation before prompt #{turn_number_1based}: {info['rewound_prompt'][:200]}",
+            payload={
+                "turn_number": turn_number_1based,
+                "item_index": item_idx,
+                "removed_items": info["removed_items"],
+                "remaining_items": info["remaining_items"],
+                "rewound_prompt": info["rewound_prompt"],
+            },
+        )
+        self._save_meta()
         return {**info, "turn_number": turn_number_1based}
 
     def fork(self, title: str | None = None, *, provider: ProviderProtocol | None = None) -> Agent:
@@ -623,46 +617,53 @@ class Agent:
             self.start()
         self._cancel.clear()
 
-        with self._session_lock():
-            try:
-                self._handle_edit(self.transcript.detect_and_load_edit("between_turns"))
-                self.transcript.append_user(user_text)
-                self._record_event("user", role="user", content=user_text)
-                if not self.meta.get("title"):
-                    first_line = user_text.strip().splitlines()[0][:120] if user_text.strip() else "btr session"
-                    self.meta["title"] = first_line
-                    self.store.upsert_session(
-                        self.session_id,
-                        source="btr",
-                        cwd=str(self.workdir),
-                        title=first_line,
-                        model=str(self.meta.get("model") or self.cfg.model or ""),
-                        parent_id=str(self.meta.get("parent_id") or ""),
-                    )
-                self.meta["status"] = "running"
-                self.transcript.save()
-                self._save_meta()
-
-                status, reply = self._run_turn_loop()
-            except KeyboardInterrupt:
-                self._handle_interrupt()
-                raise
-            except ProviderError as exc:
-                self.meta["status"] = "error"
-                self._record_event("error", role="harness", content=str(exc))
-                self._save_meta()
-                return "error", str(exc)
-
-            self.meta["status"] = "idle" if status == "done" else status
+        final_status: str | None = None
+        try:
+            self._handle_edit(self.transcript.detect_and_load_edit("between_turns"))
+            self.transcript.append_user(user_text)
+            self._record_event("user", role="user", content=user_text)
+            if not self.meta.get("title"):
+                first_line = user_text.strip().splitlines()[0][:120] if user_text.strip() else "btr session"
+                self.meta["title"] = first_line
+                self.store.upsert_session(
+                    self.session_id,
+                    source="btr",
+                    cwd=str(self.workdir),
+                    title=first_line,
+                    model=str(self.meta.get("model") or self.cfg.model or ""),
+                    parent_id=str(self.meta.get("parent_id") or ""),
+                )
+            self.meta["status"] = SessionStatus.RUNNING.value
+            self.transcript.save()
             self._save_meta()
+
+            status, reply = self._run_turn_loop()
+            final_status = SessionStatus.IDLE.value if status == "done" else status
             return status, reply
+        except KeyboardInterrupt:
+            self._handle_interrupt()
+            final_status = SessionStatus.INTERRUPTED.value
+            raise
+        except ProviderError as exc:
+            final_status = SessionStatus.ERROR.value
+            self._record_event("error", role="harness", content=str(exc))
+            return "error", str(exc)
+        except BaseException as exc:
+            final_status = SessionStatus.ERROR.value
+            with contextlib.suppress(Exception):
+                self._record_event("error", role="harness", content=f"Unhandled error: {exc}")
+            raise
+        finally:
+            if self.meta.get("status") == SessionStatus.RUNNING.value or final_status is not None:
+                self.meta["status"] = final_status or SessionStatus.ERROR.value
+                self._save_meta()
 
     def _handle_interrupt(self) -> None:
         repaired = self.transcript.repair_open_calls("[interrupted by the user before this finished]")
         note = "[btr] the user interrupted your previous turn."
         self.transcript.append_harness_note(note)
         self._record_event("harness_note", role="harness", content=note, payload={"interrupted_calls": repaired})
-        self.meta["status"] = "idle"
+        self.meta["status"] = SessionStatus.INTERRUPTED.value
         self.provider.close()
         self._need_reset = True
         self.transcript.save()
@@ -799,56 +800,25 @@ class Agent:
                 return "done", res.text
 
     def close(self, *, cleanup: bool = True) -> None:
-        if self._owns_provider:
-            if cleanup:
-                self.provider.cleanup()
-            else:
-                self.provider.close()
-        if self._owns_store:
-            self.store.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._owns_provider:
+                if cleanup:
+                    self.provider.cleanup()
+                else:
+                    self.provider.close()
+        finally:
+            self._stack.close()
+
+    def __enter__(self) -> Agent:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close(cleanup=self.cfg.cleanup_sessions)
 
 
 def list_recent_sessions(home: Path, *, limit: int = 15) -> list[dict[str, Any]]:
     """Return recent saved `btr` sessions that still exist on disk, newest first."""
-    sessions_dir = home / "sessions"
-    db_path = memory_db_path(home)
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    if db_path.is_file():
-        with MemoryStore(db_path) as store:
-            rows = store.list_sessions(source="btr", limit=max(1, limit * 2))
-            for r in rows:
-                sid = str(r["session_id"])
-                if not (sessions_dir / sid).is_dir():
-                    continue
-                seen.add(sid)
-                out.append(dict(r))
-                if len(out) >= limit:
-                    return out
-    if sessions_dir.is_dir() and len(out) < limit:
-        extras: list[tuple[float, dict[str, Any]]] = []
-        for d in sessions_dir.iterdir():
-            if not d.is_dir() or d.name in seen:
-                continue
-            meta_file = d / ".state" / "meta.json"
-            if not meta_file.is_file():
-                continue
-            try:
-                m = json.loads(meta_file.read_text(encoding="utf-8"))
-                extras.append((
-                    meta_file.stat().st_mtime,
-                    {
-                        "session_id": d.name,
-                        "cwd": str(m.get("workdir") or ""),
-                        "title": str(m.get("title") or ""),
-                        "model": str(m.get("model") or ""),
-                        "parent_id": str(m.get("parent_id") or ""),
-                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(meta_file.stat().st_mtime)),
-                    },
-                ))
-            except (OSError, ValueError):
-                continue
-        extras.sort(key=lambda p: p[0], reverse=True)
-        for _, item in extras[: max(0, limit - len(out))]:
-            out.append(item)
-    return out
+    return SessionStore(home).list_recent(limit=limit)

@@ -29,6 +29,7 @@ from .render import (
     render_session_picker,
     supports_color,
 )
+from .session import SessionStore
 from .shell import ShellNotFoundError
 from .toolbox import main as toolbox_main
 
@@ -125,47 +126,11 @@ def _read_prompt_line(prompt_label: str) -> str:
 
 
 def _find_latest_session_for_cwd(home: Path, workdir: Path) -> str | None:
-    db_path = memory_db_path(home)
-    if db_path.is_file():
-        with MemoryStore(db_path) as store:
-            found = store.find_latest_session_for_cwd(str(workdir.resolve()))
-            if found is not None and (home / "sessions" / found).is_dir():
-                return found
-    sessions_dir = home / "sessions"
-    if not sessions_dir.is_dir():
-        return None
-    candidates: list[tuple[float, str]] = []
-    for d in sessions_dir.iterdir():
-        meta_file = d / ".state" / "meta.json"
-        if not meta_file.is_file():
-            continue
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            if str(meta.get("workdir") or "") == str(workdir.resolve()):
-                candidates.append((meta_file.stat().st_mtime, d.name))
-        except (OSError, ValueError):
-            continue
-    if not candidates:
-        return None
-    candidates.sort(reverse=True)
-    return candidates[0][1]
+    return SessionStore(home).find_latest_for_cwd(workdir)
 
 
 def _resolve_session_id(home: Path, prefix: str) -> str:
-    sessions_dir = home / "sessions"
-    exact = sessions_dir / prefix
-    if exact.is_dir():
-        return prefix
-    if not sessions_dir.is_dir():
-        raise FileNotFoundError(f"session {prefix!r} not found")
-    matches = [d.name for d in sorted(sessions_dir.iterdir()) if d.is_dir() and d.name.startswith(prefix)]
-    if not matches:
-        matches = [d.name for d in sorted(sessions_dir.iterdir()) if d.is_dir() and d.name.endswith(prefix)]
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        raise ValueError(f"ambiguous session identifier {prefix!r}; matches: {', '.join(matches[:5])}")
-    raise FileNotFoundError(f"session {prefix!r} not found")
+    return SessionStore(home).resolve(prefix)
 
 
 def _print_import_summary(label: str, db_path: Path, summary: ImportSummary, *, dry_run: bool) -> None:
@@ -631,6 +596,9 @@ def main(argv: list[str] | None = None) -> int:
             max_turns=args.max_turns,
             cleanup_sessions=cleanup_override,
         )
+    except SessionBusy as exc:
+        print(f"btr: {exc}", file=sys.stderr)
+        return 2
     except (ShellNotFoundError, ValueError) as exc:
         print(f"btr: {exc}", file=sys.stderr)
         return 1
