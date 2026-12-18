@@ -8,17 +8,21 @@ import os
 import shutil
 import subprocess
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ..config import btr_home, write_json_atomic
 from ..transcript import serialize_items
+from ..types import TranscriptItem
 from .base import (
     Provider,
     ProviderError,
+    ProviderTransientError,
     ToolCall,
     TurnResult,
     Usage,
+    classify_provider_error,
     extract_action_dict,
     parse_action_dict,
     render_prompt,
@@ -249,7 +253,7 @@ class AgyProvider(Provider):
 
     def step(
         self,
-        items: list[dict[str, Any]],
+        items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,
@@ -269,7 +273,7 @@ class AgyProvider(Provider):
             proc.stdin.flush()
         except OSError as exc:
             self.close()
-            raise ProviderError(f"Failed writing prompt to `agy`: {exc}") from exc
+            raise ProviderTransientError(f"Failed writing prompt to `agy`: {exc}") from exc
 
         step_usage: dict[str, Any] | None = None
         result_obj: dict[str, Any] | None = None
@@ -313,16 +317,17 @@ class AgyProvider(Provider):
             rc = proc.poll()
             stderr_tail = "\n".join(list(self._stderr_lines)[-20:])
             self.close()
-            raise ProviderError(
+            raise classify_provider_error(
                 f"`agy` stream ended without a result event (exit={rc})."
-                + (f"\nstderr:\n{stderr_tail}" if stderr_tail else "")
+                + (f"\nstderr:\n{stderr_tail}" if stderr_tail else ""),
+                stream_eof=True,
             )
 
         status = str(result_obj.get("status") or "")
         if status != "SUCCESS":
             err_msg = str(result_obj.get("error") or f"agy returned status={status}")
             self.close()
-            raise ProviderError(err_msg)
+            raise classify_provider_error(err_msg)
 
         # Compute exact single-turn usage.
         # Note: agy reports `input_tokens` as UNCACHED input only, so total prompt context is

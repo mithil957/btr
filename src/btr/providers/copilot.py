@@ -16,11 +16,14 @@ from typing import Any
 
 from ..config import btr_home
 from ..transcript import serialize_items
+from ..types import TranscriptItem
 from .base import (
     Provider,
     ProviderError,
+    ProviderTransientError,
     TurnResult,
     Usage,
+    classify_provider_error,
     extract_action_dict,
     parse_action_dict,
     render_prompt,
@@ -299,7 +302,7 @@ class CopilotProvider(Provider):
 
     def step(
         self,
-        items: list[dict[str, Any]],
+        items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,
@@ -382,7 +385,7 @@ class CopilotProvider(Provider):
                 _kill_proc_tree(proc)
                 proc.wait()
                 self._session_id = ""
-                raise ProviderError(f"`copilot` timed out after {self.timeout_s}s") from None
+                raise ProviderTransientError(f"`copilot` timed out after {self.timeout_s}s") from None
             except KeyboardInterrupt:
                 _kill_proc_tree(proc)
                 proc.wait()
@@ -411,7 +414,7 @@ class CopilotProvider(Provider):
                 if stderr_text.strip():
                     err_parts.append(stderr_text.strip())
                 detail = "\n".join(err_parts) if err_parts else f"copilot exited with code {exit_code}"
-                raise ProviderError(detail)
+                raise classify_provider_error(detail)
 
             cum_usage, last_in, last_out, usage_model = _parse_usage_file(usage_path)
             turn_in = last_in if last_in > 0 else max(0, cum_usage.input_tokens - self._prev_cum_usage.input_tokens)

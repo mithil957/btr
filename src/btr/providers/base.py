@@ -5,16 +5,20 @@ import importlib.resources
 import json
 import re
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
-from ..types import ToolCall, TurnResult, Usage
+from ..types import ToolCall, TranscriptItem, TurnResult, Usage
 
 __all__ = [
     "Provider",
     "ProviderError",
+    "ProviderRequestError",
+    "ProviderTransientError",
     "ToolCall",
     "TurnResult",
     "Usage",
+    "classify_provider_error",
     "extract_action_dict",
     "parse_action_dict",
     "render_prompt",
@@ -22,7 +26,82 @@ __all__ = [
 
 
 class ProviderError(RuntimeError):
-    """Raised when a provider backend fails to return a valid turn response."""
+    """Base error raised when a provider backend fails to return a valid turn response."""
+
+
+class ProviderTransientError(ProviderError):
+    """Transient backend error (timeout, 429, 5xx, network/stream EOF); retry without discarding edits."""
+
+
+class ProviderRequestError(ProviderError):
+    """Request/payload/context-limit error (400, rejected transcript); eligible for edit rollback."""
+
+
+_TRANSIENT_HINTS: tuple[str, ...] = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "500",
+    "502",
+    "503",
+    "504",
+    "529",
+    "overloaded",
+    "service unavailable",
+    "temporarily unavailable",
+    "internal server error",
+    "bad gateway",
+    "gateway timeout",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection refused",
+    "broken pipe",
+    "econnreset",
+    "etimedout",
+    "socket hang up",
+    "network error",
+    "unexpected eof",
+    "stream ended without",
+)
+
+_REQUEST_HINTS: tuple[str, ...] = (
+    "400",
+    "413",
+    "422",
+    "bad request",
+    "invalid request",
+    "invalid_request",
+    "invalid argument",
+    "invalid_argument",
+    "context length",
+    "context_length",
+    "maximum context",
+    "token limit",
+    "too many tokens",
+    "prompt is too long",
+    "payload too large",
+    "exceeds maximum",
+    "malformed",
+)
+
+
+def classify_provider_error(
+    detail: str,
+    *,
+    timed_out: bool = False,
+    stream_eof: bool = False,
+) -> ProviderError:
+    """Classify a backend failure message into `ProviderTransientError` or `ProviderRequestError`."""
+    if timed_out or stream_eof:
+        return ProviderTransientError(detail)
+    low = detail.lower()
+    if any(h in low for h in _REQUEST_HINTS):
+        return ProviderRequestError(detail)
+    if any(h in low for h in _TRANSIENT_HINTS):
+        return ProviderTransientError(detail)
+    return ProviderRequestError(detail)
 
 
 def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_finish_tool") -> str:
@@ -160,7 +239,7 @@ class Provider:
 
     def step(
         self,
-        items: list[dict[str, Any]],
+        items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,

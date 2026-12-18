@@ -4,12 +4,14 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from btr.agent import Agent
 from btr.memory import MemoryReader
 from btr.providers.base import Provider, ToolCall, TurnResult, Usage
+from btr.types import ToolResultItem, TranscriptItem
 
 
 class MockProvider(Provider):
@@ -22,7 +24,7 @@ class MockProvider(Provider):
 
     def step(
         self,
-        items: list[dict[str, Any]],
+        items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,
@@ -30,7 +32,7 @@ class MockProvider(Provider):
         self.calls.append({
             "reset": reset,
             "item_count": len(items),
-            "items": [dict(i) for i in items],
+            "items": list(items),
             "session_header": session_header,
         })
         if not self.scripted:
@@ -110,12 +112,14 @@ class TestAgentLoop(unittest.TestCase):
         self.assertFalse(provider.calls[1]["reset"])
         # Turn 3: after mid-turn transcript edit in Turn 2 -> reset=True AND pruned summary present!
         self.assertTrue(provider.calls[2]["reset"])
-        self.assertEqual(provider.calls[2]["items"][0]["role"], "summary")
+        self.assertEqual(provider.calls[2]["items"][0].role, "summary")
         # Turn 4: no edit in Turn 3 -> reset=False, and Turn 3's mem search actually found the pruned secret!
         self.assertFalse(provider.calls[3]["reset"])
-        turn3_tool_results = [it for it in provider.calls[3]["items"] if it.get("call_id") == "c3"]
+        turn3_tool_results = [
+            it for it in provider.calls[3]["items"] if isinstance(it, ToolResultItem) and it.call_id == "c3"
+        ]
         self.assertEqual(len(turn3_tool_results), 1)
-        self.assertIn("SECRET_ZEPHYR_7741", turn3_tool_results[0]["output"])
+        self.assertIn("SECRET_ZEPHYR_7741", turn3_tool_results[0].output)
 
         # Verify SQLite memory archived everything including thinking, transcript_edit, and pruned tool_result
         with MemoryReader(self.home / "memory.db") as reader:

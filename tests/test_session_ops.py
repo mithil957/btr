@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from btr.agent import Agent, list_recent_sessions
 from btr.cli import _run_repl
 from btr.memory import MemoryReader
 from btr.providers.base import Provider, TurnResult, Usage
+from btr.types import TranscriptItem, UserItem
 
 
 class _ScriptedProvider(Provider):
@@ -23,8 +25,14 @@ class _ScriptedProvider(Provider):
         self.calls: list[dict[str, Any]] = []
         self.closed_count = 0
 
-    def step(self, items: list[dict[str, Any]], *, session_header: str, reset: bool = False) -> TurnResult:
-        self.calls.append({"reset": reset, "items": [dict(i) for i in items]})
+    def step(
+        self,
+        items: Sequence[TranscriptItem | dict[str, Any]],
+        *,
+        session_header: str,
+        reset: bool = False,
+    ) -> TurnResult:
+        self.calls.append({"reset": reset, "items": list(items)})
         text, thought = self.replies.pop(0) if self.replies else ("ok", "brief thought")
         return TurnResult(
             text=text,
@@ -102,7 +110,7 @@ class TestSessionOps(unittest.TestCase):
             # Next submit triggers reset=True because of rewind
             agent.submit("Replacement second prompt")
             self.assertTrue(p1.calls[-1]["reset"])
-            user_contents = [i["content"] for i in p1.calls[-1]["items"] if i.get("role") == "user"]
+            user_contents = [i.content for i in p1.calls[-1]["items"] if isinstance(i, UserItem)]
             self.assertEqual(user_contents, ["First prompt", "Replacement second prompt"])
 
             # Recent sessions helper finds both parent and fork

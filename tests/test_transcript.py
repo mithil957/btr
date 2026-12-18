@@ -1,18 +1,65 @@
-"""Tests for editable transcript detection, mid-turn tail merge, rollback, and repair."""
+"""Tests for strict transcript schema validation, mid-turn tail merge, safe rollback, and error recovery."""
 from __future__ import annotations
 
 import json
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
-from btr.transcript import TranscriptManager, serialize_items
+from btr.agent import Agent
+from btr.providers.base import (
+    Provider,
+    ProviderRequestError,
+    ProviderTransientError,
+    TurnResult,
+    Usage,
+    classify_provider_error,
+)
+from btr.transcript import (
+    TranscriptManager,
+    TranscriptValidationError,
+    parse_transcript,
+    serialize_items,
+)
+from btr.types import (
+    AssistantItem,
+    CustomItem,
+    ToolResultItem,
+    TranscriptItem,
+    UserItem,
+)
+
+
+class _ScriptedOutcomeProvider(Provider):
+    """Test provider that yields either `TurnResult`s or raises scripted `ProviderError`s."""
+
+    name = "mock"
+
+    def __init__(self, outcomes: list[TurnResult | Exception]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict[str, Any]] = []
+
+    def step(
+        self,
+        items: Sequence[TranscriptItem | dict[str, Any]],
+        *,
+        session_header: str,
+        reset: bool = False,
+    ) -> TurnResult:
+        self.calls.append({"reset": reset, "items": list(items)})
+        nxt = self.outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
 
 
 class TestTranscript(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.session_dir = Path(self.tmp.name) / "sess1"
+        self.root = Path(self.tmp.name)
+        self.session_dir = self.root / "sess1"
         self.tm = TranscriptManager(self.session_dir)
 
     def tearDown(self) -> None:
@@ -24,7 +71,10 @@ class TestTranscript(unittest.TestCase):
         self.tm.save()  # saved_len = 2
 
         # Mid-turn in-memory additions (not yet saved to disk)
-        self.tm.append_assistant("Pruning context", [{"id": "c1", "name": "shell", "command": "prune", "description": "Prune"}])
+        self.tm.append_assistant(
+            "Pruning context",
+            [{"id": "c1", "name": "shell", "command": "prune", "description": "Prune"}],
+        )
         self.tm.append_tool_result("c1", command="prune", exit_code=0, output="pruned")
 
         # Simulate the model rewriting transcript.json via shell during c1
@@ -41,36 +91,188 @@ class TestTranscript(unittest.TestCase):
         self.assertEqual(ev.items_after, 1)
         self.assertEqual(ev.tail_kept, 2)
         self.assertEqual(len(self.tm.items), 3)
-        self.assertEqual(self.tm.items[0]["role"], "summary")
-        self.assertEqual(self.tm.items[1]["role"], "assistant")
-        self.assertEqual(self.tm.items[2]["role"], "tool")
+        self.assertIsInstance(self.tm.items[0], CustomItem)
+        self.assertEqual(self.tm.items[0].role, "summary")
+        self.assertIsInstance(self.tm.items[1], AssistantItem)
+        self.assertIsInstance(self.tm.items[2], ToolResultItem)
         self.assertTrue(self.tm.edited_pending)
 
-    def test_invalid_json_edit_keeps_prior_items(self) -> None:
+    def test_invalid_json_edit_stashes_rejected_draft_and_keeps_prior_items(self) -> None:
         self.tm.append_user("hello")
         self.tm.save()
-        self.tm.path.write_text("{not valid json", encoding="utf-8")
+        broken_draft = "{not valid json, trailing comma}"
+        self.tm.path.write_text(broken_draft, encoding="utf-8")
 
-        ev = self.tm.detect_and_load_edit("before_call")
+        ev = self.tm.detect_and_load_edit("between_turns")
         assert ev is not None
         self.assertFalse(ev.ok)
+        self.assertEqual(ev.rejected_path, str(self.tm.rejected_path))
+        self.assertEqual(self.tm.rejected_path.read_text(encoding="utf-8"), broken_draft)
         self.assertEqual(len(self.tm.items), 1)
         # Re-checking unchanged corrupt file doesn't spam again
-        self.assertIsNone(self.tm.detect_and_load_edit("before_call"))
+        self.assertIsNone(self.tm.detect_and_load_edit("between_turns"))
+
+        # Subsequent save overwrites transcript.json cleanly while rejected draft stays intact.
+        self.tm.save()
+        self.assertEqual(self.tm.rejected_path.read_text(encoding="utf-8"), broken_draft)
+
+    def test_strict_schema_validation_rejects_poisoned_shapes(self) -> None:
+        bad_payloads = [
+            ("{}", "items"),
+            ('{"items": "not-a-list"}', "list"),
+            ('{"items": [42]}', "JSON object"),
+            ('{"items": [{"role": 123, "content": "x"}]}', "role"),
+            ('{"items": [{"role": "   ", "content": "x"}]}', "role"),
+            ('{"items": [{"role": "user", "content": 99}]}', "content"),
+            ('{"items": [{"role": "assistant", "tool_calls": 42}]}', "tool_calls"),
+            ('{"items": [{"role": "assistant", "tool_calls": ["bad"]}]}', "tool_calls[0]"),
+            ('{"items": [{"role": "assistant", "tool_calls": [{"command": "ls", "timeout_s": true}]}]}', "timeout_s"),
+            ('{"items": [{"role": "tool", "call_id": "c1", "exit_code": true}]}', "exit_code"),
+            ('{"items": [{"role": "harness"}]}', "content"),
+            ('{"items": [{"role": "summary", "n": NaN}]}', "constant"),
+        ]
+        for raw, expected_hint in bad_payloads:
+            with self.assertRaises(TranscriptValidationError, msg=f"should reject {raw}") as cm:
+                parse_transcript(raw)
+            self.assertIn(expected_hint, str(cm.exception))
+
+        # Custom roles with arbitrary JSON fields remain valid.
+        parsed_custom = parse_transcript('{"items": [{"role": "summary", "content": "ok", "meta": [1, 2]}]}')
+        self.assertEqual(len(parsed_custom), 1)
+        self.assertIsInstance(parsed_custom[0], CustomItem)
+
+        # Poisoned tool_calls: 42 edited mid-turn is rejected, stashed, and never bricks open_tool_calls/serialize.
+        self.tm.append_user("start")
+        self.tm.save()
+        poisoned = json.dumps({"items": [{"role": "assistant", "tool_calls": 42}]})
+        self.tm.path.write_text(poisoned, encoding="utf-8")
+        ev = self.tm.detect_and_load_edit("mid_turn")
+        assert ev is not None
+        self.assertFalse(ev.ok)
+        self.assertIn("tool_calls", ev.error)
+        self.assertEqual(self.tm.rejected_path.read_text(encoding="utf-8"), poisoned)
+        self.assertEqual(self.tm.open_tool_calls(), [])
+        self.assertIn("start", serialize_items(self.tm.items))
+
+    def test_load_existing_falls_back_to_last_good_on_schema_error(self) -> None:
+        self.tm.append_user("good prompt before corruption")
+        self.tm.append_assistant("good reply")
+        self.tm.save()
+
+        # Poison transcript.json with valid JSON that violates schema (would previously brick resume!).
+        poisoned = json.dumps({"items": [{"role": "assistant", "tool_calls": 42}]})
+        self.tm.path.write_text(poisoned, encoding="utf-8")
+
+        resumed = TranscriptManager(self.session_dir)
+        self.assertTrue(resumed.load_existing())
+        self.assertEqual(len(resumed.items), 2)
+        self.assertIsInstance(resumed.items[0], UserItem)
+        assert isinstance(resumed.items[0], UserItem)
+        self.assertEqual(resumed.items[0].content, "good prompt before corruption")
+        self.assertEqual(resumed.rejected_path.read_text(encoding="utf-8"), poisoned)
+        # Resume repair & serialization work cleanly with zero TypeError.
+        self.assertEqual(resumed.repair_open_calls("[interrupted]"), 0)
+        self.assertIn("good prompt before corruption", serialize_items(resumed.items))
 
     def test_rollback_to_last_good(self) -> None:
         self.tm.append_user("good turn")
         self.tm.save()
+        self.tm.mark_accepted()
         self.tm.path.write_text(json.dumps({"items": [{"role": "user", "content": "bad edit"}]}), encoding="utf-8")
         ev = self.tm.detect_and_load_edit("before_call")
         assert ev is not None and ev.ok
         self.tm.save()  # edited_pending=True, so last_good is NOT overwritten
         self.assertTrue(self.tm.rollback_to_last_good())
         self.assertEqual(len(self.tm.items), 1)
-        self.assertEqual(self.tm.items[0]["content"], "good turn")
+        assert isinstance(self.tm.items[0], UserItem)
+        self.assertEqual(self.tm.items[0].content, "good turn")
+
+    def test_between_turns_rollback_preserves_new_user_prompt(self) -> None:
+        provider = _ScriptedOutcomeProvider(
+            [
+                TurnResult(text="Initial reply", tool_calls=[], usage=Usage(input_tokens=100, output_tokens=20)),
+                ProviderRequestError("400 Bad Request: context invalid after edit"),
+                TurnResult(text="Recovered answer", tool_calls=[], usage=Usage(input_tokens=120, output_tokens=25)),
+            ]
+        )
+        events_seen: list[str] = []
+        agent = Agent(
+            workdir=self.root,
+            home=self.root / "home",
+            provider=provider,
+            observer=lambda kind, _data: events_seen.append(kind),
+        )
+        try:
+            s1, r1 = agent.submit("First prompt")
+            self.assertEqual((s1, r1), ("done", "Initial reply"))
+
+            # Simulate human editing transcript.json between turns.
+            agent.transcript.path.write_text(
+                json.dumps({"items": [{"role": "summary", "content": "risky edited summary"}]}),
+                encoding="utf-8",
+            )
+
+            s2, r2 = agent.submit("IMPORTANT NEW USER PROMPT")
+            self.assertEqual((s2, r2), ("done", "Recovered answer"))
+        finally:
+            agent.close()
+
+        self.assertIn("transcript_rollback", events_seen)
+        self.assertEqual(len(provider.calls), 3)
+        # Call 2 failed with the edited transcript + new prompt; Call 3 retried after rollback.
+        retried_items = provider.calls[2]["items"]
+        self.assertTrue(provider.calls[2]["reset"])
+        user_prompts = [it.content for it in retried_items if isinstance(it, UserItem)]
+        self.assertEqual(user_prompts, ["First prompt", "IMPORTANT NEW USER PROMPT"])
+        self.assertFalse(any(isinstance(it, CustomItem) and it.role == "summary" for it in retried_items))
+
+    def test_transient_provider_error_retries_without_discarding_pending_edit(self) -> None:
+        self.assertIsInstance(classify_provider_error("HTTP 429 rate limit exceeded"), ProviderTransientError)
+        self.assertIsInstance(classify_provider_error("HTTP 503 service unavailable"), ProviderTransientError)
+        self.assertIsInstance(classify_provider_error("EOF", stream_eof=True), ProviderTransientError)
+        self.assertIsInstance(classify_provider_error("timed out", timed_out=True), ProviderTransientError)
+        self.assertIsInstance(classify_provider_error("400 bad request: context length exceeded"), ProviderRequestError)
+
+        provider = _ScriptedOutcomeProvider(
+            [
+                TurnResult(text="Turn 1 reply", tool_calls=[], usage=Usage(input_tokens=100, output_tokens=20)),
+                ProviderTransientError("429 Too Many Requests"),
+                TurnResult(text="Succeeded keeping edit", tool_calls=[], usage=Usage(input_tokens=80, output_tokens=15)),
+            ]
+        )
+        events_seen: list[str] = []
+        agent = Agent(
+            workdir=self.root,
+            home=self.root / "home",
+            provider=provider,
+            observer=lambda kind, _data: events_seen.append(kind),
+        )
+        try:
+            agent.submit("First prompt")
+            agent.transcript.path.write_text(
+                json.dumps({"items": [{"role": "summary", "content": "KEEP_THIS_PRUNED_SUMMARY"}]}),
+                encoding="utf-8",
+            )
+            status, reply = agent.submit("Second prompt")
+            self.assertEqual((status, reply), ("done", "Succeeded keeping edit"))
+        finally:
+            agent.close()
+
+        self.assertNotIn("transcript_rollback", events_seen)
+        self.assertEqual(len(provider.calls), 3)
+        retried_items = provider.calls[2]["items"]
+        # Edited summary MUST still be present — transient error did NOT roll it back!
+        self.assertTrue(
+            any(isinstance(it, CustomItem) and it.content == "KEEP_THIS_PRUNED_SUMMARY" for it in retried_items)
+        )
+        user_prompts = [it.content for it in retried_items if isinstance(it, UserItem)]
+        self.assertEqual(user_prompts, ["Second prompt"])
 
     def test_repair_open_calls_and_serialize(self) -> None:
-        self.tm.append_assistant("running", [{"id": "c9", "name": "shell", "command": "sleep 99", "description": "Sleep"}])
+        self.tm.append_assistant(
+            "running",
+            [{"id": "c9", "name": "shell", "command": "sleep 99", "description": "Sleep"}],
+        )
         repaired = self.tm.repair_open_calls("[interrupted]")
         self.assertEqual(repaired, 1)
         self.assertEqual(self.tm.open_tool_calls(), [])

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .types import ShellContextPaths, ShellResult, TurnResult
+from .types import ShellContextPaths, ShellResult, TranscriptItem, TurnResult
 
 
 @runtime_checkable
@@ -27,7 +27,7 @@ class Provider(Protocol):
 
     def step(
         self,
-        items: list[dict[str, Any]],
+        items: Sequence[TranscriptItem | dict[str, Any]],
         *,
         session_header: str,
         reset: bool = False,

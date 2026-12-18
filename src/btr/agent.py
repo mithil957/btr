@@ -19,7 +19,7 @@ from .memory import MemoryStore, utc_now_iso
 from .protocols import Provider as ProviderProtocol
 from .protocols import ShellExecutor as ShellExecutorProtocol
 from .providers.agy import AgyProvider
-from .providers.base import ProviderError
+from .providers.base import ProviderError, ProviderTransientError
 from .providers.copilot import CopilotProvider
 from .shell import build_shell_env, default_shell_executor
 from .transcript import EditEvent, TranscriptManager
@@ -385,7 +385,7 @@ class Agent:
         if self.transcript.path.is_file():
             shutil.copyfile(self.transcript.path, new_dir / "transcript.json")
         else:
-            write_json_atomic(new_dir / "transcript.json", {"items": self.transcript.items})
+            write_json_atomic(new_dir / "transcript.json", self.transcript.to_payload())
         if self.transcript.last_good_path.is_file():
             shutil.copyfile(self.transcript.last_good_path, new_dir / ".state" / "transcript.last_good.json")
         else:
@@ -469,10 +469,19 @@ class Agent:
         if edit is None:
             return
         if not edit.ok:
-            note = f"[btr] transcript.json was edited but could not be parsed ({edit.error}); keeping prior transcript."
+            stash_note = f" (rejected draft saved to {edit.rejected_path})" if edit.rejected_path else ""
+            note = (
+                f"[btr] transcript.json was edited but could not be parsed ({edit.error}); "
+                f"keeping prior transcript{stash_note}."
+            )
             self.transcript.append_harness_note(note)
-            self._record_event("harness_note", role="harness", content=note, payload={"edit_error": edit.error})
-            self._emit("transcript_edit_error", error=edit.error, when=edit.when)
+            self._record_event(
+                "harness_note",
+                role="harness",
+                content=note,
+                payload={"edit_error": edit.error, "rejected_path": edit.rejected_path},
+            )
+            self._emit("transcript_edit_error", error=edit.error, when=edit.when, rejected_path=edit.rejected_path)
             return
 
         self.meta["transcript_edits"] += 1
@@ -527,6 +536,18 @@ class Agent:
                 self.transcript.items,
                 session_header=self.session_header(),
                 reset=self._need_reset,
+            )
+            self._need_reset = False
+            self.transcript.mark_accepted()
+            return res
+        except ProviderTransientError as exc:
+            # Retry transient failures once without discarding a valid pending transcript edit.
+            self._log_file(f"transient provider error ({exc}); retrying without discarding transcript edit")
+            self._need_reset = True
+            res = self.provider.step(
+                self.transcript.items,
+                session_header=self.session_header(),
+                reset=True,
             )
             self._need_reset = False
             self.transcript.mark_accepted()
@@ -699,8 +720,7 @@ class Agent:
                 if res.tool_calls:
                     self._emit("assistant_progress", text=res.text)
 
-            tc_dicts = [tc.to_dict() for tc in res.tool_calls]
-            self.transcript.append_assistant(res.text, tc_dicts if tc_dicts else None)
+            self.transcript.append_assistant(res.text, res.tool_calls if res.tool_calls else None)
             self.provider.mark_synced(len(self.transcript.items))
 
             for k, tc in enumerate(res.tool_calls, 1):

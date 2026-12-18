@@ -54,10 +54,10 @@ class _RecordingProvider(Provider):
 
     def __init__(self, turns: list[TurnResult] | None = None) -> None:
         self.turns = list(turns or [])
-        self.calls: list[list[dict[str, object]]] = []
+        self.calls: list[list[object]] = []
 
     def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
-        self.calls.append([dict(i) for i in items])
+        self.calls.append(list(items))
         if self.turns:
             return self.turns.pop(0)
         return TurnResult(text="done", tool_calls=[], usage=Usage())
@@ -236,9 +236,9 @@ class TestConfigTomlAndValidation(unittest.TestCase):
 
             self.assertEqual(status, "done")
             self.assertEqual(reply, "Done.")
-            tool_items = [it for it in agent.transcript.items if it.get("role") == "tool"]
+            tool_items = [it for it in agent.transcript.items if isinstance(it, ToolResultItem)]
             self.assertEqual(len(tool_items), 1)
-            output = str(tool_items[0]["output"])
+            output = tool_items[0].output
             self.assertNotIn("chars truncated", output)
             self.assertGreaterEqual(output.count("X"), 50_000)
 
