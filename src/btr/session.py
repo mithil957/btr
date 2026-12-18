@@ -19,6 +19,7 @@ from .transcript import TranscriptManager
 from .types import EventType, SessionMeta, SessionStatus, TranscriptItem
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+type SessionListing = list[dict[str, Any]]
 
 
 class InvalidSessionIdError(ValueError):
@@ -288,12 +289,45 @@ class Session:
         )
         return seq
 
-    def replace_transcript(self, items: Sequence[TranscriptItem], *, reason: str) -> None:
+    def memory_stats(self) -> tuple[int, int]:
+        """Return `(sessions_count, events_count)` currently stored in `memory.db`."""
+        return self.store.stats()
+
+    def append_log(self, message: str) -> None:
+        """Append a timestamped diagnostic line to `<session_dir>/log/harness.log`."""
+        line = f"{time.strftime('%H:%M:%S')} {message}\n"
+        with (self.log_dir / "harness.log").open("a", encoding="utf-8") as f:
+            f.write(line)
+
+    def status_line(self) -> str:
+        """Format the 1-line token, cache hit-rate, and elapsed-time meter for this session."""
+        m = self.meta
+        elapsed_min = max(0.0, time.time() - m.t0) / 60.0 if m.t0 > 0 else m.elapsed_s / 60.0
+        inp = m.input_tokens
+        cached = m.cached_tokens
+        pct = f", {round(cached / inp * 100)}%" if inp > 0 and cached > 0 else ""
+        return (
+            f"[btr] turn {m.turn} | context {m.last_context_tokens:,} tokens | "
+            f"total in {inp:,} (cached {cached:,}{pct}) "
+            f"out {m.output_tokens:,} | {elapsed_min:.1f} min elapsed"
+        )
+
+    def list_user_turns(self) -> list[tuple[int, str]]:
+        """Return 1-based `(turn_number, preview)` pairs for user prompts in `transcript.json`."""
+        return [(i + 1, preview) for i, (_, preview) in enumerate(self.transcript.user_turn_indices())]
+
+    def replace_transcript(
+        self,
+        items: Sequence[TranscriptItem],
+        *,
+        reason: str,
+        event_type: EventType | str = EventType.HARNESS_NOTE,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
         """Replace active transcript items, promote `last_good`, and log a harness event."""
-        self.transcript.items = list(items)
-        self.transcript.edited_pending = False
-        self.transcript.save(mark_good=True)
-        self.record_event(EventType.HARNESS_NOTE, role="harness", content=reason)
+        self.transcript.replace_items(items)
+        self.record_event(event_type, role="harness", content=reason, payload=payload)
+        self.save_state()
 
     def close(self) -> None:
         if self._closed:
@@ -340,7 +374,20 @@ class SessionStore:
             raise ValueError(f"ambiguous session identifier {query!r}; matches: {', '.join(matches[:5])}")
         raise FileNotFoundError(f"session {query!r} not found")
 
-    def list_recent(self, *, limit: int = 15) -> list[dict[str, Any]]:
+    def memory_stats(self) -> tuple[int, int]:
+        """Return `(sessions_count, events_count)` without creating `memory.db` if absent."""
+        if self._shared_store is not None:
+            return self._shared_store.stats()
+        if not self.db_path.is_file():
+            return (0, 0)
+        with MemoryStore(self.db_path) as store:
+            return store.stats()
+
+    def list(self, *, limit: int = 15) -> SessionListing:
+        """Return recent saved `btr` sessions that still exist on disk, newest first."""
+        return self.list_recent(limit=limit)
+
+    def list_recent(self, *, limit: int = 15) -> SessionListing:
         """Return recent saved `btr` sessions that still exist on disk, newest first."""
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -459,6 +506,8 @@ class SessionStore:
         initial_items: Sequence[TranscriptItem] = (),
         parent_id: str = "",
         title: str = "",
+        provider: str = "",
+        shell: str = "",
     ) -> Session:
         """Create, lock, initialize, and persist a brand-new `Session`."""
         sid = validate_session_id(session_id) if session_id is not None else new_session_id()
@@ -495,6 +544,8 @@ class SessionStore:
                 workdir=str(Path(cfg.workdir).expanduser().resolve()),
                 parent_id=parent_id,
                 title=title,
+                provider=provider,
+                shell=shell,
                 model=cfg.model or "",
                 t0=time.time(),
                 status=SessionStatus.IDLE,

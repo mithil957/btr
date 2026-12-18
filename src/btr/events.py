@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from .types import ToolCall, Usage
 
@@ -53,6 +54,7 @@ class TranscriptEditEvent:
 class TranscriptEditErrorEvent:
     when: str
     error: str
+    rejected_path: str = ""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -68,6 +70,15 @@ class TurnDoneEvent:
     usage: Usage = field(default_factory=Usage)
 
 
+@dataclass(slots=True, frozen=True, kw_only=True)
+class RunFinishedEvent:
+    status: Literal["done", "error", "stopped_max_turns"]
+    response: str
+    turns: int
+    tool_calls: int
+    transcript_edits: int
+
+
 type HarnessEvent = (
     ModelCallEvent
     | ThoughtEvent
@@ -78,4 +89,5 @@ type HarnessEvent = (
     | TranscriptEditErrorEvent
     | TranscriptRollbackEvent
     | TurnDoneEvent
+    | RunFinishedEvent
 )

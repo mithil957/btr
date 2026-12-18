@@ -466,12 +466,11 @@ class MemoryStore:
                 continue
             if not isinstance(data, dict):
                 continue
-            for key in ("provider_session_ids", "agy_conversation_ids", "copilot_session_ids"):
-                raw_ids = data.get(key) or []
-                if isinstance(raw_ids, list):
-                    for cid in raw_ids:
-                        if cid:
-                            ids.add(str(cid))
+            raw_ids = data.get("provider_session_ids") or []
+            if isinstance(raw_ids, list):
+                for cid in raw_ids:
+                    if cid:
+                        ids.add(str(cid))
         return ids
 
     def get_session(self, session_id: str, *, source: str = "btr") -> dict[str, Any] | None:

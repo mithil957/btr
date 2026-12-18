@@ -204,6 +204,7 @@ class TranscriptManager:
         self.saved_sha: str = ""
         self.saved_len: int = 0
         self.saved_bytes: int = 0
+        self.version: int = 0
         self.edited_pending: bool = False
         self._pending_user: UserItem | None = None
 
@@ -262,8 +263,17 @@ class TranscriptManager:
             restored.append(pending)
         self.items = restored
         self.edited_pending = False
+        self.version += 1
         self.save(mark_good=True)
         return True
+
+    def replace_items(self, items: Sequence[TranscriptItem]) -> None:
+        """Replace all transcript items, advance `version`, and persist both active and `last_good`."""
+        self.items = list(items)
+        self.edited_pending = False
+        self._pending_user = None
+        self.version += 1
+        self.save(mark_good=True)
 
     def detect_and_load_edit(self, when: str = "before_call") -> EditEvent | None:
         """Detect external/model edits to `transcript.json`; stash rejected drafts and preserve mid-turn tail."""
@@ -403,6 +413,7 @@ class TranscriptManager:
         self.items = self.items[:item_index]
         self.edited_pending = False
         self._pending_user = None
+        self.version += 1
         self.save(mark_good=True)
         return {
             "removed_items": before - len(self.items),

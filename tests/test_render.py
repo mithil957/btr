@@ -4,8 +4,16 @@ from __future__ import annotations
 import io
 import unittest
 
+from btr.events import (
+    ModelCallEvent,
+    ThoughtEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+    TranscriptEditEvent,
+    TurnDoneEvent,
+)
 from btr.render import (
-    make_observer,
+    make_event_renderer,
     render_banner,
     render_markdown,
     render_refresher,
@@ -13,6 +21,7 @@ from btr.render import (
     render_session_picker,
     strip_ansi,
 )
+from btr.types import ToolCall
 
 
 class TestRender(unittest.TestCase):
@@ -92,20 +101,30 @@ class TestRender(unittest.TestCase):
         self.assertIn("you: Hi", ref)
         self.assertIn("btr: Hello back", ref)
 
-    def test_observer_respects_show_thinking_toggle(self) -> None:
+    def test_event_renderer_respects_show_thinking_toggle(self) -> None:
         buf = io.StringIO()
         flag = {"on": True}
-        obs = make_observer(stream=buf, color=False, get_show_thinking=lambda: flag["on"])
+        render_ev = make_event_renderer(stream=buf, color=False, get_show_thinking=lambda: flag["on"])
+        tc = ToolCall(id="c1", name="shell", command="pytest", description="Run tests")
 
-        obs("model_call", {"turn": 1, "reset": True})
-        obs("assistant_thought", {"text": "Thinking step 1"})
-        obs("tool_start", {"call": {"description": "Run tests", "command": "pytest"}})
-        obs("tool_end", {"exit_code": 0, "duration_s": 0.4, "killed": False})
-        obs("transcript_edit", {"items_before": 10, "items_after": 2, "bytes_before": 1000, "bytes_after": 200})
-        obs("turn_done", {"meter": "[btr] turn 1 | context 500 tokens"})
+        render_ev(ModelCallEvent(turn=1, reset=True))
+        render_ev(ThoughtEvent(text="Thinking step 1"))
+        render_ev(ToolStartEvent(index=1, call=tc, output_path="/tmp/t001_c1.txt"))
+        render_ev(ToolEndEvent(index=1, call=tc, exit_code=0, duration_s=0.4, killed=False, output="ok"))
+        render_ev(
+            TranscriptEditEvent(
+                when="mid_turn",
+                items_before=10,
+                items_after=2,
+                tail_kept=0,
+                bytes_before=1000,
+                bytes_after=200,
+            )
+        )
+        render_ev(TurnDoneEvent(turn=1, meter="[btr] turn 1 | context 500 tokens", tool_calls=1))
 
         flag["on"] = False
-        obs("assistant_thought", {"text": "Hidden thought"})
+        render_ev(ThoughtEvent(text="Hidden thought"))
 
         out = buf.getvalue()
         self.assertIn("turn 1", out)

@@ -8,7 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from btr.agent import Agent
+from btr.config import Config
+from btr.engine import TurnEngine
+from btr.events import RunFinishedEvent
 from btr.memory import MemoryReader
 from btr.providers.agy import (
     AgyProvider,
@@ -17,6 +19,8 @@ from btr.providers.agy import (
     ensure_agy_runtime,
 )
 from btr.providers.base import Provider, ProviderTransientError, TurnResult, Usage
+from btr.registry import create_shell
+from btr.session import SessionStore
 
 
 class _FakeAsyncReader:
@@ -238,20 +242,35 @@ class TestAgyProvider(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            agent = Agent(workdir=root, home=root / "home", provider=_ModelProvider())
-            try:
-                status, _ = agent.submit("Hello")
-            finally:
-                agent.close()
+            store = SessionStore(root / "home")
 
-            self.assertEqual(status, "done")
-            self.assertEqual(agent.meta["model"], "gemini-4-neon-xhigh")
-            self.assertEqual(agent.meta["last_context_tokens"], 12511)
-            self.assertEqual(agent.meta["input_tokens"], 12511)
-            self.assertEqual(agent.meta["cached_tokens"], 9111)
+            async def _run() -> tuple[RunFinishedEvent, str, str, int, int, int]:
+                with store.create(Config(workdir=str(root))) as session:
+                    engine = TurnEngine(session=session, provider=_ModelProvider(), shell=create_shell())
+                    finished: RunFinishedEvent | None = None
+                    async for ev in engine.run_turn("Hello"):
+                        if isinstance(ev, RunFinishedEvent):
+                            finished = ev
+                    assert finished is not None
+                    m = session.meta
+                    return (
+                        finished,
+                        session.session_id,
+                        m.model,
+                        m.last_context_tokens,
+                        m.input_tokens,
+                        m.cached_tokens,
+                    )
+
+            finished, sid, model, last_ctx, inp, cached = asyncio.run(_run())
+            self.assertEqual(finished.status, "done")
+            self.assertEqual(model, "gemini-4-neon-xhigh")
+            self.assertEqual(last_ctx, 12511)
+            self.assertEqual(inp, 12511)
+            self.assertEqual(cached, 9111)
 
             with MemoryReader(root / "home" / "memory.db") as reader:
-                row = reader.query(f"SELECT model FROM sessions WHERE session_id = '{agent.session_id}'")
+                row = reader.query(f"SELECT model FROM sessions WHERE session_id = '{sid}'")
                 self.assertEqual(row["rows"], [["gemini-4-neon-xhigh"]])
 
     def test_parse_action_payload_fallback(self) -> None:

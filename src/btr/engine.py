@@ -1,0 +1,490 @@
+"""Ring 1 2-verb ReAct kernel (`TurnEngine`): `run_turn(prompt) -> AsyncIterator[HarnessEvent]` and `cancel()`."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+from dataclasses import replace
+
+from .events import (
+    HarnessEvent,
+    ModelCallEvent,
+    ProgressEvent,
+    RunFinishedEvent,
+    ThoughtEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+    TranscriptEditErrorEvent,
+    TranscriptEditEvent,
+    TranscriptRollbackEvent,
+    TurnDoneEvent,
+)
+from .protocols import Provider, ShellExecutor
+from .providers.base import ProviderError, ProviderTransientError
+from .session import Session
+from .shell import build_shell_env
+from .transcript import EditEvent
+from .types import EventType, SessionStatus, TurnResult
+
+__all__ = [
+    "TurnEngine",
+    "format_session_header",
+]
+
+
+def format_session_header(session: Session, shell: ShellExecutor) -> str:
+    """Format the `[SESSION CONTEXT]` header using shell-mapped host<->guest paths."""
+    paths = shell.context_paths(
+        workdir=session.workdir,
+        session_dir=session.session_dir,
+        memory_db=session.db_path,
+        transcript_path=session.transcript.path,
+    )
+    return (
+        "[SESSION CONTEXT]\n"
+        f"session_id: {session.session_id}\n"
+        f"workdir: {paths.workdir}\n"
+        f"shell: {shell.shell_name}\n"
+        f"transcript_path: {paths.transcript_path}\n"
+        f"memory_db: {paths.memory_db}"
+    )
+
+
+class TurnEngine:
+    """Ring 1 ReAct state machine yielding typed `HarnessEvent`s.
+
+    Exposes only two public operations: `run_turn(prompt)` and `cancel()`.
+    Reads `(session.config, session.transcript)` before each turn and automatically
+    resets the warm provider whenever `model` or `transcript` changed externally
+    (e.g. via `session_ops.set_model`, `session_ops.rewind`, or manual file edits).
+    """
+
+    def __init__(
+        self,
+        *,
+        session: Session,
+        provider: Provider,
+        shell: ShellExecutor,
+    ) -> None:
+        self.session = session
+        self.provider = provider
+        self.shell = shell
+        self._need_reset = True
+        self._has_called_provider = False
+        self._model_synced = False
+        self._synced_model: str | None = None
+        self._synced_transcript_state: tuple[int, str, int] | None = None
+
+    def cancel(self) -> None:
+        """Best-effort immediate cancellation of any active provider call or shell subprocess."""
+        self.provider.cancel()
+        self.shell.cancel()
+
+    def _transcript_fingerprint(self) -> tuple[int, str, int]:
+        t = self.session.transcript
+        return (t.version, t.saved_sha, len(t.items))
+
+    async def _sync_model_state(self) -> None:
+        cfg_model = self.session.config.model
+        if not self._model_synced:
+            if self.provider.model != cfg_model:
+                self.provider.set_model(cfg_model)
+            self._synced_model = cfg_model
+            self._model_synced = True
+            return
+        if cfg_model != self._synced_model:
+            self.provider.set_model(cfg_model)
+            if self._has_called_provider:
+                await self.provider.close()
+            self._need_reset = True
+            self._synced_model = cfg_model
+
+    async def _sync_before_turn(self) -> None:
+        await self._sync_model_state()
+        cur_state = self._transcript_fingerprint()
+        if self._synced_transcript_state is not None and cur_state != self._synced_transcript_state:
+            if self._has_called_provider:
+                await self.provider.close()
+            self._need_reset = True
+            self._synced_transcript_state = cur_state
+
+    def _handle_edit(self, edit: EditEvent | None) -> HarnessEvent | None:
+        if edit is None:
+            return None
+        if not edit.ok:
+            stash_note = f" (rejected draft saved to {edit.rejected_path})" if edit.rejected_path else ""
+            note = (
+                f"[btr] transcript.json was edited but could not be parsed ({edit.error}); "
+                f"keeping prior transcript{stash_note}."
+            )
+            self.session.transcript.append_harness_note(note)
+            self.session.record_event(
+                EventType.HARNESS_NOTE,
+                role="harness",
+                content=note,
+                payload={"edit_error": edit.error, "rejected_path": edit.rejected_path},
+            )
+            return TranscriptEditErrorEvent(
+                when=edit.when,
+                error=edit.error,
+                rejected_path=edit.rejected_path,
+            )
+
+        self.session.meta = replace(self.session.meta, transcript_edits=self.session.meta.transcript_edits + 1)
+        self._need_reset = True
+        kept = f"; kept {edit.tail_kept} current-turn item(s) after your edit" if edit.tail_kept else ""
+        note = f"[btr] loaded your edited transcript.json ({edit.items_before} -> {edit.items_after} items{kept})."
+        self.session.transcript.append_harness_note(note)
+        self.session.record_event(
+            EventType.TRANSCRIPT_EDIT,
+            role="harness",
+            content=note,
+            payload={
+                "when": edit.when,
+                "items_before": edit.items_before,
+                "items_after": edit.items_after,
+                "tail_kept": edit.tail_kept,
+                "bytes_before": edit.bytes_before,
+                "bytes_after": edit.bytes_after,
+            },
+        )
+        return TranscriptEditEvent(
+            when=edit.when,
+            items_before=edit.items_before,
+            items_after=edit.items_after,
+            tail_kept=edit.tail_kept,
+            bytes_before=edit.bytes_before,
+            bytes_after=edit.bytes_after,
+        )
+
+    def _record_usage(self, res: TurnResult) -> None:
+        u = res.usage
+        m = self.session.meta
+        new_model = res.model if res.model else m.model
+        pids = m.provider_session_ids
+        pids_changed = False
+        if res.provider_session_id and res.provider_session_id not in pids:
+            pids = (*pids, res.provider_session_id)
+            pids_changed = True
+        model_changed = bool(res.model and m.model != res.model)
+
+        self.session.meta = replace(
+            m,
+            model_calls=m.model_calls + 1,
+            last_context_tokens=u.input_tokens if u.input_tokens > 0 else m.last_context_tokens,
+            input_tokens=m.input_tokens + u.input_tokens,
+            cached_tokens=m.cached_tokens + u.cached_tokens,
+            output_tokens=m.output_tokens + u.output_tokens,
+            thinking_tokens=m.thinking_tokens + u.thinking_tokens,
+            model=new_model,
+            provider_session_ids=pids,
+        )
+        if model_changed or pids_changed:
+            self.session.sync_memory_session()
+
+    async def _handle_interrupt(self) -> None:
+        repaired = self.session.transcript.repair_open_calls("[interrupted by the user before this finished]")
+        note = "[btr] the user interrupted your previous turn."
+        self.session.transcript.append_harness_note(note)
+        self.session.record_event(
+            EventType.HARNESS_NOTE,
+            role="harness",
+            content=note,
+            payload={"interrupted_calls": repaired},
+        )
+        self.session.meta = replace(self.session.meta, status=SessionStatus.INTERRUPTED)
+        await self.provider.close()
+        self._need_reset = True
+        self.session.transcript.save()
+        self.session.save_state()
+
+    def _make_finished(self, status: str, response: str) -> RunFinishedEvent:
+        m = self.session.meta
+        if status == "done":
+            return RunFinishedEvent(
+                status="done",
+                response=response,
+                turns=m.turn,
+                tool_calls=m.tool_calls,
+                transcript_edits=m.transcript_edits,
+            )
+        if status == "stopped_max_turns":
+            return RunFinishedEvent(
+                status="stopped_max_turns",
+                response=response,
+                turns=m.turn,
+                tool_calls=m.tool_calls,
+                transcript_edits=m.transcript_edits,
+            )
+        return RunFinishedEvent(
+            status="error",
+            response=response,
+            turns=m.turn,
+            tool_calls=m.tool_calls,
+            transcript_edits=m.transcript_edits,
+        )
+
+    async def run_turn(self, prompt: str) -> AsyncIterator[HarnessEvent]:
+        """Submit *prompt* and yield typed `HarnessEvent`s until completion, stop condition, or error."""
+        if (
+            self.session.meta.provider != self.provider.name
+            or self.session.meta.shell != self.shell.shell_name
+        ):
+            self.session.update_meta(provider=self.provider.name, shell=self.shell.shell_name)
+            self.session.sync_memory_session()
+
+        await self._sync_before_turn()
+
+        final_status: SessionStatus | None = None
+        try:
+            between_ev = self._handle_edit(self.session.transcript.detect_and_load_edit("between_turns"))
+            if between_ev is not None:
+                yield between_ev
+
+            self.session.transcript.append_user(prompt)
+            self.session.record_event(EventType.USER, role="user", content=prompt)
+            if not self.session.meta.title:
+                first_line = prompt.strip().splitlines()[0][:120] if prompt.strip() else "btr session"
+                self.session.meta = replace(self.session.meta, title=first_line)
+                self.session.sync_memory_session()
+
+            self.session.meta = replace(self.session.meta, status=SessionStatus.RUNNING)
+            self.session.transcript.save()
+            self.session.save_state()
+
+            start_turn = self.session.meta.turn
+            max_turns = self.session.config.max_turns
+            empty_replies = 0
+            shell_env = build_shell_env(
+                home=self.session.home,
+                memory_db=self.session.db_path,
+                session_dir=self.session.session_dir,
+                scrub_secrets=self.session.config.env_scrub_secrets,
+            )
+
+            while True:
+                if self.session.meta.turn - start_turn >= max_turns:
+                    final_status = SessionStatus.STOPPED_MAX_TURNS
+                    self.session.meta = replace(self.session.meta, status=final_status)
+                    self.session.save_state()
+                    yield self._make_finished("stopped_max_turns", f"max_turns={max_turns} reached")
+                    return
+
+                before_ev = self._handle_edit(self.session.transcript.detect_and_load_edit("before_call"))
+                if before_ev is not None:
+                    yield before_ev
+
+                await self._sync_model_state()
+
+                turn_num = self.session.meta.turn + 1
+                self.session.meta = replace(self.session.meta, turn=turn_num)
+                yield ModelCallEvent(turn=turn_num, reset=self._need_reset)
+
+                header = format_session_header(self.session, self.shell)
+                try:
+                    self._has_called_provider = True
+                    res = await self.provider.step(
+                        self.session.transcript.items,
+                        session_header=header,
+                        reset=self._need_reset,
+                    )
+                    self._need_reset = False
+                    self.session.transcript.mark_accepted()
+                except ProviderTransientError as exc:
+                    self.session.append_log(
+                        f"transient provider error ({exc}); retrying without discarding transcript edit"
+                    )
+                    self._need_reset = True
+                    res = await self.provider.step(
+                        self.session.transcript.items,
+                        session_header=header,
+                        reset=True,
+                    )
+                    self._need_reset = False
+                    self.session.transcript.mark_accepted()
+                except ProviderError as exc:
+                    if self.session.transcript.edited_pending and self.session.transcript.rollback_to_last_good():
+                        note = (
+                            f"[btr] model call failed after transcript.json edit ({exc}); "
+                            "restored last accepted transcript."
+                        )
+                        self.session.transcript.append_harness_note(note)
+                        self.session.transcript.save()
+                        self.session.record_event(
+                            EventType.HARNESS_NOTE,
+                            role="harness",
+                            content=note,
+                            payload={"rollback": True},
+                        )
+                        yield TranscriptRollbackEvent(error=str(exc))
+                        self._need_reset = True
+                        res = await self.provider.step(
+                            self.session.transcript.items,
+                            session_header=header,
+                            reset=True,
+                        )
+                        self._need_reset = False
+                        self.session.transcript.mark_accepted()
+                    else:
+                        raise
+
+                self._record_usage(res)
+
+                if not res.tool_calls and not res.text.strip():
+                    empty_replies += 1
+                    if empty_replies >= 3:
+                        err_msg = "model returned 3 consecutive empty responses with no tool calls"
+                        final_status = SessionStatus.ERROR
+                        self.session.record_event(EventType.ERROR, role="harness", content=err_msg)
+                        self.session.meta = replace(self.session.meta, status=final_status)
+                        self.session.save_state()
+                        yield self._make_finished("error", err_msg)
+                        return
+                    self.session.append_log(f"empty reply ({empty_replies}/3); retrying")
+                    continue
+                empty_replies = 0
+
+                if res.thoughts:
+                    self.session.record_event(EventType.THINKING, role="assistant", content=res.thoughts)
+                    yield ThoughtEvent(text=res.thoughts)
+                if res.text:
+                    self.session.record_event(
+                        EventType.ASSISTANT,
+                        role="assistant",
+                        content=res.text,
+                        payload={
+                            "turn": turn_num,
+                            "input_tokens": res.usage.input_tokens,
+                            "cached_tokens": res.usage.cached_tokens,
+                            "output_tokens": res.usage.output_tokens,
+                            "thinking_tokens": res.usage.thinking_tokens,
+                        },
+                    )
+                    if res.tool_calls:
+                        yield ProgressEvent(text=res.text)
+
+                self.session.transcript.append_assistant(res.text, res.tool_calls if res.tool_calls else None)
+                self.provider.mark_synced(len(self.session.transcript.items))
+
+                for k, tc in enumerate(res.tool_calls, 1):
+                    self.session.meta = replace(self.session.meta, tool_calls=self.session.meta.tool_calls + 1)
+                    self.session.record_event(
+                        EventType.TOOL_CALL,
+                        role="assistant",
+                        content=f"{tc.description}: {tc.command}",
+                        payload=tc.to_dict(),
+                    )
+                    out_file = self.session.out_dir / f"t{turn_num:03d}_c{k}.txt"
+                    yield ToolStartEvent(index=k, call=tc, output_path=str(out_file))
+
+                    timeout_s = tc.timeout_s if tc.timeout_s is not None else self.session.config.shell_timeout_s
+                    if timeout_s < 1 or timeout_s > 86400:
+                        shown = f"shell: timeout_s must be between 1 and 86400, got {timeout_s}; command not run"
+                        self.session.transcript.append_tool_result(
+                            tc.id, command=tc.command, exit_code=-1, output=shown
+                        )
+                        self.session.record_event(
+                            EventType.TOOL_RESULT,
+                            role="tool",
+                            content=shown,
+                            payload={"call_id": tc.id, "exit_code": -1},
+                        )
+                        yield ToolEndEvent(
+                            index=k,
+                            call=tc,
+                            exit_code=-1,
+                            duration_s=0.0,
+                            killed=False,
+                            output=shown,
+                        )
+                        continue
+
+                    sr = await self.shell.run(
+                        tc.command,
+                        cwd=self.session.workdir,
+                        timeout_s=timeout_s,
+                        out_file=out_file,
+                        env=shell_env,
+                        max_chars=self.session.config.tool_output_max_chars,
+                    )
+                    self.session.transcript.append_tool_result(
+                        tc.id,
+                        command=tc.command,
+                        exit_code=sr.exit_code,
+                        output=sr.shown_output,
+                        output_path=sr.output_path,
+                    )
+                    self.session.record_event(
+                        EventType.TOOL_RESULT,
+                        role="tool",
+                        content=sr.full_text if sr.full_text else sr.shown_output,
+                        payload={
+                            "call_id": tc.id,
+                            "command": tc.command,
+                            "exit_code": sr.exit_code,
+                            "killed": sr.killed,
+                            "duration_s": round(sr.duration_s, 3),
+                            "full_chars": sr.full_chars,
+                            "output_path": sr.output_path,
+                        },
+                    )
+                    yield ToolEndEvent(
+                        index=k,
+                        call=tc,
+                        exit_code=sr.exit_code,
+                        duration_s=sr.duration_s,
+                        killed=sr.killed,
+                        output=sr.shown_output,
+                    )
+
+                mid_ev = self._handle_edit(self.session.transcript.detect_and_load_edit("mid_turn"))
+                if mid_ev is not None:
+                    yield mid_ev
+
+                meter = self.session.status_line()
+                if self.session.config.status_line:
+                    self.session.transcript.append_harness_note(meter)
+                self.session.transcript.save()
+                self.session.save_state()
+                self.session.append_log(
+                    f"{meter} | {len(res.tool_calls)} tool(s) | {len(self.session.transcript.items)} items"
+                )
+                yield TurnDoneEvent(
+                    turn=turn_num,
+                    meter=meter,
+                    tool_calls=len(res.tool_calls),
+                    usage=res.usage,
+                )
+
+                if not res.tool_calls:
+                    final_status = SessionStatus.IDLE
+                    self.session.meta = replace(self.session.meta, status=final_status)
+                    self.session.save_state()
+                    yield self._make_finished("done", res.text)
+                    return
+
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            await self._handle_interrupt()
+            final_status = SessionStatus.INTERRUPTED
+            raise
+        except GeneratorExit:
+            if self.session.meta.status == SessionStatus.RUNNING:
+                final_status = SessionStatus.INTERRUPTED
+            raise
+        except ProviderError as exc:
+            final_status = SessionStatus.ERROR
+            self.session.record_event(EventType.ERROR, role="harness", content=str(exc))
+            self.session.meta = replace(self.session.meta, status=final_status)
+            self.session.save_state()
+            yield self._make_finished("error", str(exc))
+            return
+        except BaseException as exc:
+            final_status = SessionStatus.ERROR
+            with contextlib.suppress(Exception):
+                self.session.record_event(EventType.ERROR, role="harness", content=f"Unhandled error: {exc}")
+            raise
+        finally:
+            if self.session.meta.status == SessionStatus.RUNNING or final_status is not None:
+                self.session.meta = replace(self.session.meta, status=final_status or SessionStatus.ERROR)
+                self.session.save_state()
+            self._synced_transcript_state = self._transcript_fingerprint()

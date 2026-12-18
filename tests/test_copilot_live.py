@@ -8,9 +8,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from btr.agent import Agent
+from btr.config import Config
+from btr.events import RunFinishedEvent
 from btr.memory import MemoryReader
 from btr.providers.copilot import CopilotProvider
+from btr.runtime import SessionRuntime
+from btr.session import SessionStore
 
 
 @unittest.skipUnless(os.environ.get("BTR_LIVE_COPILOT") == "1", "Set BTR_LIVE_COPILOT=1 to run live Copilot test")
@@ -34,22 +37,28 @@ class TestCopilotLive(unittest.TestCase):
                 cleanup_sessions=True,
                 shell_name="pwsh" if os.name == "nt" else "bash -c",
             )
-            agent = Agent(workdir=workdir, home=home, max_turns=6, provider=provider)
-            try:
-                status, reply = agent.submit(
-                    "Run a shell command to read hello.txt in the current working directory and report its exact contents."
-                )
-            finally:
-                agent.close(cleanup=True)
-                asyncio.run(provider.cleanup())
+            store = SessionStore(home)
+            cfg = Config(workdir=str(workdir), max_turns=6, cleanup_sessions=True)
 
-            self.assertEqual(status, "done", msg=reply)
-            self.assertIn("COPILOT_CANARY_4042", reply)
-            self.assertGreaterEqual(agent.meta["tool_calls"], 1)
-            self.assertGreater(agent.meta["input_tokens"], 0)
-            self.assertTrue(agent.meta["model"])
+            async def _run() -> tuple[RunFinishedEvent, int, str]:
+                async with SessionRuntime.pending(store=store, config=cfg, provider=provider) as runtime:
+                    finished: RunFinishedEvent | None = None
+                    async for ev in runtime.run_turn(
+                        "Run a shell command to read hello.txt in the current working directory and report its exact contents."
+                    ):
+                        if isinstance(ev, RunFinishedEvent):
+                            finished = ev
+                    assert finished is not None and runtime.session is not None
+                    return finished, runtime.session.meta.input_tokens, runtime.session.meta.model
 
-            # Verify ephemeral Copilot session-state directory was cleaned up
+            finished, input_tokens, model = asyncio.run(_run())
+            self.assertEqual(finished.status, "done", msg=finished.response)
+            self.assertIn("COPILOT_CANARY_4042", finished.response)
+            self.assertGreaterEqual(finished.tool_calls, 1)
+            self.assertGreater(input_tokens, 0)
+            self.assertTrue(model)
+
+            # SessionRuntime's AsyncExitStack deterministically cleaned up ephemeral Copilot state!
             ss_dir = cop_home / "session-state"
             remaining = [p for p in ss_dir.iterdir() if p.is_dir() and not p.name.startswith(".")] if ss_dir.is_dir() else []
             self.assertEqual(remaining, [])

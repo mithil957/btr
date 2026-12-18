@@ -13,10 +13,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from btr.agent import Agent
 from btr.cli import main as cli_main
+from btr.config import Config
+from btr.engine import format_session_header
 from btr.memory import MemoryStore
-from btr.providers.base import Provider, TurnResult, Usage
+from btr.session import SessionStore
 from btr.shell import (
     PosixBashExecutor,
     PowerShellExecutor,
@@ -26,13 +27,6 @@ from btr.shell import (
     truncate_middle,
 )
 from btr.types import ShellContextPaths
-
-
-class _DummyProvider(Provider):
-    name = "dummy"
-
-    async def step(self, items, *, session_header: str, reset: bool = False) -> TurnResult:
-        return TurnResult(text="ok", tool_calls=[], usage=Usage())
 
 
 class _MappedPosixShell(PosixBashExecutor):
@@ -145,20 +139,12 @@ class TestShellHelpers(unittest.TestCase):
             )
 
             mapped = _MappedPosixShell(root, guest_root="/workspace_mount")
-            agent = Agent(
-                workdir=workdir,
-                session_id="s-map",
-                home=home,
-                provider=_DummyProvider(),
-                shell=mapped,
-            )
-            try:
-                header = agent.session_header()
+            store = SessionStore(home)
+            with store.create(Config(workdir=str(workdir)), session_id="s-map") as session:
+                header = format_session_header(session, mapped)
                 self.assertIn("workdir: /workspace_mount/work", header)
                 self.assertIn("transcript_path: /workspace_mount/home/sessions/s-map/transcript.json", header)
                 self.assertIn("memory_db: /workspace_mount/home/memory.db", header)
-            finally:
-                agent.close(cleanup=False)
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "POSIX bash not available")

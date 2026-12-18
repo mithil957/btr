@@ -1,6 +1,7 @@
 """Regression tests for Ticket 05: session boundaries, path safety, whole-session locking, crash recovery, and atomic seq."""
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import contextlib
 import io
@@ -15,12 +16,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from btr.agent import Agent
 from btr.cli import _run_repl
 from btr.cli import main as cli_main
 from btr.config import Config, ensure_home, load_config, write_json_atomic
+from btr.engine import TurnEngine
 from btr.memory import MemoryReader, MemoryStore
 from btr.providers.base import Provider, TurnResult, Usage
+from btr.registry import create_shell
+from btr.runtime import SessionRuntime
 from btr.session import InvalidSessionIdError, SessionBusy, SessionStore, validate_session_id
 from btr.types import HarnessNote, SessionStatus, TranscriptItem
 
@@ -64,8 +67,13 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
                 validate_session_id(bad)
             with self.assertRaises(InvalidSessionIdError, msg=f"resolve should reject {bad!r}"):
                 store.resolve(bad)
-            with self.assertRaises(InvalidSessionIdError, msg=f"Agent should reject {bad!r}"):
-                Agent(workdir=self.workdir, session_id=bad, home=self.home, provider=_SimpleProvider())
+            with self.assertRaises(InvalidSessionIdError, msg=f"SessionRuntime should reject {bad!r}"):
+                SessionRuntime.pending(
+                    store=store,
+                    config=Config(workdir=str(self.workdir)),
+                    session_id=bad,
+                    provider=_SimpleProvider(),
+                )
 
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
@@ -79,8 +87,12 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
         self.assertFalse((self.home / "log").exists())
 
         # Also verify `/resume ..` and `/resume /tmp` inside REPL are rejected safely.
-        agent = Agent(workdir=self.workdir, home=self.home, provider=_SimpleProvider())
-        orig_id = agent.session_id
+        runtime = SessionRuntime.pending(
+            store=store,
+            config=Config(workdir=str(self.workdir)),
+            provider=_SimpleProvider(),
+        )
+        orig_id = runtime.session_id
         inputs = iter(["/resume ..", "/resume /tmp", "/quit"])
         err_buf = io.StringIO()
         with (
@@ -89,10 +101,10 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
             contextlib.redirect_stderr(err_buf),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            rc = _run_repl(agent)
+            rc = _run_repl(runtime)
         self.assertEqual(rc, 0)
         self.assertIn("invalid session identifier", err_buf.getvalue().lower())
-        self.assertEqual(agent.session_id, orig_id)
+        self.assertEqual(runtime.session_id, orig_id)
         self.assertEqual((self.home / "config.toml").read_text(encoding="utf-8"), global_cfg_before)
 
     def test_chain2_whole_session_lock_prevents_clobbering_and_reports_pid_timestamp(self) -> None:
@@ -113,9 +125,14 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
             self.assertTrue(cm.exception.acquired_at.endswith("Z"))
             self.assertIn(f"pid={os.getpid()}", str(cm.exception))
 
-            # Attempt 2: Agent(session_id=sid, model="model-b") fails BEFORE start() or submit()!
+            # Attempt 2: SessionRuntime.open(session_id=sid, config_overrides=...) fails BEFORE touching disk!
             with self.assertRaises(SessionBusy) as cm2:
-                Agent(workdir=self.workdir, session_id=sid, home=self.home, model="model-b", provider=_SimpleProvider())
+                SessionRuntime.open(
+                    store=store,
+                    session_id=sid,
+                    config_overrides={"model": "model-b"},
+                    provider=_SimpleProvider(),
+                )
             self.assertIn(f"pid={os.getpid()}", str(cm2.exception))
 
             # Attempt 3: CLI exits with code 2 and clean diagnostics!
@@ -175,24 +192,30 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
             self.assertEqual(reopened.session_id, "sess-xproc")
 
     def test_chain3_atomic_live_seq_never_drops_interleaved_events(self) -> None:
-        agent = Agent(workdir=self.workdir, home=self.home, provider=_SimpleProvider())
-        try:
-            agent.submit("Prompt 1")
+        store = SessionStore(self.home)
 
-            # Simulate another writer inserting events into memory.db for the same session while agent is idle.
-            with MemoryStore(self.home / "memory.db") as other_store:
-                seq_ext1, _ = other_store.append_live_event(
-                    agent.session_id, event_type="user", role="user", content="external_interleaved_prompt"
-                )
-                seq_ext2, _ = other_store.append_live_event(
-                    agent.session_id, event_type="assistant", role="assistant", content="external_interleaved_reply"
-                )
-                self.assertEqual(seq_ext2, seq_ext1 + 1)
+        async def _drive() -> str:
+            with store.create(Config(workdir=str(self.workdir))) as session:
+                engine = TurnEngine(session=session, provider=_SimpleProvider(), shell=create_shell())
+                async for _ in engine.run_turn("Prompt 1"):
+                    pass
 
-            # Now agent submits a new prompt — atomic SQLite seq allocation must NOT collide or drop it!
-            agent.submit("PROMPT_3_CANARY_LOST_IN_MEMORY")
-        finally:
-            agent.close()
+                # Simulate another writer inserting events into memory.db for the same session while idle.
+                with MemoryStore(self.home / "memory.db") as other_store:
+                    seq_ext1, _ = other_store.append_live_event(
+                        session.session_id, event_type="user", role="user", content="external_interleaved_prompt"
+                    )
+                    seq_ext2, _ = other_store.append_live_event(
+                        session.session_id, event_type="assistant", role="assistant", content="external_interleaved_reply"
+                    )
+                    self.assertEqual(seq_ext2, seq_ext1 + 1)
+
+                # Now engine submits a new prompt — atomic SQLite seq allocation must NOT collide or drop it!
+                async for _ in engine.run_turn("PROMPT_3_CANARY_LOST_IN_MEMORY"):
+                    pass
+                return session.session_id
+
+        sid = asyncio.run(_drive())
 
         with MemoryReader(self.home / "memory.db") as reader:
             hits = reader.search("PROMPT_3_CANARY_LOST_IN_MEMORY")
@@ -203,7 +226,7 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
             seqs = [
                 r[0]
                 for r in reader.query(
-                    f"SELECT seq FROM events WHERE source = 'btr' AND session_id = '{agent.session_id}' ORDER BY seq"
+                    f"SELECT seq FROM events WHERE source = 'btr' AND session_id = '{sid}' ORDER BY seq"
                 )["rows"]
             ]
             self.assertEqual(seqs, list(range(len(seqs))))
@@ -230,21 +253,26 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
             self.assertGreaterEqual(len(hits["hits"]), 1)
 
     def test_chain4_unhandled_exception_in_turn_resets_status_in_finally(self) -> None:
-        agent = Agent(
-            workdir=self.workdir,
-            home=self.home,
-            provider=_SimpleProvider(error=RuntimeError("unexpected crash mid-turn")),
-        )
-        try:
-            with self.assertRaises(RuntimeError):
-                agent.submit("Trigger crash")
-            disk_meta = json.loads((agent.state_dir / "meta.json").read_text(encoding="utf-8"))
-            self.assertEqual(disk_meta["status"], SessionStatus.ERROR.value)
-        finally:
-            agent.close()
+        store = SessionStore(self.home)
+
+        async def _trigger() -> str:
+            with store.create(Config(workdir=str(self.workdir))) as session:
+                engine = TurnEngine(
+                    session=session,
+                    provider=_SimpleProvider(error=RuntimeError("unexpected crash mid-turn")),
+                    shell=create_shell(),
+                )
+                with self.assertRaises(RuntimeError):
+                    async for _ in engine.run_turn("Trigger crash"):
+                        pass
+                disk_meta = json.loads((session.state_dir / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk_meta["status"], SessionStatus.ERROR.value)
+                return session.session_id
+
+        sid = asyncio.run(_trigger())
 
         with MemoryReader(self.home / "memory.db") as reader:
-            hits = reader.search("unexpected crash mid-turn", session_id=agent.session_id)
+            hits = reader.search("unexpected crash mid-turn", session_id=sid)
             self.assertGreaterEqual(len(hits["hits"]), 1)
 
     def test_chain4_write_json_atomic_unique_temps_and_cleanup_on_failure(self) -> None:

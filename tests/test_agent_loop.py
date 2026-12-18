@@ -1,6 +1,7 @@
-"""End-to-end tests for Agent ReAct loop with mock Provider (edits, reset, memory, max_turns)."""
+"""End-to-end tests for Ring 1 `TurnEngine` ReAct loop with mock Provider (edits, reset, memory, max_turns)."""
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import unittest
@@ -8,9 +9,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from btr.agent import Agent
+from btr.config import Config
+from btr.engine import TurnEngine
+from btr.events import HarnessEvent, RunFinishedEvent, ThoughtEvent, TranscriptEditEvent
 from btr.memory import MemoryReader
 from btr.providers.base import Provider, ToolCall, TurnResult, Usage
+from btr.registry import create_shell
+from btr.session import SessionStore
 from btr.types import ToolResultItem, TranscriptItem
 
 
@@ -43,7 +48,18 @@ class MockProvider(Provider):
         self.synced_len = item_count
 
 
-class TestAgentLoop(unittest.TestCase):
+async def _collect_turn(engine: TurnEngine, prompt: str) -> tuple[RunFinishedEvent, list[HarnessEvent]]:
+    events: list[HarnessEvent] = []
+    finished: RunFinishedEvent | None = None
+    async for ev in engine.run_turn(prompt):
+        events.append(ev)
+        if isinstance(ev, RunFinishedEvent):
+            finished = ev
+    assert finished is not None
+    return finished, events
+
+
+class TestTurnEngineLoop(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -55,10 +71,6 @@ class TestAgentLoop(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_multi_turn_mid_turn_edit_triggers_reset_and_preserves_memory(self) -> None:
-        # Turn 1: run shell command that outputs a secret token
-        # Turn 2: prune transcript.json mid-turn (dropping turn 1's output!)
-        # Turn 3: query `mem search` via shell to recover the pruned secret token
-        # Turn 4: final answer
         if os.name == "nt":
             prune_script = (
                 "& $env:BTR_PYTHON -c \""
@@ -97,23 +109,20 @@ class TestAgentLoop(unittest.TestCase):
             ),
         ])
 
-        agent = Agent(workdir=self.workdir, home=self.home, provider=provider)
-        try:
-            status, reply = agent.submit("Find and remember the secret.")
-        finally:
-            agent.close()
+        store = SessionStore(self.home)
+        with store.create(Config(workdir=str(self.workdir))) as session:
+            engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+            finished, events = asyncio.run(_collect_turn(engine, "Find and remember the secret."))
 
-        self.assertEqual(status, "done")
-        self.assertIn("SECRET_ZEPHYR_7741", reply)
+        self.assertEqual(finished.status, "done")
+        self.assertIn("SECRET_ZEPHYR_7741", finished.response)
+        self.assertTrue(any(isinstance(e, ThoughtEvent) for e in events))
+        self.assertTrue(any(isinstance(e, TranscriptEditEvent) for e in events))
         self.assertEqual(len(provider.calls), 4)
-        # Turn 1: initial reset=True
         self.assertTrue(provider.calls[0]["reset"])
-        # Turn 2: no edit yet -> reset=False
         self.assertFalse(provider.calls[1]["reset"])
-        # Turn 3: after mid-turn transcript edit in Turn 2 -> reset=True AND pruned summary present!
         self.assertTrue(provider.calls[2]["reset"])
         self.assertEqual(provider.calls[2]["items"][0].role, "summary")
-        # Turn 4: no edit in Turn 3 -> reset=False, and Turn 3's mem search actually found the pruned secret!
         self.assertFalse(provider.calls[3]["reset"])
         turn3_tool_results = [
             it for it in provider.calls[3]["items"] if isinstance(it, ToolResultItem) and it.call_id == "c3"
@@ -121,7 +130,6 @@ class TestAgentLoop(unittest.TestCase):
         self.assertEqual(len(turn3_tool_results), 1)
         self.assertIn("SECRET_ZEPHYR_7741", turn3_tool_results[0].output)
 
-        # Verify SQLite memory archived everything including thinking, transcript_edit, and pruned tool_result
         with MemoryReader(self.home / "memory.db") as reader:
             hits = reader.search("SECRET_ZEPHYR_7741")
             self.assertGreaterEqual(len(hits["hits"]), 2)
@@ -137,14 +145,13 @@ class TestAgentLoop(unittest.TestCase):
             )
             for i in range(5)
         ])
-        agent = Agent(workdir=self.workdir, home=self.home, max_turns=2, provider=provider)
-        try:
-            status, summary = agent.submit("Loop forever")
-        finally:
-            agent.close()
+        store = SessionStore(self.home)
+        with store.create(Config(workdir=str(self.workdir), max_turns=2)) as session:
+            engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+            finished, _ = asyncio.run(_collect_turn(engine, "Loop forever"))
 
-        self.assertEqual(status, "stopped_max_turns")
-        self.assertIn("max_turns=2", summary)
+        self.assertEqual(finished.status, "stopped_max_turns")
+        self.assertIn("max_turns=2", finished.response)
         self.assertEqual(len(provider.calls), 2)
 
 

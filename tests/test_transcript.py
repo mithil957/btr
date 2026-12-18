@@ -1,6 +1,7 @@
 """Tests for strict transcript schema validation, mid-turn tail merge, safe rollback, and error recovery."""
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -8,7 +9,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from btr.agent import Agent
+from btr.config import Config
+from btr.engine import TurnEngine
+from btr.events import HarnessEvent, RunFinishedEvent, TranscriptRollbackEvent
 from btr.providers.base import (
     Provider,
     ProviderRequestError,
@@ -17,6 +20,8 @@ from btr.providers.base import (
     Usage,
     classify_provider_error,
 )
+from btr.registry import create_shell
+from btr.session import SessionStore
 from btr.transcript import (
     TranscriptManager,
     TranscriptValidationError,
@@ -200,31 +205,38 @@ class TestTranscript(unittest.TestCase):
                 TurnResult(text="Recovered answer", tool_calls=[], usage=Usage(input_tokens=120, output_tokens=25)),
             ]
         )
-        events_seen: list[str] = []
-        agent = Agent(
-            workdir=self.root,
-            home=self.root / "home",
-            provider=provider,
-            observer=lambda kind, _data: events_seen.append(kind),
-        )
-        try:
-            s1, r1 = agent.submit("First prompt")
-            self.assertEqual((s1, r1), ("done", "Initial reply"))
+        events_seen: list[HarnessEvent] = []
+        store = SessionStore(self.root / "home")
 
-            # Simulate human editing transcript.json between turns.
-            agent.transcript.path.write_text(
-                json.dumps({"items": [{"role": "summary", "content": "risky edited summary"}]}),
-                encoding="utf-8",
-            )
+        async def _drive() -> tuple[RunFinishedEvent, RunFinishedEvent]:
+            with store.create(Config(workdir=str(self.root))) as session:
+                engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+                r1: RunFinishedEvent | None = None
+                async for ev in engine.run_turn("First prompt"):
+                    events_seen.append(ev)
+                    if isinstance(ev, RunFinishedEvent):
+                        r1 = ev
 
-            s2, r2 = agent.submit("IMPORTANT NEW USER PROMPT")
-            self.assertEqual((s2, r2), ("done", "Recovered answer"))
-        finally:
-            agent.close()
+                # Simulate human editing transcript.json between turns.
+                session.transcript.path.write_text(
+                    json.dumps({"items": [{"role": "summary", "content": "risky edited summary"}]}),
+                    encoding="utf-8",
+                )
 
-        self.assertIn("transcript_rollback", events_seen)
+                r2: RunFinishedEvent | None = None
+                async for ev in engine.run_turn("IMPORTANT NEW USER PROMPT"):
+                    events_seen.append(ev)
+                    if isinstance(ev, RunFinishedEvent):
+                        r2 = ev
+                assert r1 is not None and r2 is not None
+                return r1, r2
+
+        r1, r2 = asyncio.run(_drive())
+        self.assertEqual((r1.status, r1.response), ("done", "Initial reply"))
+        self.assertEqual((r2.status, r2.response), ("done", "Recovered answer"))
+
+        self.assertTrue(any(isinstance(e, TranscriptRollbackEvent) for e in events_seen))
         self.assertEqual(len(provider.calls), 3)
-        # Call 2 failed with the edited transcript + new prompt; Call 3 retried after rollback.
         retried_items = provider.calls[2]["items"]
         self.assertTrue(provider.calls[2]["reset"])
         user_prompts = [it.content for it in retried_items if isinstance(it, UserItem)]
@@ -245,28 +257,31 @@ class TestTranscript(unittest.TestCase):
                 TurnResult(text="Succeeded keeping edit", tool_calls=[], usage=Usage(input_tokens=80, output_tokens=15)),
             ]
         )
-        events_seen: list[str] = []
-        agent = Agent(
-            workdir=self.root,
-            home=self.root / "home",
-            provider=provider,
-            observer=lambda kind, _data: events_seen.append(kind),
-        )
-        try:
-            agent.submit("First prompt")
-            agent.transcript.path.write_text(
-                json.dumps({"items": [{"role": "summary", "content": "KEEP_THIS_PRUNED_SUMMARY"}]}),
-                encoding="utf-8",
-            )
-            status, reply = agent.submit("Second prompt")
-            self.assertEqual((status, reply), ("done", "Succeeded keeping edit"))
-        finally:
-            agent.close()
+        events_seen: list[HarnessEvent] = []
+        store = SessionStore(self.root / "home")
 
-        self.assertNotIn("transcript_rollback", events_seen)
+        async def _drive() -> RunFinishedEvent:
+            with store.create(Config(workdir=str(self.root))) as session:
+                engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+                async for ev in engine.run_turn("First prompt"):
+                    events_seen.append(ev)
+                session.transcript.path.write_text(
+                    json.dumps({"items": [{"role": "summary", "content": "KEEP_THIS_PRUNED_SUMMARY"}]}),
+                    encoding="utf-8",
+                )
+                finished: RunFinishedEvent | None = None
+                async for ev in engine.run_turn("Second prompt"):
+                    events_seen.append(ev)
+                    if isinstance(ev, RunFinishedEvent):
+                        finished = ev
+                assert finished is not None
+                return finished
+
+        r2 = asyncio.run(_drive())
+        self.assertEqual((r2.status, r2.response), ("done", "Succeeded keeping edit"))
+        self.assertFalse(any(isinstance(e, TranscriptRollbackEvent) for e in events_seen))
         self.assertEqual(len(provider.calls), 3)
         retried_items = provider.calls[2]["items"]
-        # Edited summary MUST still be present — transient error did NOT roll it back!
         self.assertTrue(
             any(isinstance(it, CustomItem) and it.content == "KEEP_THIS_PRUNED_SUMMARY" for it in retried_items)
         )

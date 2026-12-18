@@ -6,9 +6,22 @@ import re
 import shutil
 import sys
 from collections.abc import Callable
-from typing import Any, TextIO
+from typing import Any, TextIO, assert_never
 
 from . import __version__
+from .events import (
+    HarnessEvent,
+    ModelCallEvent,
+    ProgressEvent,
+    RunFinishedEvent,
+    ThoughtEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+    TranscriptEditErrorEvent,
+    TranscriptEditEvent,
+    TranscriptRollbackEvent,
+    TurnDoneEvent,
+)
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -319,74 +332,79 @@ def render_markdown(text: str, *, color: bool = True, width: int | None = None) 
     return "\n".join(out)
 
 
-def make_observer(
+def make_event_renderer(
     *,
     stream: TextIO | None = None,
     color: bool | None = None,
     get_show_thinking: Callable[[], bool] | None = None,
-) -> Callable[[str, dict[str, Any]], None]:
-    """Build a styled stderr progress observer for `Agent` events."""
+) -> Callable[[HarnessEvent], None]:
+    """Build a styled stderr renderer consuming typed `HarnessEvent`s from `TurnEngine`."""
     target = stream if stream is not None else sys.stderr
     use_color = supports_color(target) if color is None else color
 
     def _emit(line: str) -> None:
         print(line, file=target, flush=True)
 
-    def _observe(kind: str, data: dict[str, Any]) -> None:
-        if kind == "model_call":
-            tag = _style(" (reset)", YELLOW, color=use_color) if data.get("reset") else ""
-            _emit(_style(f"◆ turn {data['turn']} · thinking…", DIM, color=use_color) + tag)
-        elif kind == "assistant_thought":
-            if get_show_thinking is not None and not get_show_thinking():
-                return
-            thought = str(data.get("text") or "").strip()
-            if not thought:
-                return
-            _emit(_style("  ╭─ thought", DIM, color=use_color))
-            for tl in thought.splitlines():
-                _emit(_style("  │ ", DIM, color=use_color) + _style(tl, DIM, ITALIC, color=use_color))
-            _emit(_style("  ╰─", DIM, color=use_color))
-        elif kind == "assistant_progress":
-            text = str(data.get("text") or "").strip()
-            if text:
-                _emit(_style("  ▸ ", DIM, color=use_color) + _style(text, DIM, color=use_color))
-        elif kind == "tool_start":
-            call = data["call"]
-            label = call.get("description") or call.get("command") or "shell"
-            _emit("  " + _style("$ ", CYAN, BOLD, color=use_color) + _style(str(label), CYAN, color=use_color))
-        elif kind == "tool_end":
-            rc = data.get("exit_code")
-            dur = float(data.get("duration_s") or 0.0)
-            if data.get("killed"):
-                _emit("    " + _style(f"✗ timeout ({dur:.1f}s)", RED, color=use_color))
-            elif rc == 0:
-                _emit("    " + _style(f"✓ exit 0 ({dur:.1f}s)", GREEN, color=use_color))
-            else:
-                _emit("    " + _style(f"✗ exit {rc} ({dur:.1f}s)", RED, color=use_color))
-        elif kind == "transcript_edit":
-            b0 = int(data.get("bytes_before") or 0)
-            b1 = int(data.get("bytes_after") or 0)
-            pct = f", {round((b1 - b0) / b0 * 100):+d}%" if b0 > 0 else ""
-            _emit(
-                "  "
-                + _style(
-                    f"◆ transcript.json edited ({data['items_before']} -> {data['items_after']} items, "
-                    f"{b0:,} -> {b1:,} bytes{pct})",
-                    MAGENTA,
-                    BOLD,
-                    color=use_color,
+    def _render(event: HarnessEvent) -> None:
+        match event:
+            case ModelCallEvent(turn=turn, reset=reset):
+                tag = _style(" (reset)", YELLOW, color=use_color) if reset else ""
+                _emit(_style(f"◆ turn {turn} · thinking…", DIM, color=use_color) + tag)
+            case ThoughtEvent(text=raw_thought):
+                if get_show_thinking is not None and not get_show_thinking():
+                    return
+                thought = raw_thought.strip()
+                if not thought:
+                    return
+                _emit(_style("  ╭─ thought", DIM, color=use_color))
+                for tl in thought.splitlines():
+                    _emit(_style("  │ ", DIM, color=use_color) + _style(tl, DIM, ITALIC, color=use_color))
+                _emit(_style("  ╰─", DIM, color=use_color))
+            case ProgressEvent(text=raw_text):
+                text = raw_text.strip()
+                if text:
+                    _emit(_style("  ▸ ", DIM, color=use_color) + _style(text, DIM, color=use_color))
+            case ToolStartEvent(call=call):
+                label = call.description or call.command or "shell"
+                _emit("  " + _style("$ ", CYAN, BOLD, color=use_color) + _style(label, CYAN, color=use_color))
+            case ToolEndEvent(exit_code=rc, duration_s=dur, killed=killed):
+                if killed:
+                    _emit("    " + _style(f"✗ timeout ({dur:.1f}s)", RED, color=use_color))
+                elif rc == 0:
+                    _emit("    " + _style(f"✓ exit 0 ({dur:.1f}s)", GREEN, color=use_color))
+                else:
+                    _emit("    " + _style(f"✗ exit {rc} ({dur:.1f}s)", RED, color=use_color))
+            case TranscriptEditEvent(
+                items_before=items_before,
+                items_after=items_after,
+                bytes_before=b0,
+                bytes_after=b1,
+            ):
+                pct = f", {round((b1 - b0) / b0 * 100):+d}%" if b0 > 0 else ""
+                _emit(
+                    "  "
+                    + _style(
+                        f"◆ transcript.json edited ({items_before} -> {items_after} items, "
+                        f"{b0:,} -> {b1:,} bytes{pct})",
+                        MAGENTA,
+                        BOLD,
+                        color=use_color,
+                    )
                 )
-            )
-        elif kind == "transcript_edit_error":
-            _emit("  " + _style(f"! transcript.json edit error: {data.get('error')}", YELLOW, color=use_color))
-        elif kind == "transcript_rollback":
-            _emit("  " + _style(f"! rolled back transcript.json: {data.get('error')}", RED, color=use_color))
-        elif kind == "turn_done":
-            meter = str(data.get("meter") or "").strip()
-            if meter:
-                _emit(_style(f"  {meter}", DIM, color=use_color))
+            case TranscriptEditErrorEvent(error=err):
+                _emit("  " + _style(f"! transcript.json edit error: {err}", YELLOW, color=use_color))
+            case TranscriptRollbackEvent(error=err):
+                _emit("  " + _style(f"! rolled back transcript.json: {err}", RED, color=use_color))
+            case TurnDoneEvent(meter=raw_meter):
+                meter = raw_meter.strip()
+                if meter:
+                    _emit(_style(f"  {meter}", DIM, color=use_color))
+            case RunFinishedEvent():
+                pass
+            case _:
+                assert_never(event)
 
-    return _observe
+    return _render
 
 
 def render_session_picker(

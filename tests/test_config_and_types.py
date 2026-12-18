@@ -1,6 +1,7 @@
 """Tests for typed TOML configuration, validation bounds, core domain types, and protocols."""
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import tomllib
@@ -8,7 +9,6 @@ import unittest
 from pathlib import Path
 from typing import assert_never
 
-from btr.agent import Agent
 from btr.config import (
     Config,
     dumps_config_toml,
@@ -16,10 +16,12 @@ from btr.config import (
     load_config,
     save_config,
 )
+from btr.engine import TurnEngine
 from btr.events import (
     HarnessEvent,
     ModelCallEvent,
     ProgressEvent,
+    RunFinishedEvent,
     ThoughtEvent,
     ToolEndEvent,
     ToolStartEvent,
@@ -31,6 +33,8 @@ from btr.events import (
 from btr.protocols import Provider as ProviderProtocol
 from btr.protocols import ShellExecutor as ShellExecutorProtocol
 from btr.providers.base import Provider, ToolCall, TurnResult, Usage
+from btr.registry import create_shell
+from btr.session import SessionStore
 from btr.shell import PosixBashExecutor, PowerShellExecutor
 from btr.types import (
     AssistantItem,
@@ -83,6 +87,8 @@ def _describe_event(ev: HarnessEvent) -> str:
             return f"rollback:{e}"
         case TurnDoneEvent(turn=t):
             return f"done:{t}"
+        case RunFinishedEvent(status=s):
+            return f"finished:{s}"
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -197,17 +203,24 @@ class TestConfigTomlAndValidation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             provider = _RecordingProvider()
-            agent = Agent(workdir=root, home=root / "home", max_turns=0, provider=provider)
-            try:
-                status, reply = agent.submit("Should not execute any turns")
-            finally:
-                agent.close()
+            store = SessionStore(root / "home")
 
-            self.assertEqual(status, "stopped_max_turns")
-            self.assertIn("max_turns=0", reply)
+            async def _run() -> tuple[RunFinishedEvent, Path]:
+                with store.create(Config(workdir=str(root), max_turns=0)) as session:
+                    engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+                    finished: RunFinishedEvent | None = None
+                    async for ev in engine.run_turn("Should not execute any turns"):
+                        if isinstance(ev, RunFinishedEvent):
+                            finished = ev
+                    assert finished is not None
+                    return finished, session.session_dir
+
+            finished, sdir = asyncio.run(_run())
+            self.assertEqual(finished.status, "stopped_max_turns")
+            self.assertIn("max_turns=0", finished.response)
             self.assertEqual(len(provider.calls), 0)
-            self.assertTrue((agent.session_dir / "config.toml").is_file())
-            self.assertFalse((agent.session_dir / "config.json").exists())
+            self.assertTrue((sdir / "config.toml").is_file())
+            self.assertFalse((sdir / "config.json").exists())
 
     def test_falsy_zero_tool_output_max_chars_disables_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -223,20 +236,22 @@ class TestConfigTomlAndValidation(unittest.TestCase):
                 ),
                 TurnResult(text="Done.", tool_calls=[], usage=Usage(input_tokens=200, output_tokens=10)),
             ])
-            agent = Agent(
-                workdir=root,
-                home=root / "home",
-                tool_output_max_chars=0,
-                provider=provider,
-            )
-            try:
-                status, reply = agent.submit("Emit lots of output")
-            finally:
-                agent.close()
+            store = SessionStore(root / "home")
 
-            self.assertEqual(status, "done")
-            self.assertEqual(reply, "Done.")
-            tool_items = [it for it in agent.transcript.items if isinstance(it, ToolResultItem)]
+            async def _run() -> tuple[RunFinishedEvent, list[ToolResultItem]]:
+                with store.create(Config(workdir=str(root), tool_output_max_chars=0)) as session:
+                    engine = TurnEngine(session=session, provider=provider, shell=create_shell())
+                    finished: RunFinishedEvent | None = None
+                    async for ev in engine.run_turn("Emit lots of output"):
+                        if isinstance(ev, RunFinishedEvent):
+                            finished = ev
+                    assert finished is not None
+                    tool_items = [it for it in session.transcript.items if isinstance(it, ToolResultItem)]
+                    return finished, tool_items
+
+            finished, tool_items = asyncio.run(_run())
+            self.assertEqual(finished.status, "done")
+            self.assertEqual(finished.response, "Done.")
             self.assertEqual(len(tool_items), 1)
             output = tool_items[0].output
             self.assertNotIn("chars truncated", output)
@@ -300,8 +315,9 @@ class TestCoreDomainTypesAndProtocols(unittest.TestCase):
             TranscriptEditErrorEvent(when="mid_turn", error="bad json"),
             TranscriptRollbackEvent(error="400 bad request"),
             TurnDoneEvent(turn=1, meter="[btr] turn 1", tool_calls=1, usage=Usage(input_tokens=10)),
+            RunFinishedEvent(status="done", response="ok", turns=1, tool_calls=1, transcript_edits=0),
         ]
-        self.assertEqual(len([_describe_event(e) for e in events]), 9)
+        self.assertEqual(len([_describe_event(e) for e in events]), 10)
 
         self.assertIsInstance(_RecordingProvider(), ProviderProtocol)
         self.assertIsInstance(PosixBashExecutor(), ShellExecutorProtocol)

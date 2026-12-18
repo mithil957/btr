@@ -2,26 +2,29 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import atexit
 import json
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__
-from .agent import Agent, SessionBusy, list_recent_sessions
-from .config import ensure_home, memory_db_path
+from . import __version__, session_ops
+from .config import ensure_home, load_config, memory_db_path
+from .events import HarnessEvent, RunFinishedEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
 from .memory import MemoryStore
 from .memory import main as mem_main
+from .registry import registered_providers, registered_shells
 from .render import (
     BOLD,
     CYAN,
     RED,
     RESET,
     YELLOW,
-    make_observer,
+    make_event_renderer,
     render_banner,
     render_markdown,
     render_refresher,
@@ -29,9 +32,11 @@ from .render import (
     render_session_picker,
     supports_color,
 )
-from .session import SessionStore
+from .runtime import SessionRuntime
+from .session import InvalidSessionIdError, SessionBusy, SessionStore
 from .shell import ShellNotFoundError
 from .toolbox import main as toolbox_main
+from .transcript import TranscriptValidationError
 
 SLASH_COMMANDS = (
     "/resume",
@@ -125,14 +130,6 @@ def _read_prompt_line(prompt_label: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _find_latest_session_for_cwd(home: Path, workdir: Path) -> str | None:
-    return SessionStore(home).find_latest_for_cwd(workdir)
-
-
-def _resolve_session_id(home: Path, prefix: str) -> str:
-    return SessionStore(home).resolve(prefix)
-
-
 def _print_import_summary(label: str, db_path: Path, summary: ImportSummary, *, dry_run: bool) -> None:
     mode = "Dry run" if dry_run else "Imported"
     print(f"{mode} {label} transcripts into {db_path}")
@@ -200,7 +197,11 @@ def _cmd_sessions(argv: list[str]) -> int:
     args = p.parse_args(argv)
 
     home = ensure_home(args.home)
-    with MemoryStore(memory_db_path(home)) as store:
+    db_path = memory_db_path(home)
+    if not db_path.is_file():
+        print("(no sessions yet)")
+        return 0
+    with MemoryStore(db_path) as store:
         rows = store.list_sessions(source=None if args.all_sources else "btr", limit=max(1, args.limit))
     if not rows:
         print("(no sessions yet)")
@@ -211,27 +212,49 @@ def _cmd_sessions(argv: list[str]) -> int:
     return 0
 
 
-def _print_banner(agent: Agent, *, resumed: bool, err_color: bool) -> None:
-    s_count, e_count = agent.memory_stats()
+async def _execute_turn(
+    runtime: SessionRuntime,
+    prompt: str,
+    on_event: Callable[[HarnessEvent], None] | None,
+) -> RunFinishedEvent:
+    finished: RunFinishedEvent | None = None
+    async for event in runtime.run_turn(prompt):
+        if on_event is not None:
+            on_event(event)
+        if isinstance(event, RunFinishedEvent):
+            finished = event
+    if finished is None:
+        return RunFinishedEvent(
+            status="error",
+            response="turn ended without completion event",
+            turns=0,
+            tool_calls=0,
+            transcript_edits=0,
+        )
+    return finished
+
+
+def _print_banner(runtime: SessionRuntime, *, resumed: bool, err_color: bool) -> None:
+    s_count, e_count = runtime.memory_stats()
     banner = render_banner(
-        session_id=agent.session_id,
-        title=str(agent.meta.get("title") or ""),
-        provider=agent.provider.name,
-        shell=agent.shell.shell_name,
-        model=str(agent.meta.get("model") or agent.cfg.model or ""),
-        workdir=str(agent.workdir),
+        session_id=runtime.session_id,
+        title=runtime.title,
+        provider=runtime.provider.name,
+        shell=runtime.shell.shell_name,
+        model=runtime.model,
+        workdir=str(runtime.workdir),
         memory_sessions=s_count,
         memory_events=e_count,
         resumed=resumed,
-        parent_id=str(agent.meta.get("parent_id") or ""),
-        show_thinking=agent.cfg.show_thinking,
+        parent_id=runtime.parent_id,
+        show_thinking=runtime.config.show_thinking,
         color=err_color,
     )
     print(banner, file=sys.stderr, flush=True)
 
 
-def _format_prompt(agent: Agent, *, out_color: bool) -> str:
-    title = str(agent.meta.get("title") or "").strip()
+def _format_prompt(runtime: SessionRuntime, *, out_color: bool) -> str:
+    title = runtime.title.strip()
     label = f"btr({title[:20]})" if title else "btr"
     if out_color:
         if _HAS_READLINE:
@@ -241,281 +264,296 @@ def _format_prompt(agent: Agent, *, out_color: bool) -> str:
     return f"\n{label}> "
 
 
-def _run_repl(agent: Agent, *, quiet: bool = False) -> int:
-    _setup_readline(agent.home)
+def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
+    _setup_readline(runtime.home)
     err_color = supports_color(sys.stderr)
     out_color = supports_color(sys.stdout)
 
-    state = {"show_thinking": agent.cfg.show_thinking}
-
-    def _make_obs() -> Any:
-        if quiet:
-            return None
-        return make_observer(
+    state = {"show_thinking": runtime.config.show_thinking}
+    render_event: Callable[[HarnessEvent], None] | None = (
+        None
+        if quiet
+        else make_event_renderer(
             stream=sys.stderr,
             color=err_color,
             get_show_thinking=lambda: state["show_thinking"],
         )
+    )
 
-    agent.observer = _make_obs()
-    resumed = agent.start()
-    state["show_thinking"] = agent.cfg.show_thinking
-    _print_banner(agent, resumed=resumed, err_color=err_color)
-    if resumed:
-        recap = render_refresher(agent.transcript.recent_exchanges(2), color=err_color)
+    _print_banner(runtime, resumed=runtime.resumed, err_color=err_color)
+    if runtime.resumed and runtime.session is not None:
+        recap = render_refresher(runtime.session.transcript.recent_exchanges(2), color=err_color)
         if recap:
             print(recap, file=sys.stderr, flush=True)
 
-    try:
-        while True:
-            try:
-                line = _read_prompt_line(_format_prompt(agent, out_color=out_color))
-            except EOFError:
-                print(file=sys.stderr)
-                return 0
-            except KeyboardInterrupt:
-                print("\n(use /quit or Ctrl+D to exit)", file=sys.stderr)
-                continue
+    with asyncio.Runner() as runner:
+        try:
+            while True:
+                try:
+                    line = _read_prompt_line(_format_prompt(runtime, out_color=out_color))
+                except EOFError:
+                    print(file=sys.stderr)
+                    return 0
+                except KeyboardInterrupt:
+                    print("\n(use /quit or Ctrl+D to exit)", file=sys.stderr)
+                    continue
 
-            if not line:
-                continue
-            if line in ("/quit", "/exit"):
-                return 0
-            if line == "/help":
-                print(
-                    "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
-                    "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
-                    "/fork [title]     Branch current conversation into a new session\n"
-                    "/rename <title>   Set a custom title for the current session\n"
-                    "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
-                    "/context          Show session ID, transcript path, item count, and meter\n"
-                    "/model [slug]     Show current model or switch model (resets warm backend session)\n"
-                    "/new              Start a brand-new session in the same workdir\n"
-                    "/quit             Exit btr  (tip: end a line with \\ for multiline input)",
-                    file=sys.stderr,
-                )
-                continue
+                if not line:
+                    continue
+                if line in ("/quit", "/exit"):
+                    return 0
+                if line == "/help":
+                    print(
+                        "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
+                        "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
+                        "/fork [title]     Branch current conversation into a new session\n"
+                        "/rename <title>   Set a custom title for the current session\n"
+                        "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
+                        "/context          Show session ID, transcript path, item count, and meter\n"
+                        "/model [slug]     Show current model or switch model (resets warm backend session)\n"
+                        "/new              Start a brand-new session in the same workdir\n"
+                        "/quit             Exit btr  (tip: end a line with \\ for multiline input)",
+                        file=sys.stderr,
+                    )
+                    continue
 
-            if line == "/context":
-                parent_line = f"parent:     {agent.meta['parent_id']}\n" if agent.meta.get("parent_id") else ""
-                print(
-                    f"session:    {agent.session_id}\n"
-                    f"title:      {agent.meta.get('title') or '(untitled)'}\n"
-                    f"{parent_line}"
-                    f"backend:    {agent.provider.name} ({agent.shell.shell_name})\n"
-                    f"model:      {agent.meta.get('model') or agent.cfg.model or f'({agent.provider.name} default)'}\n"
-                    f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
-                    f"transcript: {agent.transcript.path}\n"
-                    f"memory_db:  {agent.db_path}\n"
-                    f"items:      {len(agent.transcript.items)}\n"
-                    f"meter:      {agent.status_line()}",
-                    file=sys.stderr,
-                )
-                continue
+                if line == "/context":
+                    parent_line = f"parent:     {runtime.parent_id}\n" if runtime.parent_id else ""
+                    items_count = len(runtime.session.transcript.items) if runtime.session is not None else 0
+                    meter = runtime.session.status_line() if runtime.session is not None else "[btr] (not started yet)"
+                    print(
+                        f"session:    {runtime.session_id}\n"
+                        f"title:      {runtime.title or '(untitled)'}\n"
+                        f"{parent_line}"
+                        f"backend:    {runtime.provider.name} ({runtime.shell.shell_name})\n"
+                        f"model:      {runtime.model or f'({runtime.provider.name} default)'}\n"
+                        f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
+                        f"transcript: {runtime.transcript_path}\n"
+                        f"memory_db:  {runtime.db_path}\n"
+                        f"items:      {items_count}\n"
+                        f"meter:      {meter}",
+                        file=sys.stderr,
+                    )
+                    continue
 
-            if line.startswith("/thinking"):
-                parts = line.split(maxsplit=1)
-                if len(parts) == 1:
-                    print(f"thinking: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
-                else:
-                    val = parts[1].strip().lower()
-                    if val in ("on", "true", "1", "yes"):
-                        state["show_thinking"] = True
-                    elif val in ("off", "false", "0", "no"):
-                        state["show_thinking"] = False
+                if line.startswith("/thinking"):
+                    parts = line.split(maxsplit=1)
+                    if len(parts) == 1:
+                        print(f"thinking: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
                     else:
-                        print("Usage: /thinking [on|off]", file=sys.stderr)
-                        continue
-                    agent.cfg = agent.cfg.with_overrides(show_thinking=state["show_thinking"])
-                    agent._save_meta()
-                    print(f"thinking display: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
-                continue
-
-            if line.startswith("/rename"):
-                parts = line.split(maxsplit=1)
-                if len(parts) < 2 or not parts[1].strip():
-                    print("Usage: /rename <new title>", file=sys.stderr)
+                        val = parts[1].strip().lower()
+                        if val in ("on", "true", "1", "yes"):
+                            state["show_thinking"] = True
+                        elif val in ("off", "false", "0", "no"):
+                            state["show_thinking"] = False
+                        else:
+                            print("Usage: /thinking [on|off]", file=sys.stderr)
+                            continue
+                        runtime.set_show_thinking(state["show_thinking"])
+                        print(f"thinking display: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
                     continue
-                try:
-                    new_title = agent.rename(parts[1])
-                    print(f"Renamed session {agent.session_id} -> {new_title!r}", file=sys.stderr)
-                except ValueError as exc:
-                    print(f"btr: {exc}", file=sys.stderr)
-                continue
 
-            if line.startswith("/fork"):
-                parts = line.split(maxsplit=1)
-                fork_title = parts[1].strip() if len(parts) > 1 else None
-                old_id = agent.session_id
-                old_cleanup = agent.cfg.cleanup_sessions
-                forked = agent.fork(title=fork_title)
-                forked.observer = _make_obs()
-                agent.close(cleanup=old_cleanup)
-                agent = forked
-                state["show_thinking"] = agent.cfg.show_thinking
-                _print_banner(agent, resumed=False, err_color=err_color)
-                print(f"Forked from {old_id}. Run `/resume {old_id}` to jump back anytime.", file=sys.stderr)
-                continue
-
-            if line.startswith("/rewind"):
-                parts = line.split(maxsplit=1)
-                turns = agent.list_user_turns()
-                if not turns:
-                    print("(no user turns in transcript to rewind)", file=sys.stderr)
+                if line.startswith("/rename"):
+                    parts = line.split(maxsplit=1)
+                    if len(parts) < 2 or not parts[1].strip():
+                        print("Usage: /rename <new title>", file=sys.stderr)
+                        continue
+                    try:
+                        new_title = runtime.rename(parts[1])
+                        print(f"Renamed session {runtime.session_id} -> {new_title!r}", file=sys.stderr)
+                    except ValueError as exc:
+                        print(f"btr: {exc}", file=sys.stderr)
                     continue
-                choice_num: int | None = None
-                if len(parts) > 1 and parts[1].strip():
-                    try:
-                        choice_num = int(parts[1].strip())
-                    except ValueError:
-                        print("Usage: /rewind [turn_number]", file=sys.stderr)
-                        continue
-                else:
-                    print(render_rewind_picker(turns, color=err_color), file=sys.stderr)
-                    try:
-                        raw_choice = input("Enter turn number (or Enter to cancel): ").strip()
-                    except (EOFError, KeyboardInterrupt):
-                        print(file=sys.stderr)
-                        continue
-                    if not raw_choice:
-                        continue
-                    try:
-                        choice_num = int(raw_choice)
-                    except ValueError:
-                        print("Invalid turn number.", file=sys.stderr)
-                        continue
-                try:
-                    info = agent.rewind(choice_num)
-                except ValueError as exc:
-                    print(f"btr: {exc}", file=sys.stderr)
-                    continue
-                print(
-                    f"Rewound before prompt #{info['turn_number']} "
-                    f"(removed {info['removed_items']} items, {info['remaining_items']} remaining; "
-                    "history preserved in memory.db).",
-                    file=sys.stderr,
-                )
-                if info["rewound_prompt"]:
-                    print("Rewound prompt (copy/edit to re-send):", file=sys.stderr)
-                    print(f"  {info['rewound_prompt']}", file=sys.stderr)
-                continue
 
-            if line.startswith("/resume"):
-                parts = line.split(maxsplit=1)
-                target_id: str | None = None
-                if len(parts) > 1 and parts[1].strip():
+                if line.startswith("/fork"):
+                    parts = line.split(maxsplit=1)
+                    fork_title = parts[1].strip() if len(parts) > 1 else None
+                    old_id = runtime.session_id
                     try:
-                        target_id = _resolve_session_id(agent.home, parts[1].strip())
-                    except (FileNotFoundError, ValueError) as exc:
+                        forked = runtime.spawn_fork(title=fork_title)
+                    except (ValueError, OSError, ShellNotFoundError) as exc:
                         print(f"btr: {exc}", file=sys.stderr)
                         continue
-                else:
-                    recent = list_recent_sessions(agent.home, limit=15)
-                    if not recent:
-                        print("(no saved btr sessions)", file=sys.stderr)
+                    runner.run(runtime.aclose())
+                    runtime = forked
+                    state["show_thinking"] = runtime.config.show_thinking
+                    _print_banner(runtime, resumed=False, err_color=err_color)
+                    print(f"Forked from {old_id}. Run `/resume {old_id}` to jump back anytime.", file=sys.stderr)
+                    continue
+
+                if line.startswith("/rewind"):
+                    parts = line.split(maxsplit=1)
+                    if runtime.session is None:
+                        print("(no user turns in transcript to rewind)", file=sys.stderr)
                         continue
-                    print(render_session_picker(recent, current_id=agent.session_id, color=err_color), file=sys.stderr)
-                    try:
-                        raw_pick = input("Pick session # or ID prefix (Enter to cancel): ").strip()
-                    except (EOFError, KeyboardInterrupt):
-                        print(file=sys.stderr)
+                    turns = runtime.session.list_user_turns()
+                    if not turns:
+                        print("(no user turns in transcript to rewind)", file=sys.stderr)
                         continue
-                    if not raw_pick:
-                        continue
-                    if raw_pick.isdigit():
-                        idx = int(raw_pick)
-                        if 1 <= idx <= len(recent):
-                            target_id = str(recent[idx - 1]["session_id"])
-                        else:
-                            print(f"Pick a number between 1 and {len(recent)}.", file=sys.stderr)
+                    choice_num: int | None = None
+                    if len(parts) > 1 and parts[1].strip():
+                        try:
+                            choice_num = int(parts[1].strip())
+                        except ValueError:
+                            print("Usage: /rewind [turn_number]", file=sys.stderr)
                             continue
                     else:
+                        print(render_rewind_picker(turns, color=err_color), file=sys.stderr)
                         try:
-                            target_id = _resolve_session_id(agent.home, raw_pick)
+                            raw_choice = input("Enter turn number (or Enter to cancel): ").strip()
+                        except (EOFError, KeyboardInterrupt):
+                            print(file=sys.stderr)
+                            continue
+                        if not raw_choice:
+                            continue
+                        try:
+                            choice_num = int(raw_choice)
+                        except ValueError:
+                            print("Invalid turn number.", file=sys.stderr)
+                            continue
+                    try:
+                        rw = session_ops.rewind(runtime.session, choice_num)
+                    except ValueError as exc:
+                        print(f"btr: {exc}", file=sys.stderr)
+                        continue
+                    print(
+                        f"Rewound before prompt #{rw.turn_number} "
+                        f"(removed {rw.removed_items} items, {rw.remaining_items} remaining; "
+                        "history preserved in memory.db).",
+                        file=sys.stderr,
+                    )
+                    if rw.rewound_prompt:
+                        print("Rewound prompt (copy/edit to re-send):", file=sys.stderr)
+                        print(f"  {rw.rewound_prompt}", file=sys.stderr)
+                    continue
+
+                if line.startswith("/resume"):
+                    parts = line.split(maxsplit=1)
+                    target_id: str | None = None
+                    if len(parts) > 1 and parts[1].strip():
+                        try:
+                            target_id = runtime.store.resolve(parts[1].strip())
                         except (FileNotFoundError, ValueError) as exc:
                             print(f"btr: {exc}", file=sys.stderr)
                             continue
+                    else:
+                        recent = runtime.store.list_recent(limit=15)
+                        if not recent:
+                            print("(no saved btr sessions)", file=sys.stderr)
+                            continue
+                        print(
+                            render_session_picker(recent, current_id=runtime.session_id, color=err_color),
+                            file=sys.stderr,
+                        )
+                        try:
+                            raw_pick = input("Pick session # or ID prefix (Enter to cancel): ").strip()
+                        except (EOFError, KeyboardInterrupt):
+                            print(file=sys.stderr)
+                            continue
+                        if not raw_pick:
+                            continue
+                        if raw_pick.isdigit():
+                            idx = int(raw_pick)
+                            if 1 <= idx <= len(recent):
+                                target_id = str(recent[idx - 1]["session_id"])
+                            else:
+                                print(f"Pick a number between 1 and {len(recent)}.", file=sys.stderr)
+                                continue
+                        else:
+                            try:
+                                target_id = runtime.store.resolve(raw_pick)
+                            except (FileNotFoundError, ValueError) as exc:
+                                print(f"btr: {exc}", file=sys.stderr)
+                                continue
 
-                if target_id == agent.session_id:
-                    print(f"Already in session {target_id}.", file=sys.stderr)
+                    if target_id == runtime.session_id and runtime.is_materialized:
+                        print(f"Already in session {target_id}.", file=sys.stderr)
+                        continue
+
+                    try:
+                        resumed_rt = SessionRuntime.open(
+                            store=runtime.store,
+                            session_id=target_id,
+                            provider_factory=runtime.provider_factory,
+                        )
+                    except (
+                        FileNotFoundError,
+                        InvalidSessionIdError,
+                        SessionBusy,
+                        ShellNotFoundError,
+                        TranscriptValidationError,
+                        ValueError,
+                    ) as exc:
+                        print(f"btr: {exc}", file=sys.stderr)
+                        continue
+
+                    runner.run(runtime.aclose())
+                    runtime = resumed_rt
+                    state["show_thinking"] = runtime.config.show_thinking
+                    _print_banner(runtime, resumed=True, err_color=err_color)
+                    if runtime.session is not None:
+                        recap = render_refresher(runtime.session.transcript.recent_exchanges(2), color=err_color)
+                        if recap:
+                            print(recap, file=sys.stderr, flush=True)
                     continue
 
-                old_home = agent.home
-                old_cleanup = agent.cfg.cleanup_sessions
-                agent.close(cleanup=old_cleanup)
-                agent = Agent(
-                    session_id=target_id,
-                    home=old_home,
-                    observer=_make_obs(),
-                )
-                agent.start()
-                state["show_thinking"] = agent.cfg.show_thinking
-                _print_banner(agent, resumed=True, err_color=err_color)
-                recap = render_refresher(agent.transcript.recent_exchanges(2), color=err_color)
-                if recap:
-                    print(recap, file=sys.stderr, flush=True)
-                continue
+                if line.startswith("/model"):
+                    parts = line.split(maxsplit=1)
+                    default_lbl = f"({runtime.provider.name} default)"
+                    if len(parts) == 1:
+                        print(f"model: {runtime.model or default_lbl}", file=sys.stderr)
+                    else:
+                        new_m = runtime.set_model(parts[1])
+                        print(f"switched model to: {new_m or default_lbl}", file=sys.stderr)
+                    continue
 
-            if line.startswith("/model"):
-                parts = line.split(maxsplit=1)
-                default_lbl = f"({agent.provider.name} default)"
-                if len(parts) == 1:
-                    print(f"model: {agent.meta.get('model') or agent.cfg.model or default_lbl}", file=sys.stderr)
+                if line == "/new":
+                    next_cfg = runtime.config.with_overrides(show_thinking=state["show_thinking"])
+                    new_rt = SessionRuntime.pending(
+                        store=runtime.store,
+                        config=next_cfg,
+                        shell=runtime.shell,
+                        provider_factory=runtime.provider_factory,
+                    )
+                    runner.run(runtime.aclose())
+                    runtime = new_rt
+                    _print_banner(runtime, resumed=False, err_color=err_color)
+                    continue
+
+                if line.startswith("/"):
+                    print(f"Unknown command {line.split()[0]!r}. Type /help for available commands.", file=sys.stderr)
+                    continue
+
+                try:
+                    finished = runner.run(_execute_turn(runtime, line, render_event))
+                except KeyboardInterrupt:
+                    print("\n[btr] turn interrupted.", file=sys.stderr)
+                    continue
+
+                if finished.status == "error":
+                    msg = (
+                        f"{RED}[btr] error: {finished.response}{RESET}"
+                        if err_color
+                        else f"[btr] error: {finished.response}"
+                    )
+                    print(msg, file=sys.stderr)
                 else:
-                    new_m = parts[1].strip()
-                    agent.switch_model(None if new_m.lower() in ("default", "none") else new_m)
-                    print(f"switched model to: {agent.cfg.model or default_lbl}", file=sys.stderr)
-                continue
-
-            if line == "/new":
-                old_workdir = agent.workdir
-                old_home = agent.home
-                old_provider = agent.cfg.provider.value
-                old_shell = agent.cfg.shell.value
-                old_model = agent.cfg.model
-                old_effort = agent.cfg.reasoning_effort.value if agent.cfg.reasoning_effort else None
-                old_cleanup = agent.cfg.cleanup_sessions
-                old_thinking = state["show_thinking"]
-                agent.close(cleanup=old_cleanup)
-                agent = Agent(
-                    workdir=old_workdir,
-                    home=old_home,
-                    provider_name=old_provider,
-                    shell_name=old_shell,
-                    model=old_model,
-                    reasoning_effort=old_effort,
-                    cleanup_sessions=old_cleanup,
-                    observer=_make_obs(),
-                )
-                agent.cfg = agent.cfg.with_overrides(show_thinking=old_thinking)
-                agent.start()
-                _print_banner(agent, resumed=False, err_color=err_color)
-                continue
-
-            if line.startswith("/"):
-                print(f"Unknown command {line.split()[0]!r}. Type /help for available commands.", file=sys.stderr)
-                continue
-
-            try:
-                status, reply = agent.submit(line)
-            except KeyboardInterrupt:
-                print("\n[btr] turn interrupted.", file=sys.stderr)
-                continue
-
-            if status == "error":
-                msg = f"{RED}[btr] error: {reply}{RESET}" if err_color else f"[btr] error: {reply}"
-                print(msg, file=sys.stderr)
-            else:
-                if status != "done":
-                    note = f"{YELLOW}[btr] {status}{RESET}" if err_color else f"[btr] {status}"
-                    print(note, file=sys.stderr)
-                print()
-                print(render_markdown(reply, color=out_color))
-    finally:
-        agent.close(cleanup=agent.cfg.cleanup_sessions)
+                    if finished.status != "done":
+                        note = (
+                            f"{YELLOW}[btr] {finished.status}{RESET}"
+                            if err_color
+                            else f"[btr] {finished.status}"
+                        )
+                        print(note, file=sys.stderr)
+                    print()
+                    print(render_markdown(finished.response, color=out_color))
+        finally:
+            runner.run(runtime.aclose())
 
 
 def _build_root_parser() -> argparse.ArgumentParser:
+    provider_choices = ("auto", *registered_providers())
+    shell_choices = ("auto", *registered_shells())
     p = argparse.ArgumentParser(
         prog="btr",
         description=(
@@ -527,8 +565,8 @@ def _build_root_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--print", "--prompt", dest="prompt", default=None, help="Run a single prompt headlessly")
     p.add_argument("-c", "--continue", dest="cont", action="store_true", help="Resume latest session in this workdir")
     p.add_argument("--session", default=None, help="Resume a specific session ID (or unambiguous prefix)")
-    p.add_argument("--provider", choices=("auto", "agy", "copilot"), default=None, help="Model CLI backend (default: auto)")
-    p.add_argument("--shell", choices=("auto", "bash", "pwsh", "powershell"), default=None, help="Shell executor (default: auto)")
+    p.add_argument("--provider", choices=provider_choices, default=None, help="Model CLI backend (default: auto)")
+    p.add_argument("--shell", choices=shell_choices, default=None, help="Shell executor (default: auto)")
     p.add_argument("--model", default=None, help="Override model slug (default: inherit provider default)")
     p.add_argument(
         "--reasoning-effort",
@@ -545,6 +583,27 @@ def _build_root_parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet", action="store_true", help="Suppress progress diagnostics on stderr")
     p.add_argument("--version", action="version", version=f"btr {__version__}")
     return p
+
+
+def _cli_config_overrides(args: argparse.Namespace, *, workdir: Path, include_workdir: bool) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if include_workdir:
+        overrides["workdir"] = str(workdir)
+    if args.provider is not None:
+        overrides["provider"] = args.provider
+    if args.shell is not None:
+        overrides["shell"] = args.shell
+    if args.model is not None:
+        overrides["model"] = args.model
+    if args.reasoning_effort is not None:
+        overrides["reasoning_effort"] = args.reasoning_effort
+    if args.max_turns is not None:
+        overrides["max_turns"] = args.max_turns
+    if args.no_cleanup:
+        overrides["cleanup_sessions"] = False
+    if args.no_thinking:
+        overrides["show_thinking"] = False
+    return overrides
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -568,94 +627,80 @@ def main(argv: list[str] | None = None) -> int:
 
     home = ensure_home(args.home)
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd().resolve()
+    store = SessionStore(home)
 
     session_id: str | None = None
     try:
         if args.session:
-            session_id = _resolve_session_id(home, args.session)
+            session_id = store.resolve(args.session)
         elif args.cont:
-            session_id = _find_latest_session_for_cwd(home, workdir)
+            session_id = store.find_latest_for_cwd(workdir)
             if session_id is None:
                 print(f"btr: no previous session found for {workdir}; starting a new one.", file=sys.stderr)
     except (FileNotFoundError, ValueError) as exc:
         print(f"btr: {exc}", file=sys.stderr)
         return 1
 
-    cleanup_override = False if args.no_cleanup else None
-    agent_workdir = workdir if (args.workdir or session_id is None) else None
+    overrides = _cli_config_overrides(args, workdir=workdir, include_workdir=(args.workdir is not None or session_id is None))
 
     try:
-        agent = Agent(
-            workdir=agent_workdir,
-            session_id=session_id,
-            home=home,
-            provider_name=args.provider,
-            shell_name=args.shell,
-            model=args.model,
-            reasoning_effort=args.reasoning_effort,
-            max_turns=args.max_turns,
-            cleanup_sessions=cleanup_override,
-        )
+        if session_id is not None:
+            runtime = SessionRuntime.open(store=store, session_id=session_id, config_overrides=overrides or None)
+        else:
+            cfg = load_config(home)
+            if overrides:
+                cfg = cfg.with_overrides(**overrides)
+            runtime = SessionRuntime.pending(store=store, config=cfg)
     except SessionBusy as exc:
         print(f"btr: {exc}", file=sys.stderr)
         return 2
-    except (ShellNotFoundError, ValueError) as exc:
+    except (ShellNotFoundError, TranscriptValidationError, ValueError, FileNotFoundError) as exc:
         print(f"btr: {exc}", file=sys.stderr)
         return 1
-    if args.no_thinking:
-        agent.cfg = agent.cfg.with_overrides(show_thinking=False)
 
     if args.prompt is not None:
-        if not args.quiet:
-            show_t = agent.cfg.show_thinking
-            agent.observer = make_observer(stream=sys.stderr, get_show_thinking=lambda: show_t)
+        show_t = runtime.config.show_thinking
+        on_event = None if args.quiet else make_event_renderer(stream=sys.stderr, get_show_thinking=lambda: show_t)
         t0 = time.monotonic()
-        try:
-            agent.start()
-            status, reply = agent.submit(args.prompt)
-        except SessionBusy as exc:
-            print(f"btr: {exc}", file=sys.stderr)
-            return 2
-        except KeyboardInterrupt:
-            print("\n[btr] interrupted.", file=sys.stderr)
-            return 130
-        finally:
-            agent.close(cleanup=agent.cfg.cleanup_sessions)
+        with asyncio.Runner() as runner:
+            try:
+                finished = runner.run(_execute_turn(runtime, args.prompt, on_event))
+            except SessionBusy as exc:
+                print(f"btr: {exc}", file=sys.stderr)
+                return 2
+            except KeyboardInterrupt:
+                print("\n[btr] interrupted.", file=sys.stderr)
+                return 130
+            finally:
+                runner.run(runtime.aclose())
 
+        meta = runtime.session.meta if runtime.session is not None else None
         if args.json:
             envelope = {
-                "session_id": agent.session_id,
-                "status": status,
-                "response": reply,
-                "provider": agent.provider.name,
-                "shell": agent.shell.shell_name,
-                "model": agent.meta.get("model") or "",
-                "turns": agent.meta["turn"],
-                "tool_calls": agent.meta["tool_calls"],
-                "transcript_edits": agent.meta["transcript_edits"],
+                "session_id": runtime.session_id,
+                "status": finished.status,
+                "response": finished.response,
+                "provider": runtime.provider.name,
+                "shell": runtime.shell.shell_name,
+                "model": meta.model if meta is not None else runtime.model,
+                "turns": finished.turns,
+                "tool_calls": finished.tool_calls,
+                "transcript_edits": finished.transcript_edits,
                 "duration_s": round(time.monotonic() - t0, 2),
                 "usage": {
-                    "last_context_tokens": agent.meta["last_context_tokens"],
-                    "input_tokens": agent.meta["input_tokens"],
-                    "cached_tokens": agent.meta["cached_tokens"],
-                    "output_tokens": agent.meta["output_tokens"],
-                    "thinking_tokens": agent.meta["thinking_tokens"],
+                    "last_context_tokens": meta.last_context_tokens if meta is not None else 0,
+                    "input_tokens": meta.input_tokens if meta is not None else 0,
+                    "cached_tokens": meta.cached_tokens if meta is not None else 0,
+                    "output_tokens": meta.output_tokens if meta is not None else 0,
+                    "thinking_tokens": meta.thinking_tokens if meta is not None else 0,
                 },
             }
             print(json.dumps(envelope, indent=2, ensure_ascii=False))
         else:
-            if status == "error":
-                print(f"btr: {reply}", file=sys.stderr)
+            if finished.status == "error":
+                print(f"btr: {finished.response}", file=sys.stderr)
             else:
-                print(render_markdown(reply, color=supports_color(sys.stdout)))
-        return 0 if status == "done" else 1
+                print(render_markdown(finished.response, color=supports_color(sys.stdout)))
+        return 0 if finished.status == "done" else 1
 
-    try:
-        return _run_repl(agent, quiet=args.quiet)
-    except SessionBusy as exc:
-        print(f"btr: {exc}", file=sys.stderr)
-        return 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return _run_repl(runtime, quiet=args.quiet)
