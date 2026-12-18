@@ -302,6 +302,38 @@ class TestAgyImporter(unittest.TestCase):
             self.assertEqual(len(reader.search("incremental_resume_canary_1")["hits"]), 1)
             self.assertEqual(len(reader.search("incomplete_line_finished_canary")["hits"]), 1)
 
+    def test_agy_incremental_resume_preserves_fallback_title(self) -> None:
+        logs = self.agy_dir / "brain" / "conv-fallback-title" / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        path = logs / "transcript_full.jsonl"
+        turn1 = {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-18T02:00:00Z",
+            "content": "<USER_REQUEST>\nOriginal AGY first turn title\n</USER_REQUEST>",
+        }
+        path.write_text(json.dumps(turn1) + "\n", encoding="utf-8")
+
+        with MemoryStore(self.db_path) as store:
+            import_agy(store, sources=[("agy-cli", self.agy_dir)])
+            row1 = store.get_session("conv-fallback-title", source="agy-cli")
+            assert row1 is not None
+            self.assertEqual(row1["title"], "Original AGY first turn title")
+
+            turn2 = {
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-18T02:05:00Z",
+                "content": "<USER_REQUEST>\nSecond turn should not overwrite title\n</USER_REQUEST>",
+            }
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(turn2) + "\n")
+
+            import_agy(store, sources=[("agy-cli", self.agy_dir)])
+            row2 = store.get_session("conv-fallback-title", source="agy-cli")
+            assert row2 is not None
+            self.assertEqual(row2["title"], "Original AGY first turn title")
+
 
 if __name__ == "__main__":
     unittest.main()

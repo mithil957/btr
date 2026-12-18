@@ -231,10 +231,8 @@ class TranscriptManager:
                 self._stash_rejected(raw)
                 good_raw = self.last_good_path.read_bytes()
                 self.items = parse_transcript(good_raw)
-                self.saved_sha = ""
-                self.saved_bytes = len(good_raw)
-                self.saved_len = len(self.items)
                 self.edited_pending = False
+                self.save(mark_good=True)
                 return True
             raise
 

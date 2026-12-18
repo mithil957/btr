@@ -309,7 +309,7 @@ class _AgySessionParser:
                     if rec.content.startswith("[SESSION CONTEXT]\nsession_id:"):
                         self.is_wrapper = True
                         return []
-                if not self._first_user_preview and rec.content:
+                if not self.resuming and not self._first_user_preview and rec.content:
                     self._first_user_preview = rec.content.splitlines()[0][:120]
         return records
 

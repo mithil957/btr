@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .config import Config, btr_home, ensure_home, load_config, memory_db_path, save_config, write_json_atomic
-from .memory import MemoryStore, utc_now_iso
+from .memory import MemoryStore, utc_iso_from_timestamp, utc_now_iso
 from .transcript import TranscriptManager
 from .types import EventType, SessionMeta, SessionStatus, TranscriptItem
 
@@ -400,7 +400,7 @@ class SessionStore:
                             "title": str(m.get("title") or ""),
                             "model": str(m.get("model") or ""),
                             "parent_id": str(m.get("parent_id") or ""),
-                            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
+                            "updated_at": utc_iso_from_timestamp(mtime),
                         },
                     )
                 )
@@ -463,6 +463,17 @@ class SessionStore:
         """Create, lock, initialize, and persist a brand-new `Session`."""
         sid = validate_session_id(session_id) if session_id is not None else new_session_id()
         sdir = session_dir_for(self.home, sid)
+        cfg = config if config is not None else load_config(self.home)
+        if cfg.workdir is None:
+            cfg = cfg.with_overrides(workdir=str(Path.cwd().resolve()))
+        assert cfg.workdir is not None
+
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            sdir.mkdir(exist_ok=False)
+        except FileExistsError:
+            raise FileExistsError(f"session {sid!r} already exists: {sdir}") from None
+
         state_dir = sdir / ".state"
         log_dir = sdir / "log"
         out_dir = log_dir / "outputs"
@@ -472,11 +483,6 @@ class SessionStore:
             stack.enter_context(SessionLock(state_dir / "session.lock", sid))
             log_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
-
-            cfg = config if config is not None else load_config(self.home)
-            if cfg.workdir is None:
-                cfg = cfg.with_overrides(workdir=str(Path.cwd().resolve()))
-            assert cfg.workdir is not None
 
             store = self._shared_store if self._shared_store is not None else stack.enter_context(MemoryStore(self.db_path))
             transcript = TranscriptManager(sdir)

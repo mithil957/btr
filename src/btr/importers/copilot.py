@@ -355,24 +355,28 @@ class _CopilotSessionParser:
             start_seq=next_seq,
         )
         for rec in records:
-            if not self._first_user_preview and rec.event_type == EventType.USER and rec.content:
+            if not self.resuming and not self._first_user_preview and rec.event_type == EventType.USER and rec.content:
                 self._first_user_preview = rec.content.splitlines()[0][:120]
         return records
 
     def build_session_meta(self) -> SessionRecordMeta:
         title = str(self._ws_meta.get("name") or self._first_user_preview or "").strip()
+        meta: dict[str, Any] = {"transcript_path": str(self.candidate.path)}
+        repo = self._ws_meta.get("repository", "")
+        branch = self._ws_meta.get("branch", "")
+        if not self.resuming or repo:
+            meta["repository"] = repo
+        if not self.resuming or branch:
+            meta["branch"] = branch
+        if not self.resuming or self._agent_name:
+            meta["agent_name"] = self._agent_name
         return SessionRecordMeta(
             cwd=self._cwd,
             title=title,
             model=self._detected_model,
             started_at=self._started_at,
             updated_at=self._updated_at,
-            meta={
-                "repository": self._ws_meta.get("repository", ""),
-                "branch": self._ws_meta.get("branch", ""),
-                "agent_name": self._agent_name,
-                "transcript_path": str(self.candidate.path),
-            },
+            meta=meta,
         )
 
 

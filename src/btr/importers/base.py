@@ -70,6 +70,8 @@ class ParserFactory(Protocol):
 
 def file_header_sha(path: Path, nbytes: int = HEADER_HASH_BYTES) -> str:
     """Compute SHA-256 of the first *nbytes* of *path* to detect truncation/rewrites."""
+    if nbytes <= 0:
+        return hashlib.sha256(b"").hexdigest()
     with path.open("rb") as f:
         return hashlib.sha256(f.read(nbytes)).hexdigest()
 
@@ -102,14 +104,13 @@ def import_jsonl_sessions(
                 summary.sessions_skipped_unchanged += 1
             continue
 
-        try:
-            hdr_sha = file_header_sha(cand.path)
-        except OSError as exc:
-            summary.errors.append(f"{cand.path}: {exc}")
-            continue
-
         # Early wrapper skip (from DB metadata or known btr provider_session_ids) + checkpoint caching.
         if cand.skip_as_wrapper:
+            try:
+                hdr_sha = file_header_sha(cand.path, min(st.st_size, HEADER_HASH_BYTES))
+            except OSError as exc:
+                summary.errors.append(f"{cand.path}: {exc}")
+                continue
             if not dry_run:
                 store.set_checkpoint(
                     str(cand.path),
@@ -124,14 +125,30 @@ def import_jsonl_sessions(
             summary.sessions_skipped_btr_wrapper += 1
             continue
 
-        # Previously detected wrapper file that grew: header still matches -> stay skipped without re-parsing.
-        if (
-            cp is not None
-            and cp.skipped
-            and not force
-            and st.st_size >= cp.byte_offset
-            and cp.header_sha == hdr_sha
-        ):
+        # Verify the previously checkpointed prefix [0 : min(cp.byte_offset, HEADER_HASH_BYTES)] is intact.
+        # Invariant: stored `header_sha` always hashes `min(byte_offset, HEADER_HASH_BYTES)` bytes so files
+        # starting under 4 KB (and files with incomplete trailing lines) resume incrementally as they grow.
+        prefix_matches = False
+        prev_prefix_sha = ""
+        if cp is not None and not force and cp.byte_offset > 0 and st.st_size >= cp.byte_offset:
+            try:
+                prev_prefix_sha = file_header_sha(cand.path, min(cp.byte_offset, HEADER_HASH_BYTES))
+            except OSError as exc:
+                summary.errors.append(f"{cand.path}: {exc}")
+                continue
+            prefix_matches = cp.header_sha == prev_prefix_sha
+
+        # Previously detected wrapper file that grew: previous prefix still matches -> stay skipped without re-parsing.
+        if cp is not None and cp.skipped and prefix_matches:
+            try:
+                new_hdr_sha = (
+                    prev_prefix_sha
+                    if cp.byte_offset >= HEADER_HASH_BYTES
+                    else file_header_sha(cand.path, min(st.st_size, HEADER_HASH_BYTES))
+                )
+            except OSError as exc:
+                summary.errors.append(f"{cand.path}: {exc}")
+                continue
             if not dry_run:
                 store.set_checkpoint(
                     str(cand.path),
@@ -141,21 +158,14 @@ def import_jsonl_sessions(
                     file_size=st.st_size,
                     byte_offset=st.st_size,
                     line_count=cp.line_count,
-                    header_sha=hdr_sha,
+                    header_sha=new_hdr_sha,
                     next_seq=cp.next_seq,
                     skipped=True,
                 )
             summary.sessions_skipped_btr_wrapper += 1
             continue
 
-        can_resume = (
-            cp is not None
-            and not cp.skipped
-            and not force
-            and cp.byte_offset > 0
-            and st.st_size >= cp.byte_offset
-            and cp.header_sha == hdr_sha
-        )
+        can_resume = cp is not None and not cp.skipped and prefix_matches
         start_offset = cp.byte_offset if can_resume and cp is not None else 0
         next_seq = cp.next_seq if can_resume and cp is not None else 0
         line_count = cp.line_count if can_resume and cp is not None else 0
@@ -206,6 +216,11 @@ def import_jsonl_sessions(
 
         if parser.is_wrapper:
             if not dry_run:
+                try:
+                    wrap_hdr_sha = file_header_sha(cand.path, min(st.st_size, HEADER_HASH_BYTES))
+                except OSError as exc:
+                    summary.errors.append(f"{cand.path}: {exc}")
+                    continue
                 store.set_checkpoint(
                     str(cand.path),
                     source=cand.source,
@@ -214,7 +229,7 @@ def import_jsonl_sessions(
                     file_size=st.st_size,
                     byte_offset=st.st_size,
                     line_count=line_count,
-                    header_sha=hdr_sha,
+                    header_sha=wrap_hdr_sha,
                     next_seq=next_seq,
                     skipped=True,
                 )
@@ -224,6 +239,15 @@ def import_jsonl_sessions(
         if not records:
             if can_resume:
                 if not dry_run:
+                    try:
+                        new_hdr_sha = (
+                            prev_prefix_sha
+                            if start_offset >= HEADER_HASH_BYTES
+                            else file_header_sha(cand.path, min(new_offset, HEADER_HASH_BYTES))
+                        )
+                    except OSError as exc:
+                        summary.errors.append(f"{cand.path}: {exc}")
+                        continue
                     store.set_checkpoint(
                         str(cand.path),
                         source=cand.source,
@@ -232,7 +256,7 @@ def import_jsonl_sessions(
                         file_size=st.st_size,
                         byte_offset=new_offset,
                         line_count=line_count,
-                        header_sha=hdr_sha,
+                        header_sha=new_hdr_sha,
                         next_seq=next_seq,
                         skipped=False,
                     )
@@ -242,6 +266,16 @@ def import_jsonl_sessions(
         if dry_run:
             summary.sessions_imported += 1
             summary.events_inserted += len(records)
+            continue
+
+        try:
+            new_hdr_sha = (
+                prev_prefix_sha
+                if can_resume and start_offset >= HEADER_HASH_BYTES
+                else file_header_sha(cand.path, min(new_offset, HEADER_HASH_BYTES))
+            )
+        except OSError as exc:
+            summary.errors.append(f"{cand.path}: {exc}")
             continue
 
         meta = parser.build_session_meta()
@@ -265,7 +299,7 @@ def import_jsonl_sessions(
             file_size=st.st_size,
             byte_offset=new_offset,
             line_count=line_count,
-            header_sha=hdr_sha,
+            header_sha=new_hdr_sha,
             next_seq=next_seq,
             skipped=False,
         )

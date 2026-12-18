@@ -40,16 +40,13 @@ class ProviderRequestError(ProviderError):
     """Request/payload/context-limit error (400, rejected transcript); eligible for edit rollback."""
 
 
+_TRANSIENT_STATUS_RE = re.compile(r"\b(?:429|500|502|503|504|529)\b")
+_REQUEST_STATUS_RE = re.compile(r"\b(?:400|413|422)\b")
+
 _TRANSIENT_HINTS: tuple[str, ...] = (
-    "429",
     "rate limit",
     "rate_limit",
     "too many requests",
-    "500",
-    "502",
-    "503",
-    "504",
-    "529",
     "overloaded",
     "service unavailable",
     "temporarily unavailable",
@@ -70,9 +67,6 @@ _TRANSIENT_HINTS: tuple[str, ...] = (
 )
 
 _REQUEST_HINTS: tuple[str, ...] = (
-    "400",
-    "413",
-    "422",
     "bad request",
     "invalid request",
     "invalid_request",
@@ -100,9 +94,9 @@ def classify_provider_error(
     if timed_out or stream_eof:
         return ProviderTransientError(detail)
     low = detail.lower()
-    if any(h in low for h in _REQUEST_HINTS):
+    if _REQUEST_STATUS_RE.search(low) or any(h in low for h in _REQUEST_HINTS):
         return ProviderRequestError(detail)
-    if any(h in low for h in _TRANSIENT_HINTS):
+    if _TRANSIENT_STATUS_RE.search(low) or any(h in low for h in _TRANSIENT_HINTS):
         return ProviderTransientError(detail)
     return ProviderRequestError(detail)
 

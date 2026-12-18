@@ -273,6 +273,54 @@ class TestSessionBoundariesAndLocking(unittest.TestCase):
             write_json_atomic(target, {"should": "fail"})
         self.assertEqual(list(target.parent.glob("*.tmp")), [])
 
+    def test_session_store_create_refuses_to_overwrite_existing_session(self) -> None:
+        store = SessionStore(self.home)
+        with store.create(
+            Config(workdir=str(self.workdir), model="model-original"),
+            session_id="sess-no-overwrite",
+            title="Original title",
+        ):
+            pass
+
+        with self.assertRaises(FileExistsError):
+            store.create(
+                Config(workdir=str(self.workdir), model="model-clobber"),
+                session_id="sess-no-overwrite",
+                title="Clobbered title",
+            )
+
+        with store.open("sess-no-overwrite") as reopened:
+            self.assertEqual(reopened.meta.title, "Original title")
+            self.assertEqual(reopened.meta.model, "model-original")
+            self.assertEqual(reopened.config.model, "model-original")
+
+    def test_session_store_list_recent_filesystem_fallback_uses_canonical_utc_ms(self) -> None:
+        store = SessionStore(self.home)
+        fallback_dir = self.home / "sessions" / "sess-fs-fallback" / ".state"
+        fallback_dir.mkdir(parents=True)
+        meta_file = fallback_dir / "meta.json"
+        meta_file.write_text(
+            json.dumps(
+                {
+                    "session_id": "sess-fs-fallback",
+                    "workdir": str(self.workdir),
+                    "title": "Disk-only fallback",
+                    "model": "gemini-4-neon",
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 2026-12-18T12:34:56.789Z
+        fixed_ts = 1797597296.789
+        os.utime(meta_file, (fixed_ts, fixed_ts))
+
+        rows = store.list_recent(limit=10)
+        matching = [r for r in rows if r["session_id"] == "sess-fs-fallback"]
+        self.assertEqual(len(matching), 1)
+        ts_val = matching[0]["updated_at"]
+        self.assertRegex(ts_val, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+        self.assertEqual(ts_val, "2026-12-18T12:34:56.789Z")
+
 
 if __name__ == "__main__":
     unittest.main()

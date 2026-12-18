@@ -170,6 +170,11 @@ class TestTranscript(unittest.TestCase):
         assert isinstance(resumed.items[0], UserItem)
         self.assertEqual(resumed.items[0].content, "good prompt before corruption")
         self.assertEqual(resumed.rejected_path.read_text(encoding="utf-8"), poisoned)
+        # Healing must immediately rewrite transcript.json so the next edit check is a no-op.
+        healed_payload = json.loads(resumed.path.read_text(encoding="utf-8"))
+        self.assertEqual(len(healed_payload["items"]), 2)
+        self.assertEqual(healed_payload["items"][0]["content"], "good prompt before corruption")
+        self.assertIsNone(resumed.detect_and_load_edit("between_turns"))
         # Resume repair & serialization work cleanly with zero TypeError.
         self.assertEqual(resumed.repair_open_calls("[interrupted]"), 0)
         self.assertIn("good prompt before corruption", serialize_items(resumed.items))
@@ -279,6 +284,40 @@ class TestTranscript(unittest.TestCase):
         text = serialize_items(self.tm.items)
         self.assertIn("[TOOL_CALL id=c9]", text)
         self.assertIn("[TOOL_RESULT call_id=c9 exit=-1]", text)
+
+    def test_classify_provider_error_uses_word_boundaries_for_status_codes(self) -> None:
+        # Substring false positives like 4000ms / 4130 / 4220 / port 5000 must not misclassify.
+        self.assertIsInstance(
+            classify_provider_error("request timed out after 4000ms"),
+            ProviderTransientError,
+        )
+        self.assertIsInstance(
+            classify_provider_error("connection refused on port 4000"),
+            ProviderTransientError,
+        )
+        self.assertIsInstance(
+            classify_provider_error("connection reset after 4130 bytes"),
+            ProviderTransientError,
+        )
+        self.assertIsInstance(
+            classify_provider_error("gateway timeout after 4220ms"),
+            ProviderTransientError,
+        )
+        self.assertIsInstance(
+            classify_provider_error("upstream failure on port 5000"),
+            ProviderRequestError,
+        )
+        # Real HTTP status codes still classify accurately.
+        self.assertIsInstance(classify_provider_error("HTTP 400 Bad Request"), ProviderRequestError)
+        self.assertIsInstance(classify_provider_error("HTTP status=413"), ProviderRequestError)
+        self.assertIsInstance(classify_provider_error("Error 422: unprocessable entity"), ProviderRequestError)
+        self.assertIsInstance(
+            classify_provider_error("400 Bad Request: invalid parameter 'timeout'"),
+            ProviderRequestError,
+        )
+        self.assertIsInstance(classify_provider_error("HTTP 429"), ProviderTransientError)
+        self.assertIsInstance(classify_provider_error("HTTP 502"), ProviderTransientError)
+        self.assertIsInstance(classify_provider_error("HTTP 504"), ProviderTransientError)
 
 
 if __name__ == "__main__":

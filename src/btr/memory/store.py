@@ -110,6 +110,12 @@ def utc_now_iso() -> str:
     return now.strftime("%Y-%m-%dT%H:%M:%S") + f".{now.microsecond // 1000:03d}Z"
 
 
+def utc_iso_from_timestamp(ts: float) -> str:
+    """Format a POSIX timestamp in canonical UTC millisecond format (`YYYY-MM-DDTHH:MM:SS.mmmZ`)."""
+    dt = _dt.datetime.fromtimestamp(ts, _dt.UTC)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S") + f".{dt.microsecond // 1000:03d}Z"
+
+
 def normalize_utc_iso(raw: str) -> str:
     """Normalize an ISO-8601 timestamp string to canonical UTC milliseconds (`YYYY-MM-DDTHH:MM:SS.mmmZ`)."""
     s = raw.strip()
@@ -248,8 +254,21 @@ class MemoryStore:
         now = utc_now_iso()
         started = normalize_utc_iso(started_at) if started_at else now
         updated = normalize_utc_iso(updated_at) if updated_at else now
-        meta_json = json.dumps(meta or {}, ensure_ascii=False)
         with self._write_tx():
+            merged_meta: dict[str, Any] = dict(meta) if meta else {}
+            if merged_meta:
+                existing_row = self.conn.execute(
+                    "SELECT meta_json FROM sessions WHERE source = ? AND session_id = ?",
+                    (source, session_id),
+                ).fetchone()
+                if existing_row is not None and existing_row["meta_json"]:
+                    try:
+                        existing_meta = json.loads(str(existing_row["meta_json"]))
+                    except ValueError:
+                        existing_meta = {}
+                    if isinstance(existing_meta, dict):
+                        merged_meta = {**existing_meta, **merged_meta}
+            meta_json = json.dumps(merged_meta, ensure_ascii=False)
             self.conn.execute(
                 """
                 INSERT INTO sessions(source, session_id, cwd, title, model, parent_id, started_at, updated_at, meta_json)
