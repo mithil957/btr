@@ -143,6 +143,9 @@ class TestBenchmarksAndDockerShell(unittest.TestCase):
         diff_md = format_comparison_markdown(sum_a, sum_b)
         self.assertIn("`v0.1` vs `v0.2`", diff_md)
         self.assertIn("+50.0 pp", diff_md)
+        # output_tokens (500) already includes thinking_tokens (140) — must not double-count as 640.
+        self.assertIn("Output Tokens (incl. thinking) | 500 (140 think)", diff_md)
+        self.assertNotIn("640", diff_md)
 
     def test_docker_shell_executor_path_mapping_validation_and_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

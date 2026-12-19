@@ -50,6 +50,19 @@ class RunSummary:
     by_category: dict[str, dict[str, Any]]
     by_task: dict[str, dict[str, Any]]
 
+    @property
+    def total_uncached_input_tokens(self) -> int:
+        """Full-price (non-cached) input tokens across all trials."""
+        return max(0, self.total_input_tokens - self.total_cached_tokens)
+
+    def estimated_cost_units(self, *, cached_weight: float = 0.10, output_weight: float = 6.0) -> float:
+        """Normalized API cost in uncached-input-token equivalents (`output_tokens` already includes thinking)."""
+        return (
+            self.total_uncached_input_tokens
+            + self.total_cached_tokens * cached_weight
+            + self.total_output_tokens * output_weight
+        )
+
 
 def load_results_jsonl(path: Path | str) -> list[dict[str, Any]]:
     """Load trial records from a benchmark results `.jsonl` file."""
@@ -201,7 +214,8 @@ def format_summary_markdown(s: RunSummary) -> str:
         f"| Wall Time (total / mean) | {s.total_wall_s:.2f}s / {s.mean_wall_s:.2f}s |",
         f"| Latency Split (LLM / Shell) | {s.total_llm_wait_s:.2f}s / {s.total_shell_exec_s:.2f}s |",
         f"| Turns / Tool Calls | {s.total_turns} / {s.total_tool_calls} |",
-        f"| Tokens (in / cached / out / think) | {s.total_input_tokens:,} / {s.total_cached_tokens:,} / {s.total_output_tokens:,} / {s.total_thinking_tokens:,} |",
+        f"| Tokens (in / uncached / cached) | {s.total_input_tokens:,} / {s.total_uncached_input_tokens:,} / {s.total_cached_tokens:,} |",
+        f"| Output Tokens (incl. thinking) | {s.total_output_tokens:,} (incl. {s.total_thinking_tokens:,} think) |",
         f"| Prompt Cache Hit Rate | {s.cache_hit_rate * 100:.1f}% |",
         f"| `btr` Telemetry (edits / errs / rollbacks) | {s.transcript_edits} / {s.transcript_edit_errors} / {s.transcript_rollbacks} |",
         f"| Tool Telemetry (`mem` / `toolbox` / timeouts / nonzero) | {s.mem_invocations} / {s.toolbox_invocations} / {s.shell_timeouts} / {s.shell_nonzero_exits} |",
@@ -221,6 +235,9 @@ def format_summary_markdown(s: RunSummary) -> str:
 
 def format_comparison_markdown(a: RunSummary, b: RunSummary) -> str:
     """Render a side-by-side Markdown diff table comparing two benchmark runs."""
+    cost_a = a.estimated_cost_units()
+    cost_b = b.estimated_cost_units()
+    cost_delta_pct = f"{(cost_b - cost_a) / cost_a * 100:+.1f}%" if cost_a > 0 else "—"
     lines = [
         f"### Comparison: `{a.label}` vs `{b.label}`",
         "",
@@ -231,9 +248,11 @@ def format_comparison_markdown(a: RunSummary, b: RunSummary) -> str:
         f"| Total Wall Time | {a.total_wall_s:.2f}s | {b.total_wall_s:.2f}s | {b.total_wall_s - a.total_wall_s:+.2f}s |",
         f"| LLM Wait / Shell Exec | {a.total_llm_wait_s:.2f}s / {a.total_shell_exec_s:.2f}s | {b.total_llm_wait_s:.2f}s / {b.total_shell_exec_s:.2f}s | {b.total_llm_wait_s - a.total_llm_wait_s:+.2f}s / {b.total_shell_exec_s - a.total_shell_exec_s:+.2f}s |",
         f"| Turns / Tool Calls | {a.total_turns} / {a.total_tool_calls} | {b.total_turns} / {b.total_tool_calls} | {b.total_turns - a.total_turns:+d} / {b.total_tool_calls - a.total_tool_calls:+d} |",
-        f"| Input Tokens | {a.total_input_tokens:,} | {b.total_input_tokens:,} | {b.total_input_tokens - a.total_input_tokens:+,} |",
+        f"| Input Tokens (total) | {a.total_input_tokens:,} | {b.total_input_tokens:,} | {b.total_input_tokens - a.total_input_tokens:+,} |",
+        f"| Uncached Input Tokens | {a.total_uncached_input_tokens:,} | {b.total_uncached_input_tokens:,} | {b.total_uncached_input_tokens - a.total_uncached_input_tokens:+,} |",
         f"| Cached Tokens (Hit Rate) | {a.total_cached_tokens:,} ({a.cache_hit_rate * 100:.1f}%) | {b.total_cached_tokens:,} ({b.cache_hit_rate * 100:.1f}%) | {(b.cache_hit_rate - a.cache_hit_rate) * 100:+.1f} pp |",
-        f"| Output + Thinking Tokens | {a.total_output_tokens + a.total_thinking_tokens:,} | {b.total_output_tokens + b.total_thinking_tokens:,} | {(b.total_output_tokens + b.total_thinking_tokens) - (a.total_output_tokens + a.total_thinking_tokens):+,} |",
+        f"| Output Tokens (incl. thinking) | {a.total_output_tokens:,} ({a.total_thinking_tokens:,} think) | {b.total_output_tokens:,} ({b.total_thinking_tokens:,} think) | {b.total_output_tokens - a.total_output_tokens:+,} |",
+        f"| Est. Cost Units (0.10x cache, 6x out) | {cost_a:,.0f} | {cost_b:,.0f} | {cost_delta_pct} |",
         f"| `mem` / `toolbox` / edits | {a.mem_invocations} / {a.toolbox_invocations} / {a.transcript_edits} | {b.mem_invocations} / {b.toolbox_invocations} / {b.transcript_edits} | — |",
     ]
     all_tasks = sorted(set(a.by_task) | set(b.by_task))
