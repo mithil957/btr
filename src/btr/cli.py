@@ -20,7 +20,7 @@ from typing import Any
 from . import __version__, session_ops
 from .config import ensure_home, load_config, memory_db_path, write_bytes_atomic
 from .ctx import main as ctx_main
-from .events import HarnessEvent, RunFinishedEvent
+from .events import HarnessEvent, ModelCallEvent, RunFinishedEvent, TextDeltaEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
 from .memory import MemoryReader, MemoryStore
 from .memory import main as mem_main
@@ -46,6 +46,7 @@ from .shell import ShellNotFoundError
 from .toolbox import main as toolbox_main
 from .transcript import TranscriptValidationError
 from .types import ProviderKind, ShellKind
+from .view import main as view_main
 
 SLASH_COMMANDS = (
     "/edit",
@@ -325,16 +326,25 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
     err_color = supports_color(sys.stderr)
     out_color = supports_color(sys.stdout)
 
-    state = {"show_thinking": runtime.config.show_thinking}
-    render_event: Callable[[HarnessEvent], None] | None = (
+    state = {"show_thinking": runtime.config.show_thinking, "streamed_last_turn_text": False}
+    base_renderer: Callable[[HarnessEvent], None] | None = (
         None
         if quiet
         else make_event_renderer(
             stream=sys.stderr,
+            text_stream=sys.stdout,
             color=err_color,
-            get_show_thinking=lambda: state["show_thinking"],
+            get_show_thinking=lambda: bool(state["show_thinking"]),
         )
     )
+
+    def render_event(ev: HarnessEvent) -> None:
+        if isinstance(ev, ModelCallEvent):
+            state["streamed_last_turn_text"] = False
+        elif isinstance(ev, TextDeltaEvent) and ev.text:
+            state["streamed_last_turn_text"] = True
+        if base_renderer is not None:
+            base_renderer(ev)
 
     _print_banner(runtime, resumed=runtime.resumed, err_color=err_color)
     if runtime.resumed and runtime.session is not None:
@@ -654,8 +664,9 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                             else f"[btr] {finished.status}"
                         )
                         print(note, file=sys.stderr)
-                    print()
-                    print(render_markdown(finished.response, color=out_color))
+                    if not (state["streamed_last_turn_text"] and not quiet):
+                        print()
+                        print(render_markdown(finished.response, color=out_color))
         finally:
             runner.run(runtime.aclose())
 
@@ -667,7 +678,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr toolbox ...`, `btr sessions`."
+            "Subcommands: `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr view ...`, `btr toolbox ...`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -706,7 +717,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"mem", "ctx", "toolbox", "import", "sessions"})
+_SUBCOMMANDS = frozenset({"mem", "ctx", "view", "toolbox", "import", "sessions"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
@@ -775,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
                 return mem_main(forwarded)
             case "ctx":
                 return ctx_main(sub_argv)
+            case "view":
+                return view_main(sub_argv)
             case "toolbox":
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
                 return toolbox_main(forwarded)

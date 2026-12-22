@@ -10,6 +10,7 @@ from .config import Config
 from .protocols import Provider, ShellExecutor
 from .providers.agy import AgyProvider
 from .providers.copilot import CopilotProvider
+from .providers.gemini import GeminiHttpProvider
 from .shell import PosixBashExecutor, PowerShellExecutor
 
 __all__ = [
@@ -61,6 +62,15 @@ def _make_copilot_provider(*, home: Path, config: Config, shell_name: str) -> Pr
     )
 
 
+def _make_gemini_provider(*, home: Path, config: Config, shell_name: str) -> Provider:
+    _ = home
+    return GeminiHttpProvider(
+        model=config.model,
+        shell_name=shell_name,
+        timeout_s=config.provider_timeout_s,
+    )
+
+
 def _make_bash_shell() -> ShellExecutor:
     return PosixBashExecutor()
 
@@ -76,6 +86,7 @@ def _make_powershell_shell() -> ShellExecutor:
 PROVIDER_REGISTRY: dict[str, ProviderFactory] = {
     "agy": _make_agy_provider,
     "copilot": _make_copilot_provider,
+    "gemini": _make_gemini_provider,
 }
 
 SHELL_REGISTRY: dict[str, ShellFactory] = {
@@ -132,6 +143,8 @@ def resolve_provider_name(pref: str | None = None) -> str:
     for cand in ("agy", "copilot"):
         if cand in PROVIDER_REGISTRY and shutil.which(cand):
             return cand
+    if "gemini" in PROVIDER_REGISTRY and (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+        return "gemini"
     return "agy" if "agy" in PROVIDER_REGISTRY else next(iter(PROVIDER_REGISTRY))
 
 

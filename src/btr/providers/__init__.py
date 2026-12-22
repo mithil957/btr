@@ -13,11 +13,13 @@ from .base import (
     classify_provider_error,
 )
 from .copilot import CopilotProvider
+from .gemini import GeminiHttpProvider
 from .replay import ReplayCallRecord, ReplayProvider
 
 __all__ = [
     "AgyProvider",
     "CopilotProvider",
+    "GeminiHttpProvider",
     "Provider",
     "ProviderError",
     "ProviderRequestError",

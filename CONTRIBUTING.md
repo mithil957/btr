@@ -5,7 +5,7 @@ This document defines the coding standards for humans and AI agents contributing
 ## Runtime & Tooling Contract
 
 - **Python version:** `>=3.13` (`requires-python = ">=3.13"`).
-- **Zero third-party runtime dependencies:** `[project].dependencies = []` is non-negotiable. Everything in `src/btr/` uses the Python 3.13 standard library only.
+- **Zero core runtime dependencies + optional `btr[http]` extra:** `[project].dependencies = []` is non-negotiable. Everything in core `src/btr/` (including CLI, REPL, `mem`, `ctx`, `view`, `toolbox`, `agy`/`copilot` bridges, and `btr acp`) uses the Python 3.13 standard library only. Direct HTTP model providers (e.g. `src/btr/providers/gemini.py`) may lazily import `httpx` from `[project.optional-dependencies] http` and must fail with a clear install hint when `httpx` is not installed.
 - **Dev dependencies:** Managed via PEP 735 `[dependency-groups] dev` (`ruff`, `ty`, `pytest`) and run through `uv`:
 
 ```bash

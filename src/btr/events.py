@@ -14,7 +14,17 @@ class ModelCallEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ThoughtDeltaEvent:
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ThoughtEvent:
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class TextDeltaEvent:
     text: str
 
 
@@ -81,7 +91,9 @@ class RunFinishedEvent:
 
 type HarnessEvent = (
     ModelCallEvent
+    | ThoughtDeltaEvent
     | ThoughtEvent
+    | TextDeltaEvent
     | ProgressEvent
     | ToolStartEvent
     | ToolEndEvent

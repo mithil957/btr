@@ -172,6 +172,19 @@ class DockerShellExecutor(ShellExecutor):
                 return f"{prefix}/{rel.as_posix()}"
         return str(host_path)
 
+    def unmap_path(self, guest_path: str) -> Path:
+        """Map a container guest path back to its host filesystem path when inside a bind mount."""
+        raw = guest_path.rstrip("/") or "/"
+        pairs = sorted(self._mount_pairs(), key=lambda item: len(item[1]), reverse=True)
+        for host_root, guest_root in pairs:
+            if raw == guest_root:
+                return host_root
+            prefix = "/" if guest_root == "/" else guest_root + "/"
+            if raw.startswith(prefix):
+                rel = raw[len(prefix) :]
+                return (host_root / rel).resolve()
+        return Path(guest_path)
+
     def context_paths(
         self,
         *,
@@ -286,8 +299,11 @@ class DockerShellExecutor(ShellExecutor):
         guest_memory_db: str,
         guest_tool_path: str,
         pgid_file: str,
+        guest_attachments_file: str = "",
+        provider_name: str = "",
+        provider_multimodal: str = "",
     ) -> list[str]:
-        return [
+        cmd = [
             self.docker_bin,
             "exec",
             "-w",
@@ -306,13 +322,24 @@ class DockerShellExecutor(ShellExecutor):
             f"BTR_TRANSCRIPT={guest_transcript}",
             "-e",
             f"BTR_TOOL_PATH={guest_tool_path}",
-            container_id,
-            self.guest_python,
-            "-c",
-            _GUEST_EXEC_LAUNCHER,
-            pgid_file,
-            command,
         ]
+        if guest_attachments_file:
+            cmd.extend(["-e", f"BTR_ATTACHMENTS_FILE={guest_attachments_file}"])
+        if provider_name:
+            cmd.extend(["-e", f"BTR_PROVIDER_NAME={provider_name}"])
+        if provider_multimodal:
+            cmd.extend(["-e", f"BTR_PROVIDER_MULTIMODAL={provider_multimodal}"])
+        cmd.extend(
+            [
+                container_id,
+                self.guest_python,
+                "-c",
+                _GUEST_EXEC_LAUNCHER,
+                pgid_file,
+                command,
+            ]
+        )
+        return cmd
 
     async def _kill_guest_pgid(self, container_id: str, pgid_file: str) -> None:
         with contextlib.suppress(OSError, TimeoutError):
@@ -378,6 +405,8 @@ class DockerShellExecutor(ShellExecutor):
         )
         raw_db = env.get("BTR_MEMORY_DB")
         guest_db = self.map_path(Path(raw_db)) if raw_db else f"{self.guest_home}/memory.db"
+        raw_att = env.get("BTR_ATTACHMENTS_FILE")
+        guest_att = self.map_path(Path(raw_att)) if raw_att else ""
         guest_tool_path = self._guest_tool_path()
         pgid_file = f"/tmp/.btr_pgid_{uuid.uuid4().hex[:12]}"
 
@@ -391,6 +420,9 @@ class DockerShellExecutor(ShellExecutor):
             guest_memory_db=guest_db,
             guest_tool_path=guest_tool_path,
             pgid_file=pgid_file,
+            guest_attachments_file=guest_att,
+            provider_name=env.get("BTR_PROVIDER_NAME", ""),
+            provider_multimodal=env.get("BTR_PROVIDER_MULTIMODAL", ""),
         )
 
         prefix = f"$ {command}\n"

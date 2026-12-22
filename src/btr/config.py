@@ -207,7 +207,7 @@ def _toml_value(value: bool | int | str) -> str:
 def dumps_config_toml(cfg: Config, *, comment_none: bool = True) -> str:
     """Serialize *cfg* as flat, commented TOML readable by stdlib `tomllib`."""
     entries: list[tuple[str, bool | int | str | None, str]] = [
-        ("provider", cfg.provider.value, "auto | agy | copilot"),
+        ("provider", cfg.provider.value, "auto | agy | copilot | gemini"),
         ("shell", cfg.shell.value, "auto | bash | pwsh | powershell"),
         ("model", cfg.model, "provider default when omitted or empty"),
         ("reasoning_effort", cfg.reasoning_effort.value if cfg.reasoning_effort else None, "none | minimal | low | medium | high | xhigh | max"),

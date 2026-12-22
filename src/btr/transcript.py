@@ -16,6 +16,7 @@ from typing import Any, assert_never
 from .config import write_bytes_atomic, write_json_atomic
 from .types import (
     AssistantItem,
+    Attachment,
     CustomItem,
     HarnessNote,
     ToolCall,
@@ -134,6 +135,22 @@ def parse_transcript_item(raw_item: Any, index: int) -> TranscriptItem:
             exit_code = _expect_int(raw_item, "exit_code", index, required=False, default=0)
             output = _expect_str(raw_item, "output", index, required=False, default="")
             output_path = _expect_str(raw_item, "output_path", index, required=False, default="")
+            raw_atts = raw_item.get("attachments")
+            parsed_atts: list[Attachment] = []
+            if raw_atts is not None:
+                if not isinstance(raw_atts, list):
+                    raise TranscriptValidationError(
+                        f"item[{index}].attachments must be a list of objects, got {type(raw_atts).__name__}"
+                    )
+                for j, raw_att in enumerate(raw_atts):
+                    if not isinstance(raw_att, dict):
+                        raise TranscriptValidationError(
+                            f"item[{index}].attachments[{j}] must be an object, got {type(raw_att).__name__}"
+                        )
+                    try:
+                        parsed_atts.append(Attachment.from_dict(raw_att))
+                    except ValueError as exc:
+                        raise TranscriptValidationError(f"item[{index}].attachments[{j}]: {exc}") from exc
             return ToolResultItem(
                 id=item_id,
                 call_id=call_id,
@@ -141,6 +158,7 @@ def parse_transcript_item(raw_item: Any, index: int) -> TranscriptItem:
                 exit_code=exit_code,
                 output=output,
                 output_path=output_path,
+                attachments=tuple(parsed_atts),
             )
 
         case "harness":
@@ -412,6 +430,7 @@ class TranscriptManager:
         exit_code: int,
         output: str,
         output_path: str = "",
+        attachments: Sequence[Attachment] = (),
     ) -> ToolResultItem:
         item = ToolResultItem(
             id=f"t_{uuid.uuid4().hex[:8]}",
@@ -420,6 +439,7 @@ class TranscriptManager:
             exit_code=exit_code,
             output=output,
             output_path=output_path,
+            attachments=tuple(attachments),
         )
         self.items.append(item)
         return item

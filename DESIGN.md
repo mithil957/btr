@@ -1,12 +1,13 @@
 # `btr` Design
 
-`btr` is a minimal, zero-runtime-dependency Python (`>=3.13`) coding agent harness built around the Bitter Lesson:
+`btr` is a minimal, zero-core-runtime-dependency Python (`>=3.13`) coding agent harness built around the Bitter Lesson:
 
 - **Minimal prompt (~200 words)** in `src/btr/prompt.md`, packaged via `importlib.resources`.
 - **One shell tool** (`bash -c` on POSIX, `pwsh`/`powershell` on Windows, or containerized `DockerShellExecutor` for benchmarks) with full output spillover to disk and middle truncation.
 - **Model-editable `transcript.json`** with strict schema validation, mid-turn tail preservation, rejected-edit audit stashing, and safe rollback.
 - **Lossless SQLite + FTS5 memory (`~/.btr/memory.db`)** archiving every turn and raw tool output across `btr`, `agy`, and `copilot`, exposed read-only via `mem`.
-- **CLI-native `toolbox`** discovering packaged built-in tools (`mem`, `toolbox` via private `~/.btr/bin/` shims) plus user tools in `~/.btr/tools/`.
+- **CLI-native `toolbox`** discovering packaged built-in tools (`mem`, `toolbox`, `ctx`, `view` via private `~/.btr/bin/` shims) plus user tools in `~/.btr/tools/`.
+- **Optional direct HTTP extra (`btr[http]`):** Core `btr` (`[project].dependencies = []`, including CLI, REPL, `mem`, `ctx`, `view`, `toolbox`, `agy`/`copilot` bridges, and `btr acp`) remains strictly stdlib-only. Direct HTTP model providers (such as `GeminiHttpProvider`) use the optional `httpx` extra (`uv pip install 'btr[http]'`).
 
 ---
 

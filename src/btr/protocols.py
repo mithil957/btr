@@ -1,11 +1,14 @@
 """Structural async `typing.Protocol` contracts for pluggable providers and shell executors."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from .events import TextDeltaEvent, ThoughtDeltaEvent
 from .types import ShellContextPaths, ShellResult, TranscriptItem, TurnResult
+
+type StreamStepItem = TextDeltaEvent | ThoughtDeltaEvent | TurnResult
 
 
 @runtime_checkable
@@ -43,6 +46,21 @@ class Provider(Protocol):
 
     async def cleanup(self) -> None:
         """Clean up ephemeral backend state when a session ends."""
+        ...
+
+
+@runtime_checkable
+class StreamingProvider(Provider, Protocol):
+    """Optional extension for providers that stream incremental text/thought deltas before yielding `TurnResult`."""
+
+    def stream_step(
+        self,
+        items: Sequence[TranscriptItem | dict[str, Any]],
+        *,
+        session_header: str,
+        reset: bool = False,
+    ) -> AsyncIterator[StreamStepItem]:
+        """Yield incremental `ThoughtDeltaEvent` / `TextDeltaEvent` chunks ending with the final `TurnResult`."""
         ...
 
 

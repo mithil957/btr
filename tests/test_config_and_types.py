@@ -22,6 +22,8 @@ from btr.events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    TextDeltaEvent,
+    ThoughtDeltaEvent,
     ThoughtEvent,
     ToolEndEvent,
     ToolStartEvent,
@@ -71,8 +73,12 @@ def _describe_event(ev: HarnessEvent) -> str:
     match ev:
         case ModelCallEvent(turn=t):
             return f"call:{t}"
+        case ThoughtDeltaEvent(text=t):
+            return f"thought_delta:{t}"
         case ThoughtEvent(text=t):
             return f"thought:{t}"
+        case TextDeltaEvent(text=t):
+            return f"text_delta:{t}"
         case ProgressEvent(text=t):
             return f"progress:{t}"
         case ToolStartEvent(index=i):

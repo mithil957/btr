@@ -27,6 +27,8 @@ from btr.events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    TextDeltaEvent,
+    ThoughtDeltaEvent,
     ThoughtEvent,
     ToolEndEvent,
     ToolStartEvent,
@@ -253,8 +255,12 @@ def _event_to_json_dict(ev: HarnessEvent, elapsed_s: float) -> dict[str, Any]:
     match ev:
         case ModelCallEvent(turn=turn, reset=reset):
             return {**base, "turn": turn, "reset": reset}
+        case ThoughtDeltaEvent(text=text):
+            return {**base, "text": text[:400]}
         case ThoughtEvent(text=text):
             return {**base, "text": text[:800]}
+        case TextDeltaEvent(text=text):
+            return {**base, "text": text[:400]}
         case ProgressEvent(text=text):
             return {**base, "text": text[:800]}
         case ToolStartEvent(index=idx, call=call, output_path=opath):

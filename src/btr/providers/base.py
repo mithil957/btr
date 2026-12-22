@@ -23,6 +23,7 @@ __all__ = [
     "classify_provider_error",
     "extract_action_dict",
     "parse_action_dict",
+    "parse_timeout_s",
     "render_prompt",
     "runtime_subdir_key",
 ]
@@ -146,6 +147,11 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
             'matching `{"message": "...", "tool_calls": [{"command": "...", "description": "...", "timeout_s": 120}]}` '
             "(`timeout_s` is optional). Never invoke any built-in CLI tools; always emit shell commands inside `tool_calls`."
         )
+    elif response_mode == "native_tool":
+        response_instructions = (
+            "Use the declared `shell` tool whenever you need to run shell commands, inspect files, or edit code. "
+            "When the task is complete, respond directly in plain text with no tool calls."
+        )
     else:
         response_instructions = (
             "Respond on every turn via the `finish` tool using the JSON schema:\n"
@@ -243,7 +249,7 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _parse_timeout_s(raw_t: Any) -> int | None:
+def parse_timeout_s(raw_t: Any) -> int | None:
     """Parse an optional finite integer timeout, explicitly rejecting booleans and NaN/Infinity."""
     if raw_t is None or isinstance(raw_t, bool):
         return None
@@ -274,7 +280,7 @@ def parse_action_dict(structured: dict[str, Any]) -> tuple[str, list[ToolCall]]:
             if not cmd:
                 continue
             desc = str(tc.get("description") or cmd[:80]).strip()
-            timeout_s = _parse_timeout_s(tc.get("timeout_s"))
+            timeout_s = parse_timeout_s(tc.get("timeout_s"))
             calls.append(
                 ToolCall(
                     id=f"c_{uuid.uuid4().hex[:8]}",
@@ -292,6 +298,7 @@ class Provider:
 
     name: str = "base"
     model: str | None = None
+    supports_vision: bool = False
 
     def set_model(self, model: str | None) -> None:
         """Update the active model slug (caller resets backend session on next step)."""

@@ -19,6 +19,7 @@ BUILTIN_TOOLS: tuple[tuple[str, str], ...] = (
     ("mem", "btr.memory"),
     ("toolbox", "btr.toolbox"),
     ("ctx", "btr.ctx"),
+    ("view", "btr.view"),
 )
 
 _VALID_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")

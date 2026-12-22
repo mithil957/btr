@@ -14,6 +14,8 @@ from .events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    TextDeltaEvent,
+    ThoughtDeltaEvent,
     ThoughtEvent,
     ToolEndEvent,
     ToolStartEvent,
@@ -399,22 +401,74 @@ def render_markdown(text: str, *, color: bool = True, width: int | None = None) 
 def make_event_renderer(
     *,
     stream: TextIO | None = None,
+    text_stream: TextIO | None = None,
     color: bool | None = None,
     get_show_thinking: Callable[[], bool] | None = None,
 ) -> Callable[[HarnessEvent], None]:
-    """Build a styled stderr renderer consuming typed `HarnessEvent`s from `TurnEngine`."""
+    """Build a styled stderr renderer consuming typed `HarnessEvent`s (including live streaming deltas)."""
     target = stream if stream is not None else sys.stderr
     use_color = supports_color(target) if color is None else color
+    stream_state = {
+        "in_thought": False,
+        "thought_bol": True,
+        "streamed_thought": False,
+        "streamed_text": False,
+        "text_needs_nl": False,
+    }
 
     def _emit(line: str) -> None:
         print(line, file=target, flush=True)
 
+    def _close_thought_stream() -> None:
+        if stream_state["in_thought"]:
+            if not stream_state["thought_bol"]:
+                target.write("\n")
+            _emit(_style("  ╰─", DIM, color=use_color))
+            stream_state["in_thought"] = False
+            stream_state["thought_bol"] = True
+
+    def _close_text_stream() -> None:
+        if stream_state["text_needs_nl"] and text_stream is not None:
+            text_stream.write("\n")
+            text_stream.flush()
+            stream_state["text_needs_nl"] = False
+
     def _render(event: HarnessEvent) -> None:
         match event:
             case ModelCallEvent(turn=turn, reset=reset):
+                _close_thought_stream()
+                _close_text_stream()
+                stream_state["streamed_thought"] = False
+                stream_state["streamed_text"] = False
                 tag = _style(" (reset)", YELLOW, color=use_color) if reset else ""
                 _emit(_style(f"◆ turn {turn} · thinking…", DIM, color=use_color) + tag)
+            case ThoughtDeltaEvent(text=raw_chunk):
+                if get_show_thinking is not None and not get_show_thinking():
+                    return
+                chunk = sanitize_markdown_text(raw_chunk)
+                if not chunk:
+                    return
+                if not stream_state["in_thought"]:
+                    _emit(_style("  ╭─ thought", DIM, color=use_color))
+                    stream_state["in_thought"] = True
+                    stream_state["thought_bol"] = True
+                stream_state["streamed_thought"] = True
+                parts = chunk.split("\n")
+                for idx, piece in enumerate(parts):
+                    if idx > 0:
+                        target.write("\n")
+                        stream_state["thought_bol"] = True
+                    if piece:
+                        if stream_state["thought_bol"]:
+                            target.write(_style("  │ ", DIM, color=use_color))
+                            stream_state["thought_bol"] = False
+                        target.write(_style(piece, DIM, ITALIC, color=use_color))
+                target.flush()
             case ThoughtEvent(text=raw_thought):
+                _close_thought_stream()
+                if stream_state["streamed_thought"]:
+                    stream_state["streamed_thought"] = False
+                    return
                 if get_show_thinking is not None and not get_show_thinking():
                     return
                 thought = sanitize_markdown_text(raw_thought).strip()
@@ -424,13 +478,30 @@ def make_event_renderer(
                 for tl in thought.splitlines():
                     _emit(_style("  │ ", DIM, color=use_color) + _style(tl, DIM, ITALIC, color=use_color))
                 _emit(_style("  ╰─", DIM, color=use_color))
+            case TextDeltaEvent(text=raw_chunk):
+                _close_thought_stream()
+                chunk = sanitize_markdown_text(raw_chunk)
+                if not chunk or text_stream is None:
+                    return
+                if not stream_state["streamed_text"]:
+                    text_stream.write("\n")
+                stream_state["streamed_text"] = True
+                stream_state["text_needs_nl"] = not chunk.endswith("\n")
+                text_stream.write(chunk)
+                text_stream.flush()
             case ProgressEvent(text=raw_text):
+                _close_thought_stream()
+                _close_text_stream()
+                if stream_state["streamed_text"]:
+                    return
                 text = sanitize_markdown_text(raw_text).strip()
                 if text:
                     for idx, pl in enumerate(text.splitlines()):
                         prefix = "  ▸ " if idx == 0 else "    "
                         _emit(_style(prefix, DIM, color=use_color) + _style(pl, DIM, color=use_color))
             case ToolStartEvent(call=call):
+                _close_thought_stream()
+                _close_text_stream()
                 label = sanitize_terminal_text(call.description or call.command or "shell")
                 _emit("  " + _style("$ ", CYAN, BOLD, color=use_color) + _style(label, CYAN, color=use_color))
             case ToolEndEvent(exit_code=rc, duration_s=dur, killed=killed):
@@ -461,14 +532,19 @@ def make_event_renderer(
                 safe_err = sanitize_terminal_text(err)
                 _emit("  " + _style(f"! transcript.json edit error: {safe_err}", YELLOW, color=use_color))
             case TranscriptRollbackEvent(error=err):
+                _close_thought_stream()
+                _close_text_stream()
                 safe_err = sanitize_terminal_text(err)
                 _emit("  " + _style(f"! rolled back transcript.json: {safe_err}", RED, color=use_color))
             case TurnDoneEvent(meter=raw_meter):
+                _close_thought_stream()
+                _close_text_stream()
                 meter = sanitize_terminal_text(raw_meter).strip()
                 if meter:
                     _emit(_style(f"  {meter}", DIM, color=use_color))
             case RunFinishedEvent():
-                pass
+                _close_thought_stream()
+                _close_text_stream()
             case _:
                 assert_never(event)
 

@@ -11,6 +11,7 @@ class ProviderKind(StrEnum):
     AUTO = "auto"
     AGY = "agy"
     COPILOT = "copilot"
+    GEMINI = "gemini"
 
 
 class ShellKind(StrEnum):
@@ -164,6 +165,55 @@ class AssistantItem:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class Attachment:
+    """A multimodal image/PDF attachment linked to a `ToolResultItem` via `view <path>`."""
+
+    path: str
+    mime_type: str
+    size_bytes: int = 0
+    width: int | None = None
+    height: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "path": self.path,
+            "mime_type": self.mime_type,
+        }
+        if self.size_bytes > 0:
+            d["size_bytes"] = self.size_bytes
+        if self.width is not None:
+            d["width"] = self.width
+        if self.height is not None:
+            d["height"] = self.height
+        return d
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        raw_path = data.get("path")
+        raw_mime = data.get("mime_type")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("attachment.path must be a non-empty string")
+        if not isinstance(raw_mime, str) or not raw_mime.strip():
+            raise ValueError("attachment.mime_type must be a non-empty string")
+        raw_size = data.get("size_bytes", 0)
+        if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
+            raise ValueError(f"attachment.size_bytes must be a non-negative int, got {raw_size!r}")
+        raw_w = data.get("width")
+        raw_h = data.get("height")
+        if raw_w is not None and (isinstance(raw_w, bool) or not isinstance(raw_w, int) or raw_w < 0):
+            raise ValueError(f"attachment.width must be a non-negative int, got {raw_w!r}")
+        if raw_h is not None and (isinstance(raw_h, bool) or not isinstance(raw_h, int) or raw_h < 0):
+            raise ValueError(f"attachment.height must be a non-negative int, got {raw_h!r}")
+        return cls(
+            path=raw_path,
+            mime_type=raw_mime,
+            size_bytes=raw_size,
+            width=raw_w,
+            height=raw_h,
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ToolResultItem:
     id: str
     call_id: str
@@ -171,6 +221,7 @@ class ToolResultItem:
     exit_code: int = 0
     output: str = ""
     output_path: str = ""
+    attachments: tuple[Attachment, ...] = ()
     role: Literal["tool"] = "tool"
 
     def to_dict(self) -> dict[str, Any]:
@@ -184,6 +235,8 @@ class ToolResultItem:
         }
         if self.output_path:
             d["output_path"] = self.output_path
+        if self.attachments:
+            d["attachments"] = [a.to_dict() for a in self.attachments]
         return d
 
 

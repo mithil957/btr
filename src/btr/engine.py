@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from pathlib import Path
 
 from .events import (
     HarnessEvent,
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    TextDeltaEvent,
+    ThoughtDeltaEvent,
     ThoughtEvent,
     ToolEndEvent,
     ToolStartEvent,
@@ -20,12 +24,12 @@ from .events import (
     TranscriptRollbackEvent,
     TurnDoneEvent,
 )
-from .protocols import Provider, ShellExecutor
+from .protocols import Provider, ShellExecutor, StreamingProvider
 from .providers.base import ProviderError, ProviderTransientError
 from .session import Session
 from .shell import build_shell_env
 from .transcript import EditEvent
-from .types import EventType, SessionStatus, TurnResult
+from .types import Attachment, EventType, SessionStatus, TurnResult
 
 __all__ = [
     "TurnEngine",
@@ -199,6 +203,57 @@ class TurnEngine:
         self.session.transcript.save()
         self.session.save_state()
 
+    def _consume_pending_attachments(self, queue_path: Path) -> tuple[Attachment, ...]:
+        if not queue_path.is_file():
+            return ()
+        try:
+            raw_text = queue_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ()
+        finally:
+            with contextlib.suppress(OSError):
+                queue_path.unlink(missing_ok=True)
+        out: list[Attachment] = []
+        unmap_fn = getattr(self.shell, "unmap_path", None)
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                data = json.loads(s)
+                if not isinstance(data, dict):
+                    continue
+                att = Attachment.from_dict(data)
+            except ValueError:
+                continue
+            if callable(unmap_fn):
+                mapped_host = unmap_fn(att.path)
+                if isinstance(mapped_host, (str, Path)) and str(mapped_host) != att.path:
+                    att = replace(att, path=str(mapped_host))
+            out.append(att)
+        return tuple(out)
+
+    async def _step_provider_streaming(
+        self,
+        *,
+        header: str,
+        reset: bool,
+    ) -> AsyncIterator[TextDeltaEvent | ThoughtDeltaEvent | TurnResult]:
+        self._has_called_provider = True
+        if isinstance(self.provider, StreamingProvider):
+            async for chunk in self.provider.stream_step(
+                self.session.transcript.items,
+                session_header=header,
+                reset=reset,
+            ):
+                yield chunk
+        else:
+            yield await self.provider.step(
+                self.session.transcript.items,
+                session_header=header,
+                reset=reset,
+            )
+
     def _make_finished(self, status: str, response: str) -> RunFinishedEvent:
         m = self.session.meta
         if status == "done":
@@ -285,6 +340,7 @@ class TurnEngine:
                 await self._sync_model_state()
 
                 # Refresh shell_env per turn so tools created under $BTR_HOME/tools/ work immediately on the next turn.
+                attachments_queue = self.session.state_dir / "pending_attachments.jsonl"
                 shell_env = build_shell_env(
                     home=self.session.home,
                     memory_db=self.session.db_path,
@@ -293,30 +349,38 @@ class TurnEngine:
                     transcript_path=self.session.transcript.path,
                     scrub_secrets=self.session.config.env_scrub_secrets,
                 )
+                shell_env["BTR_ATTACHMENTS_FILE"] = str(attachments_queue)
+                shell_env["BTR_PROVIDER_NAME"] = self.provider.name
+                shell_env["BTR_PROVIDER_MULTIMODAL"] = (
+                    "1" if bool(getattr(self.provider, "supports_vision", False)) else "0"
+                )
 
                 turn_num = self.session.meta.turn + 1
                 self.session.meta = replace(self.session.meta, turn=turn_num)
                 yield ModelCallEvent(turn=turn_num, reset=self._need_reset)
 
                 header = format_session_header(self.session, self.shell)
+                res: TurnResult | None = None
                 try:
                     try:
-                        self._has_called_provider = True
-                        res = await self.provider.step(
-                            self.session.transcript.items,
-                            session_header=header,
-                            reset=self._need_reset,
-                        )
+                        async for item in self._step_provider_streaming(header=header, reset=self._need_reset):
+                            if isinstance(item, TurnResult):
+                                res = item
+                            else:
+                                yield item
                     except ProviderTransientError as exc:
                         self.session.append_log(
                             f"transient provider error ({exc}); retrying without discarding transcript edit"
                         )
                         self._need_reset = True
-                        res = await self.provider.step(
-                            self.session.transcript.items,
-                            session_header=header,
-                            reset=True,
-                        )
+                        res = None
+                        async for item in self._step_provider_streaming(header=header, reset=True):
+                            if isinstance(item, TurnResult):
+                                res = item
+                            else:
+                                yield item
+                    if res is None:
+                        raise ProviderTransientError("provider stream ended without a TurnResult")
                     self._need_reset = False
                     self.session.transcript.mark_accepted()
                 except ProviderError as exc:
@@ -339,11 +403,14 @@ class TurnEngine:
                         )
                         yield TranscriptRollbackEvent(error=str(exc))
                         self._need_reset = True
-                        res = await self.provider.step(
-                            self.session.transcript.items,
-                            session_header=header,
-                            reset=True,
-                        )
+                        res = None
+                        async for item in self._step_provider_streaming(header=header, reset=True):
+                            if isinstance(item, TurnResult):
+                                res = item
+                            else:
+                                yield item
+                        if res is None:
+                            raise ProviderTransientError("provider stream ended without a TurnResult") from exc
                         self._need_reset = False
                         self.session.transcript.mark_accepted()
                     else:
@@ -420,6 +487,8 @@ class TurnEngine:
                         )
                         continue
 
+                    with contextlib.suppress(OSError):
+                        attachments_queue.unlink(missing_ok=True)
                     sr = await self.shell.run(
                         tc.command,
                         cwd=self.session.workdir,
@@ -428,26 +497,31 @@ class TurnEngine:
                         env=shell_env,
                         max_chars=self.session.config.tool_output_max_chars,
                     )
+                    atts = self._consume_pending_attachments(attachments_queue)
                     self.session.transcript.append_tool_result(
                         tc.id,
                         command=tc.command,
                         exit_code=sr.exit_code,
                         output=sr.shown_output,
                         output_path=sr.output_path,
+                        attachments=atts,
                     )
+                    tool_payload: dict[str, object] = {
+                        "call_id": tc.id,
+                        "command": tc.command,
+                        "exit_code": sr.exit_code,
+                        "killed": sr.killed,
+                        "duration_s": round(sr.duration_s, 3),
+                        "full_chars": sr.full_chars,
+                        "output_path": sr.output_path,
+                    }
+                    if atts:
+                        tool_payload["attachments"] = [a.to_dict() for a in atts]
                     self.session.record_event(
                         EventType.TOOL_RESULT,
                         role="tool",
                         content=sr.full_text if sr.full_text else sr.shown_output,
-                        payload={
-                            "call_id": tc.id,
-                            "command": tc.command,
-                            "exit_code": sr.exit_code,
-                            "killed": sr.killed,
-                            "duration_s": round(sr.duration_s, 3),
-                            "full_chars": sr.full_chars,
-                            "output_path": sr.output_path,
-                        },
+                        payload=tool_payload,
                     )
                     yield ToolEndEvent(
                         index=k,
