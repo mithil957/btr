@@ -269,6 +269,246 @@ class TestBenchmarksAndDockerShell(unittest.TestCase):
             self.assertEqual(saved["n_input_tokens"], 1200)
             self.assertEqual(asdict(ctx)["n_cache_tokens"], 600)
 
+    def test_harbor_agents_arch_libc_cache_lookup_and_telemetry_extraction(self) -> None:
+        from benchmarks import fetch_cache, harbor_agents
+        from benchmarks.runner import prepare_isolated_agy_home
+
+        # 1. Arch + libc platform key detection.
+        self.assertEqual(harbor_agents._detect_platform_key("aarch64"), "linux_arm64")
+        self.assertEqual(harbor_agents._detect_platform_key("arm64", is_musl=True), "linux_arm64_musl")
+        self.assertEqual(harbor_agents._detect_platform_key("x86_64"), "linux_amd64")
+        self.assertEqual(harbor_agents._detect_platform_key("amd64", is_musl=True), "linux_amd64_musl")
+        with self.assertRaises(RuntimeError):
+            harbor_agents._detect_platform_key("riscv64")
+
+        # 2. JSON extraction & cache status inspection.
+        self.assertEqual(
+            harbor_agents._extract_last_json_object('log line\n{"status": "done", "turns": 3}\n'),
+            {"status": "done", "turns": 3},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            (cache / "agy" / "linux_arm64").mkdir(parents=True)
+            (cache / "agy" / "linux_arm64" / "agy").write_bytes(b"agy-bin")
+            (cache / "uv" / "linux_arm64").mkdir(parents=True)
+            (cache / "uv" / "linux_arm64" / "uv").write_bytes(b"uv-bin")
+            (cache / "wheels").mkdir(parents=True)
+            (cache / "wheels" / "btr-0.3.0-py3-none-any.whl").write_bytes(b"whl")
+            oauth = root / "oauth-token"
+            oauth.write_text("fake-oauth", encoding="utf-8")
+
+            st = fetch_cache.cache_status(cache)
+            self.assertEqual(st["agy_platforms"], ["linux_arm64"])
+            self.assertEqual(st["uv_platforms"], ["linux_arm64"])
+            self.assertEqual(st["wheels"], ["btr-0.3.0-py3-none-any.whl"])
+
+            # 3. Isolated host HOME helper copies ONLY oauth token and scrubs ANTIGRAVITY_* vars.
+            iso_home = root / "iso_home"
+            iso_env = prepare_isolated_agy_home(
+                iso_home,
+                oauth_token_path=oauth,
+                base_env={"PATH": "/usr/bin", "ANTIGRAVITY_SESSION": "leak"},
+            )
+            self.assertEqual(iso_env["HOME"], str(iso_home.resolve()))
+            self.assertNotIn("ANTIGRAVITY_SESSION", iso_env)
+            self.assertTrue((iso_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file())
+
+            # 4. Mocked Harbor BaseEnvironment exercises BtrLinuxAgyAgent & AgyNativeLinuxAgent setup + run telemetry.
+            class _ExecRes:
+                def __init__(self, stdout: str = "", stderr: str = "", return_code: int = 0) -> None:
+                    self.stdout = stdout
+                    self.stderr = stderr
+                    self.return_code = return_code
+
+            class _FakeEnv:
+                def __init__(self, mode: str) -> None:
+                    self.mode = mode
+                    self.uploaded: list[tuple[str, str]] = []
+
+                async def exec(self, command: str, timeout_sec: int = 60) -> _ExecRes:
+                    if command.strip() == "uname -m":
+                        return _ExecRes(stdout="aarch64\n")
+                    if "ldd --version" in command:
+                        return _ExecRes(stdout="ldd (Debian GLIBC 2.36)\n")
+                    if self.mode == "btr" and "--provider agy" in command:
+                        envelope = {
+                            "session_id": "s-ext-1",
+                            "status": "done",
+                            "model": "gemini-4-neon-low",
+                            "turns": 4,
+                            "tool_calls": 6,
+                            "transcript_edits": 1,
+                            "duration_s": 12.3,
+                            "usage": {
+                                "input_tokens": 5000,
+                                "cached_tokens": 2500,
+                                "output_tokens": 300,
+                                "thinking_tokens": 120,
+                            },
+                        }
+                        return _ExecRes(stdout=json.dumps(envelope))
+                    if self.mode == "agy" and "--output-format json" in command:
+                        res_obj = {
+                            "conversation_id": "conv-ext-1",
+                            "status": "SUCCESS",
+                            "usage": {
+                                "input_tokens": 4000,
+                                "cache_read_tokens": 8000,
+                                "output_tokens": 350,
+                                "thinking_tokens": 150,
+                            },
+                            "duration_seconds": 14.5,
+                        }
+                        return _ExecRes(stdout=json.dumps(res_obj))
+                    return _ExecRes(stdout="ok\n")
+
+                async def upload_file(self, src: Path, dst: str) -> None:
+                    self.uploaded.append((str(src), dst))
+
+                async def download_file(self, src: str, dst: Path) -> None:
+                    if src.endswith("agy_transcript.jsonl"):
+                        lines = [
+                            json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run"}, {"name": "read"}]}),
+                            json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": []}),
+                        ]
+                        dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(harbor_agents, "AGY_CACHE_DIR", cache / "agy"),
+                mock.patch.object(harbor_agents, "UV_CACHE_DIR", cache / "uv"),
+                mock.patch.object(harbor_agents, "WHEELS_CACHE_DIR", cache / "wheels"),
+                mock.patch.dict("os.environ", {"BTR_HARBOR_OAUTH_TOKEN": str(oauth)}),
+            ):
+                btr_agent = harbor_agents.BtrLinuxAgyAgent(logs_dir=root / "btr_logs", model_name="gemini-4-neon-low")
+                btr_env = _FakeEnv("btr")
+                btr_ctx = harbor_agents.AgentContext()
+                asyncio.run(btr_agent.setup(btr_env))
+                asyncio.run(btr_agent.run("Solve task", btr_env, btr_ctx))
+                self.assertEqual(btr_ctx.n_input_tokens, 5000)
+                self.assertEqual(btr_ctx.n_cache_tokens, 2500)
+                self.assertEqual(btr_ctx.n_output_tokens, 300)
+                self.assertEqual(btr_ctx.metadata["turns"], 4)
+                self.assertEqual(btr_ctx.metadata["tool_calls"], 6)
+                self.assertEqual(btr_ctx.metadata["transcript_edits"], 1)
+
+                agy_agent = harbor_agents.AgyNativeLinuxAgent(logs_dir=root / "agy_logs", model_name="gemini-4-neon-low")
+                agy_env = _FakeEnv("agy")
+                agy_ctx = harbor_agents.AgentContext()
+                asyncio.run(agy_agent.setup(agy_env))
+                asyncio.run(agy_agent.run("Solve task", agy_env, agy_ctx))
+                self.assertEqual(agy_ctx.n_input_tokens, 12000)  # 4000 uncached + 8000 cached
+                self.assertEqual(agy_ctx.n_cache_tokens, 8000)
+                self.assertEqual(agy_ctx.n_output_tokens, 350)
+                self.assertEqual(agy_ctx.metadata["turns"], 2)
+                self.assertEqual(agy_ctx.metadata["tool_calls"], 2)
+
+    def test_export_harbor_job_reads_trial_results_and_btr_sqlite(self) -> None:
+        import sqlite3
+
+        from benchmarks.export_harbor import export_harbor_job
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_dir = root / "tb2-sample-job"
+
+            # Trial 1: btr with memory.db and btr_summary.json
+            t1 = job_dir / "fix-vuln__abc1"
+            (t1 / "agent").mkdir(parents=True)
+            (t1 / "result.json").write_text(
+                json.dumps(
+                    {
+                        "task_name": "fix-vuln",
+                        "trial_name": "fix-vuln__abc1",
+                        "agent_info": {"name": "btr-linux-agy", "model_info": {"name": "gemini-4-neon-low"}},
+                        "agent_result": {
+                            "n_input_tokens": 10000,
+                            "n_cache_tokens": 6000,
+                            "n_output_tokens": 500,
+                            "metadata": {
+                                "harness": "btr",
+                                "model": "gemini-4-neon-low",
+                                "status": "done",
+                                "wall_s": 25.0,
+                                "turns": 5,
+                                "tool_calls": 7,
+                                "thinking_tokens": 200,
+                                "transcript_edits": 1,
+                            },
+                        },
+                        "verifier_result": {"rewards": {"reward": 1.0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (t1 / "agent" / "btr_summary.json").write_text(
+                json.dumps({"envelope": {"usage": {"last_context_tokens": 4200}}}),
+                encoding="utf-8",
+            )
+            conn = sqlite3.connect(t1 / "agent" / "memory.db")
+            conn.execute("CREATE TABLE events (source TEXT, event_type TEXT, payload_json TEXT)")
+            conn.execute(
+                "INSERT INTO events VALUES (?, ?, ?)",
+                ("btr", "tool_result", json.dumps({"command": "ctx prune --summary s", "duration_s": 1.2, "exit_code": 0})),
+            )
+            conn.execute(
+                "INSERT INTO events VALUES (?, ?, ?)",
+                ("btr", "tool_result", json.dumps({"command": "mem query 'SELECT 1'", "duration_s": 0.8, "exit_code": 1, "killed": True})),
+            )
+            conn.commit()
+            conn.close()
+
+            # Trial 2: agy-native
+            t2 = job_dir / "fix-vuln__def2"
+            t2.mkdir(parents=True)
+            (t2 / "result.json").write_text(
+                json.dumps(
+                    {
+                        "task_name": "fix-vuln",
+                        "trial_name": "fix-vuln__def2",
+                        "agent_info": {"name": "agy-native-linux", "model_info": {"name": "gemini-4-neon-low"}},
+                        "agent_result": {
+                            "n_input_tokens": 18000,
+                            "n_cache_tokens": 12000,
+                            "n_output_tokens": 700,
+                            "metadata": {
+                                "harness": "agy-native",
+                                "model": "gemini-4-neon-low",
+                                "status": "done",
+                                "wall_s": 30.0,
+                                "turns": 8,
+                                "tool_calls": 11,
+                                "thinking_tokens": 300,
+                            },
+                        },
+                        "verifier_result": {"rewards": {"reward": 0.0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out_jsonl = root / "out" / "exported.jsonl"
+            recs = export_harbor_job(job_dir, suite="terminal-bench@2.0", out_jsonl=out_jsonl)
+            self.assertEqual(len(recs), 2)
+            lines = [json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+
+            by_h = {r["harness"]: r for r in lines}
+            self.assertTrue(by_h["btr"]["passed"])
+            self.assertEqual(by_h["btr"]["uncached_input_tokens"], 4000)
+            self.assertEqual(by_h["btr"]["cache_hit_rate"], 0.6)
+            self.assertEqual(by_h["btr"]["last_context_tokens"], 4200)
+            self.assertEqual(by_h["btr"]["shell_exec_s"], 2.0)
+            self.assertEqual(by_h["btr"]["llm_wait_s"], 23.0)
+            self.assertEqual(by_h["btr"]["mem_invocations"], 1)
+            self.assertEqual(by_h["btr"]["ctx_invocations"], 1)
+            self.assertEqual(by_h["btr"]["shell_timeouts"], 1)
+            self.assertEqual(by_h["btr"]["shell_nonzero_exits"], 1)
+
+            self.assertFalse(by_h["agy-native"]["passed"])
+            self.assertEqual(by_h["agy-native"]["uncached_input_tokens"], 6000)
+            self.assertIsNone(by_h["agy-native"]["shell_exec_s"])
+
 
 if __name__ == "__main__":
     unittest.main()

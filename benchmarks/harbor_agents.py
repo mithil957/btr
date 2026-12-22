@@ -25,11 +25,47 @@ from pathlib import Path
 from typing import Any
 
 import certifi
-from harbor.agents.base import BaseAgent
-from harbor.environments.base import BaseEnvironment
-from harbor.models.agent.context import AgentContext
+
+try:
+    from harbor.agents.base import BaseAgent
+    from harbor.environments.base import BaseEnvironment
+    from harbor.models.agent.context import AgentContext
+except ImportError:  # pragma: no cover (allows offline unit tests without Harbor installed in dev venv)
+    class BaseAgent:  # type: ignore[no-redef]
+        def __init__(self, logs_dir: Path, model_name: str | None = None, **_: Any) -> None:
+            self.logs_dir = Path(logs_dir)
+            self.model_name = model_name
+
+    BaseEnvironment = Any  # type: ignore[misc, assignment]
+
+    class AgentContext:  # type: ignore[no-redef]
+        def __init__(self) -> None:
+            self.n_input_tokens: int | None = None
+            self.n_cache_tokens: int | None = None
+            self.n_output_tokens: int | None = None
+            self.metadata: dict[str, Any] = {}
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _resolve_btr_version() -> str:
+    try:
+        from btr import __version__
+
+        return str(__version__)
+    except ImportError:
+        init_py = REPO_ROOT / "src" / "btr" / "__init__.py"
+        if init_py.is_file():
+            for line in init_py.read_text(encoding="utf-8").splitlines():
+                if line.startswith("__version__"):
+                    parts = line.split("=", 1)
+                    if len(parts) == 2:
+                        return parts[1].strip().strip("\"'")
+        return "0.3.0"
+
+
+BTR_VERSION = _resolve_btr_version()
 CACHE_DIR = REPO_ROOT / "benchmarks" / ".cache"
 AGY_CACHE_DIR = CACHE_DIR / "agy"
 UV_CACHE_DIR = CACHE_DIR / "uv"
@@ -38,13 +74,15 @@ DEFAULT_OAUTH_TOKEN = Path.home() / ".gemini" / "antigravity-cli" / "antigravity
 CONTAINER_BENCH_DIR = "/tmp/btr-bench"
 
 
-def _detect_platform_key(uname_m: str) -> str:
+def _detect_platform_key(uname_m: str, *, is_musl: bool = False) -> str:
     m = uname_m.strip().lower()
     if m in ("aarch64", "arm64"):
-        return "linux_arm64"
-    if m in ("x86_64", "amd64"):
-        return "linux_amd64"
-    raise RuntimeError(f"Unsupported container architecture for cached Linux agy/uv: {uname_m!r}")
+        base = "linux_arm64"
+    elif m in ("x86_64", "amd64"):
+        base = "linux_amd64"
+    else:
+        raise RuntimeError(f"Unsupported container architecture for cached Linux agy/uv: {uname_m!r}")
+    return f"{base}_musl" if is_musl else base
 
 
 def _resolve_oauth_token_path() -> Path:
@@ -102,7 +140,11 @@ class _BaseCachedLinuxAgyAgent(BaseAgent):
         res = await environment.exec("uname -m", timeout_sec=30)
         if res.return_code != 0:
             raise RuntimeError(f"Failed to detect container arch: {res.stdout} {res.stderr}")
-        plat = _detect_platform_key(res.stdout or "")
+        libc_probe = await environment.exec("ldd --version 2>&1 || true", timeout_sec=15)
+        is_musl = "musl" in (libc_probe.stdout or "").lower()
+        base_plat = _detect_platform_key(res.stdout or "", is_musl=False)
+        musl_plat = _detect_platform_key(res.stdout or "", is_musl=True)
+        plat = musl_plat if (is_musl and (AGY_CACHE_DIR / musl_plat / "agy").is_file()) else base_plat
 
         agy_bin = AGY_CACHE_DIR / plat / "agy"
         if not agy_bin.is_file():
@@ -131,7 +173,7 @@ class _BaseCachedLinuxAgyAgent(BaseAgent):
         )
         if fix.return_code != 0:
             raise RuntimeError(f"Linux agy setup failed: {fix.stdout} {fix.stderr}")
-        return plat
+        return base_plat
 
     async def _upload_instruction(self, environment: BaseEnvironment, instruction: str) -> str:
         target = f"{CONTAINER_BENCH_DIR}/instruction.txt"
@@ -153,7 +195,7 @@ class BtrLinuxAgyAgent(_BaseCachedLinuxAgyAgent):
         return "btr-linux-agy"
 
     def version(self) -> str | None:
-        return "0.2.0"
+        return BTR_VERSION
 
     async def setup(self, environment: BaseEnvironment) -> None:
         plat = await self._setup_linux_agy(environment)

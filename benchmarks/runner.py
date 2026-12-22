@@ -721,10 +721,42 @@ def _run_btr_cli_trial(
     )
 
 
-def _load_agy_conversation_steps(conv_id: str) -> list[dict[str, Any]]:
+def prepare_isolated_agy_home(
+    dest_home: Path,
+    *,
+    oauth_token_path: Path | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Create a clean isolated `HOME` with only the OAuth token so host `agy` baselines load zero user MCPs/skills."""
+    isolated = dest_home.expanduser().resolve()
+    cli_dir = isolated / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    src_token = (
+        oauth_token_path
+        if oauth_token_path is not None
+        else Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    )
+    if src_token.is_file():
+        dst_token = cli_dir / "antigravity-oauth-token"
+        shutil.copy2(src_token, dst_token)
+        with contextlib.suppress(OSError):
+            dst_token.chmod(0o600)
+
+    env = {
+        k: v
+        for k, v in (os.environ if base_env is None else base_env).items()
+        if not k.upper().startswith("ANTIGRAVITY_")
+    }
+    env["HOME"] = str(isolated)
+    env["ANTIGRAVITY_CLI_HOME"] = str(cli_dir)
+    return env
+
+
+def _load_agy_conversation_steps(conv_id: str, *, agy_cli_home: Path | None = None) -> list[dict[str, Any]]:
     if not conv_id:
         return []
-    logs = Path.home() / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
+    cli_home = agy_cli_home if agy_cli_home is not None else (Path.home() / ".gemini" / "antigravity-cli")
+    logs = cli_home / "brain" / conv_id / ".system_generated" / "logs"
     for fname in ("transcript_full.jsonl", "transcript.jsonl"):
         p = logs / fname
         if not p.is_file():
@@ -753,13 +785,21 @@ def _run_native_agy_trial(
     traj_dir: Path,
     cleanup_sessions: bool = True,
 ) -> TrialRecord:
-    """Run native `agy` headlessly on the exact same task sandbox for head-to-head comparison."""
+    """Run native `agy` headlessly in an isolated HOME (--no-server, zero user MCPs/skills)."""
     work_dir, home_dir, extra_bins = _prepare_sandbox(task, sandbox_root)
+    isolated_home = sandbox_root / "agy_isolated_home"
+    env = prepare_isolated_agy_home(isolated_home)
+    env["BTR_HOME"] = str(home_dir)
+    env["BTR_PYTHON"] = sys.executable
+    path_parts = [str(p) for p in extra_bins] + [str(home_dir / "bin"), env.get("PATH", "")]
+    env["PATH"] = os.pathsep.join(p for p in path_parts if p)
+
     agy_bin = shutil.which("agy") or "agy"
     cmd = [
         agy_bin,
         "-p",
         task.instruction,
+        "--no-server",
         "--output-format",
         "json",
         "--dangerously-skip-permissions",
@@ -769,12 +809,6 @@ def _run_native_agy_trial(
     ]
     if model:
         cmd.extend(["--model", model])
-
-    env = dict(os.environ)
-    env["BTR_HOME"] = str(home_dir)
-    env["BTR_PYTHON"] = sys.executable
-    path_parts = [str(p) for p in extra_bins] + [str(home_dir / "bin"), env.get("PATH", "")]
-    env["PATH"] = os.pathsep.join(p for p in path_parts if p)
 
     t0 = time.monotonic()
     status = "error"
@@ -813,7 +847,7 @@ def _run_native_agy_trial(
         err_msg = f"native agy timed out after {task.timeout_s}s"
     wall = time.monotonic() - t0
 
-    steps = _load_agy_conversation_steps(conv_id)
+    steps = _load_agy_conversation_steps(conv_id, agy_cli_home=Path(env["ANTIGRAVITY_CLI_HOME"]))
     usage, _, resolved_model = extract_usage_from_steps(steps)
     # Fallback to agy JSON top-level usage stats if transcript steps weren't flushed yet.
     if usage.input_tokens == 0 and isinstance(raw_json.get("usage"), dict):
@@ -854,6 +888,7 @@ def _run_native_agy_trial(
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 [agy_bin, "conversations", "delete", conv_id],
+                env=env,
                 capture_output=True,
                 timeout=15,
             )

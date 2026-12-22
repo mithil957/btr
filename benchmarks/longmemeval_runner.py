@@ -34,6 +34,8 @@ from btr.session import SessionStore
 from btr.toolbox import ensure_builtin_shims
 from btr.types import EventType
 
+from .runner import prepare_isolated_agy_home
+
 DEFAULT_DATASET = Path(__file__).resolve().parent / ".cache" / "datasets" / "longmemeval" / "longmemeval_s_cleaned.json"
 DEFAULT_OUT = Path(__file__).resolve().parent / ".cache" / "jobs" / "longmemeval_results.jsonl"
 _DATE_RE = re.compile(r"^(\d{4})/(\d{2})/(\d{2})\s+\([^)]+\)\s+(\d{2}):(\d{2})$")
@@ -245,10 +247,11 @@ async def _run_btr_question(item: dict[str, Any], *, model: str, timeout_s: int 
         )
 
 
-def _load_agy_steps(conv_id: str) -> list[dict[str, Any]]:
+def _load_agy_steps(conv_id: str, *, agy_cli_home: Path | None = None) -> list[dict[str, Any]]:
     if not conv_id:
         return []
-    logs = Path.home() / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs"
+    cli_home = agy_cli_home if agy_cli_home is not None else (Path.home() / ".gemini" / "antigravity-cli")
+    logs = cli_home / "brain" / conv_id / ".system_generated" / "logs"
     for fname in ("transcript_full.jsonl", "transcript.jsonl"):
         p = logs / fname
         if not p.is_file():
@@ -268,8 +271,12 @@ def _load_agy_steps(conv_id: str) -> list[dict[str, Any]]:
 
 def _run_agy_question(item: dict[str, Any], *, model: str, timeout_s: int = 180) -> LmeTrialRecord:
     with tempfile.TemporaryDirectory(prefix="lme_agy_") as td:
-        work_dir = Path(td) / "work"
+        root = Path(td)
+        work_dir = root / "work"
         work_dir.mkdir()
+        isolated_home = root / "agy_isolated_home"
+        env = prepare_isolated_agy_home(isolated_home)
+        agy_cli_home = Path(env["ANTIGRAVITY_CLI_HOME"])
         n_events = _seed_agy_history_dir(work_dir, item)
 
         prompt = (
@@ -287,6 +294,7 @@ def _run_agy_question(item: dict[str, Any], *, model: str, timeout_s: int = 180)
             agy_bin,
             "-p",
             prompt,
+            "--no-server",
             "--model",
             model,
             "--output-format",
@@ -303,7 +311,7 @@ def _run_agy_question(item: dict[str, Any], *, model: str, timeout_s: int = 180)
         raw_json: dict[str, Any] = {}
         conv_id = ""
         try:
-            proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, timeout=timeout_s + 15)
+            proc = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True, timeout=timeout_s + 15)
             out = proc.stdout.strip()
             if out:
                 for ln in reversed(out.splitlines()):
@@ -327,7 +335,7 @@ def _run_agy_question(item: dict[str, Any], *, model: str, timeout_s: int = 180)
             err = f"exceeded {timeout_s}s"
         wall_s = round(time.monotonic() - t0, 2)
 
-        steps = _load_agy_steps(conv_id)
+        steps = _load_agy_steps(conv_id, agy_cli_home=agy_cli_home)
         usage, _, _ = extract_usage_from_steps(steps)
         if usage.input_tokens == 0 and isinstance(raw_json.get("usage"), dict):
             u = raw_json["usage"]
@@ -353,7 +361,7 @@ def _run_agy_question(item: dict[str, Any], *, model: str, timeout_s: int = 180)
 
         if conv_id:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run([agy_bin, "conversations", "delete", conv_id], capture_output=True, timeout=15)
+                subprocess.run([agy_bin, "conversations", "delete", conv_id], env=env, capture_output=True, timeout=15)
 
         return LmeTrialRecord(
             question_id=str(item["question_id"]),
