@@ -40,8 +40,18 @@ class ProviderRequestError(ProviderError):
     """Request/payload/context-limit error (400, rejected transcript); eligible for edit rollback."""
 
 
-_TRANSIENT_STATUS_RE = re.compile(r"\b(?:429|500|502|503|504|529)\b")
-_REQUEST_STATUS_RE = re.compile(r"\b(?:400|413|422)\b")
+_TRANSIENT_STATUS_RE = re.compile(
+    r"(?:^|\bhttp(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s]*code)?[\s:=]+|\berror[\s:=]+)"
+    r"(?:429|500|502|503|504|529)\b"
+    r"|\b(?:429|500|502|503|504|529)\s+"
+    r"(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b"
+)
+_REQUEST_STATUS_RE = re.compile(
+    r"(?:^|\bhttp(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s]*code)?[\s:=]+|\berror[\s:=]+)"
+    r"(?:400|413|422)\b"
+    r"|\b(?:400|413|422)\s+"
+    r"(?:bad request|payload too large|request entity too large|unprocessable|invalid)\b"
+)
 
 _TRANSIENT_HINTS: tuple[str, ...] = (
     "rate limit",
@@ -94,10 +104,14 @@ def classify_provider_error(
     if timed_out or stream_eof:
         return ProviderTransientError(detail)
     low = detail.lower()
-    if _REQUEST_STATUS_RE.search(low) or any(h in low for h in _REQUEST_HINTS):
+    has_transient_status = _TRANSIENT_STATUS_RE.search(low) is not None
+    has_request_status = _REQUEST_STATUS_RE.search(low) is not None
+    if has_request_status and not has_transient_status:
         return ProviderRequestError(detail)
-    if _TRANSIENT_STATUS_RE.search(low) or any(h in low for h in _TRANSIENT_HINTS):
+    if has_transient_status or any(h in low for h in _TRANSIENT_HINTS):
         return ProviderTransientError(detail)
+    if any(h in low for h in _REQUEST_HINTS):
+        return ProviderRequestError(detail)
     return ProviderRequestError(detail)
 
 

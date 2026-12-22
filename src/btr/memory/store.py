@@ -6,7 +6,6 @@ import datetime as _dt
 import json
 import re
 import sqlite3
-import sys
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,58 +147,12 @@ class ImportCheckpoint:
     updated_at: str = ""
 
 
-def _needs_v2_rebuild(db_path: Path) -> bool:
-    """Return True if *db_path* exists with non-zero bytes and is NOT schema v2."""
-    if not db_path.is_file():
-        return False
-    try:
-        if db_path.stat().st_size == 0:
-            return False
-    except OSError:
-        return False
-
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-        tables = {
-            str(r[0])
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-        }
-        if not tables:
-            return False
-        if "schema_meta" not in tables:
-            return True
-        row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
-        return row is None or str(row[0]) != SCHEMA_VERSION
-    except sqlite3.DatabaseError:
-        return True
-    finally:
-        if conn is not None:
-            with contextlib.suppress(sqlite3.Error):
-                conn.close()
-
-
-def _unlink_db_and_sidecars(db_path: Path) -> None:
-    """Remove a legacy SQLite database along with its `-wal` and `-shm` sidecar files."""
-    for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-        with contextlib.suppress(OSError):
-            p.unlink(missing_ok=True)
-
-
 class MemoryStore:
     """Read-write SQLite store backing `~/.btr/memory.db` (schema v2)."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path).expanduser().resolve() if db_path else memory_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if _needs_v2_rebuild(self.db_path):
-            _unlink_db_and_sidecars(self.db_path)
-            print(
-                f"btr: rebuilt v1 memory database at {self.db_path} for schema v{SCHEMA_VERSION}; "
-                "run `btr import all` to backfill external transcripts.",
-                file=sys.stderr,
-            )
 
         self.conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         self.conn.row_factory = sqlite3.Row

@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import contextlib
 import json
+import sqlite3
 import sys
 import time
 from collections.abc import Callable
@@ -16,7 +17,7 @@ from . import __version__, session_ops
 from .config import ensure_home, load_config, memory_db_path
 from .events import HarnessEvent, RunFinishedEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
-from .memory import MemoryStore
+from .memory import MemoryReader, MemoryStore
 from .memory import main as mem_main
 from .registry import ProviderFactory, create_provider, create_shell, registered_providers, registered_shells
 from .render import (
@@ -200,18 +201,26 @@ def _cmd_sessions(argv: list[str], *, default_home: str | None = None) -> int:
     p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
     args = p.parse_args(argv)
 
-    home = ensure_home(args.home)
+    try:
+        home = ensure_home(args.home)
+    except OSError as exc:
+        print(f"btr: invalid home directory: {exc}", file=sys.stderr)
+        return 1
     db_path = memory_db_path(home)
     if not db_path.is_file():
         print("(no sessions yet)")
         return 0
-    with MemoryStore(db_path) as store:
-        rows = store.list_sessions(source=None if args.all_sources else "btr", limit=max(1, args.limit))
+    try:
+        with MemoryReader(db_path) as reader:
+            rows = reader.list_sessions(source=None if args.all_sources else "btr", limit=max(1, args.limit))
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        print(f"btr: failed to read sessions from {db_path}: {exc}", file=sys.stderr)
+        return 1
     if not rows:
         print("(no sessions yet)")
         return 0
     for r in rows:
-        title = (r["title"] or "(untitled)")[:70]
+        title = sanitize_terminal_text(str(r["title"] or "(untitled)"))[:70]
         print(f"{r['session_id']}  [{r['source']}]  {r['updated_at']}  {title}")
     return 0
 
@@ -327,22 +336,27 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                         )
                         continue
                     case "/context":
-                        parent_line = f"parent:     {runtime.parent_id}\n" if runtime.parent_id else ""
+                        safe_parent = sanitize_terminal_text(runtime.parent_id)
+                        parent_line = f"parent:     {safe_parent}\n" if safe_parent else ""
+                        safe_title = sanitize_terminal_text(runtime.title)
+                        safe_model = sanitize_terminal_text(runtime.model)
+                        safe_transcript = sanitize_terminal_text(str(runtime.transcript_path))
+                        safe_db = sanitize_terminal_text(str(runtime.db_path))
                         items_count = len(runtime.session.transcript.items) if runtime.session is not None else 0
                         meter = (
-                            runtime.session.status_line()
+                            sanitize_terminal_text(runtime.session.status_line())
                             if runtime.session is not None
                             else "[btr] (not started yet)"
                         )
                         print(
                             f"session:    {runtime.session_id}\n"
-                            f"title:      {runtime.title or '(untitled)'}\n"
+                            f"title:      {safe_title or '(untitled)'}\n"
                             f"{parent_line}"
                             f"backend:    {runtime.provider.name} ({runtime.shell.shell_name})\n"
-                            f"model:      {runtime.model or f'({runtime.provider.name} default)'}\n"
+                            f"model:      {safe_model or f'({runtime.provider.name} default)'}\n"
                             f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
-                            f"transcript: {runtime.transcript_path}\n"
-                            f"memory_db:  {runtime.db_path}\n"
+                            f"transcript: {safe_transcript}\n"
+                            f"memory_db:  {safe_db}\n"
                             f"items:      {items_count}\n"
                             f"meter:      {meter}",
                             file=sys.stderr,
@@ -429,7 +443,7 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                         )
                         if rw.rewound_prompt:
                             print("Rewound prompt (copy/edit to re-send):", file=sys.stderr)
-                            print(f"  {rw.rewound_prompt}", file=sys.stderr)
+                            print(f"  {sanitize_terminal_text(rw.rewound_prompt)}", file=sys.stderr)
                         continue
                     case "/resume":
                         target_id: str | None = None
@@ -533,10 +547,11 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                     continue
 
                 if finished.status == "error":
+                    safe_err = sanitize_terminal_text(finished.response)
                     msg = (
-                        f"{RED}[btr] error: {finished.response}{RESET}"
+                        f"{RED}[btr] error: {safe_err}{RESET}"
                         if err_color
-                        else f"[btr] error: {finished.response}"
+                        else f"[btr] error: {safe_err}"
                     )
                     print(msg, file=sys.stderr)
                 else:
@@ -580,8 +595,20 @@ def _build_root_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-turns", type=int, default=None, help="Max loop turns for this run")
     p.add_argument("--home", default=None, help="Override $BTR_HOME (default: ~/.btr)")
     p.add_argument("--json", action="store_true", help="In -p mode, emit a JSON result envelope on stdout")
-    p.add_argument("--no-thinking", action="store_true", help="Hide reasoning summaries on stderr")
-    p.add_argument("--no-cleanup", action="store_true", help="Keep ephemeral btr-bare backend sessions on exit")
+    p.add_argument(
+        "--thinking",
+        dest="show_thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Show or hide reasoning summaries on stderr (overrides config)",
+    )
+    p.add_argument(
+        "--cleanup",
+        dest="cleanup_sessions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Clean up or keep ephemeral btr-bare backend sessions on exit (overrides config)",
+    )
     p.add_argument("--quiet", action="store_true", help="Suppress progress diagnostics on stderr")
     p.add_argument("--version", action="version", version=f"btr {__version__}")
     return p
@@ -591,7 +618,7 @@ _SUBCOMMANDS = frozenset({"mem", "toolbox", "import", "sessions"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
-    """Detect a subcommand even when global `--home` precedes it (e.g. `btr --home /tmp/x toolbox list`)."""
+    """Detect a subcommand even when global `--home` or `--quiet` precedes it."""
     home_override: str | None = None
     i = 0
     n = len(argv)
@@ -607,6 +634,9 @@ def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str]
             continue
         if tok.startswith("--home="):
             home_override = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--quiet":
             i += 1
             continue
         if tok.startswith("-"):
@@ -634,10 +664,10 @@ def _cli_config_overrides(args: argparse.Namespace, *, workdir: Path, include_wo
         overrides["reasoning_effort"] = args.reasoning_effort
     if args.max_turns is not None:
         overrides["max_turns"] = args.max_turns
-    if args.no_cleanup:
-        overrides["cleanup_sessions"] = False
-    if args.no_thinking:
-        overrides["show_thinking"] = False
+    if args.cleanup_sessions is not None:
+        overrides["cleanup_sessions"] = args.cleanup_sessions
+    if args.show_thinking is not None:
+        overrides["show_thinking"] = args.show_thinking
     return overrides
 
 
@@ -664,12 +694,23 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt_text: str | None = None
     if args.prompt is not None:
-        prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
+        if args.prompt == "-":
+            try:
+                prompt_text = sys.stdin.read()
+            except UnicodeDecodeError as exc:
+                print(f"btr: failed to decode prompt from stdin as UTF-8: {exc}", file=sys.stderr)
+                return 1
+        else:
+            prompt_text = args.prompt
         if not prompt_text.strip():
             print("btr: prompt cannot be empty.", file=sys.stderr)
             return 1
 
-    home = ensure_home(args.home)
+    try:
+        home = ensure_home(args.home)
+    except OSError as exc:
+        print(f"btr: invalid home directory: {exc}", file=sys.stderr)
+        return 1
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd().resolve()
     store = SessionStore(home)
 
@@ -765,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(envelope, indent=2, ensure_ascii=False))
         else:
             if finished.status == "error":
-                print(f"btr: {finished.response}", file=sys.stderr)
+                print(f"btr: {sanitize_terminal_text(finished.response)}", file=sys.stderr)
             else:
                 print(render_markdown(finished.response, color=supports_color(sys.stdout)))
         return 0 if finished.status == "done" else 1

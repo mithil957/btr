@@ -35,11 +35,11 @@ MAGENTA = "\x1b[35m"
 CYAN = "\x1b[36m"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
 _ESC_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_CTRL_KEEP_WS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_KEEP_WS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
@@ -417,7 +417,7 @@ def make_event_renderer(
             case ThoughtEvent(text=raw_thought):
                 if get_show_thinking is not None and not get_show_thinking():
                     return
-                thought = raw_thought.strip()
+                thought = sanitize_markdown_text(raw_thought).strip()
                 if not thought:
                     return
                 _emit(_style("  ╭─ thought", DIM, color=use_color))
@@ -425,9 +425,11 @@ def make_event_renderer(
                     _emit(_style("  │ ", DIM, color=use_color) + _style(tl, DIM, ITALIC, color=use_color))
                 _emit(_style("  ╰─", DIM, color=use_color))
             case ProgressEvent(text=raw_text):
-                text = raw_text.strip()
+                text = sanitize_markdown_text(raw_text).strip()
                 if text:
-                    _emit(_style("  ▸ ", DIM, color=use_color) + _style(text, DIM, color=use_color))
+                    for idx, pl in enumerate(text.splitlines()):
+                        prefix = "  ▸ " if idx == 0 else "    "
+                        _emit(_style(prefix, DIM, color=use_color) + _style(pl, DIM, color=use_color))
             case ToolStartEvent(call=call):
                 label = sanitize_terminal_text(call.description or call.command or "shell")
                 _emit("  " + _style("$ ", CYAN, BOLD, color=use_color) + _style(label, CYAN, color=use_color))
@@ -456,11 +458,13 @@ def make_event_renderer(
                     )
                 )
             case TranscriptEditErrorEvent(error=err):
-                _emit("  " + _style(f"! transcript.json edit error: {err}", YELLOW, color=use_color))
+                safe_err = sanitize_terminal_text(err)
+                _emit("  " + _style(f"! transcript.json edit error: {safe_err}", YELLOW, color=use_color))
             case TranscriptRollbackEvent(error=err):
-                _emit("  " + _style(f"! rolled back transcript.json: {err}", RED, color=use_color))
+                safe_err = sanitize_terminal_text(err)
+                _emit("  " + _style(f"! rolled back transcript.json: {safe_err}", RED, color=use_color))
             case TurnDoneEvent(meter=raw_meter):
-                meter = raw_meter.strip()
+                meter = sanitize_terminal_text(raw_meter).strip()
                 if meter:
                     _emit(_style(f"  {meter}", DIM, color=use_color))
             case RunFinishedEvent():

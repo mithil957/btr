@@ -205,12 +205,26 @@ class TestBenchmarksAndDockerShell(unittest.TestCase):
                 guest_tool_path="/btr_home/bin",
                 pgid_file="/tmp/.btr_pgid_test",
             )
-            self.assertIn("PYTHONPATH=/btr_src", exec_cmd)
+            # Container PYTHONPATH is preserved/appended inside the launcher rather than overwritten via `-e`.
+            self.assertNotIn("PYTHONPATH=/btr_src", exec_cmd)
+            self.assertIn("pp_parts.append('/btr_src')", exec_cmd[-3])
             self.assertIn("BTR_PYTHON=python3", exec_cmd)
             self.assertIn("BTR_SESSION_ID=s1", exec_cmd)
             self.assertIn("BTR_TRANSCRIPT=/btr_home/sessions/s1/transcript.json", exec_cmd)
             self.assertIn("start_new_session=True", exec_cmd[-3])
             self.assertEqual(exec_cmd[-2:], ["/tmp/.btr_pgid_test", "echo 'hi $USER'"])
+
+            # Verify cancel() triggers guest PGID kill when an exec is active.
+            dsh._container_id = "cid-cancel"
+            dsh._active_pgid_file = "/tmp/.btr_pgid_cancel"
+            with mock.patch("btr.docker_shell.subprocess.Popen") as m_popen:
+                dsh.cancel()
+                m_popen.assert_called_once()
+                kill_argv = m_popen.call_args.args[0]
+                self.assertEqual(kill_argv[:3], ["definitely-missing-docker-bin-xyz", "exec", "cid-cancel"])
+                self.assertEqual(kill_argv[-1], "/tmp/.btr_pgid_cancel")
+            dsh._container_id = None
+            dsh._active_pgid_file = None
 
             attached = DockerShellExecutor.attach("cid-ext", host_workdir=work, host_home=home)
             self.assertEqual(attached.container_id, "cid-ext")

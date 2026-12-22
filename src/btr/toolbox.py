@@ -142,6 +142,56 @@ def default_tool_roots(home: Path | None = None) -> list[Path]:
     return roots
 
 
+def _unquote_scalar(raw: str) -> str:
+    """Strip a single matching pair of outer quotes while preserving internal quotes."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+def _split_inline_list(inner: str) -> list[str]:
+    """Split a YAML-style `[a, "b, c", 'd']` list respecting single and double quotes."""
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                buf.append(ch)
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            tok = _unquote_scalar("".join(buf))
+            if tok:
+                items.append(tok)
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tok = _unquote_scalar("".join(buf))
+    if tok:
+        items.append(tok)
+    return items
+
+
 def parse_tool_md_text(text: str) -> tuple[dict[str, Any], str]:
     """Parse minimal YAML-style frontmatter and markdown body from TOOL.md text without external deps."""
     normalized = text.replace("\r\n", "\n")
@@ -157,7 +207,7 @@ def parse_tool_md_text(text: str) -> tuple[dict[str, Any], str]:
         if not line or line.startswith("#"):
             continue
         if line.startswith("- ") and current_list_key:
-            meta.setdefault(current_list_key, []).append(line[2:].strip().strip("\"'"))
+            meta.setdefault(current_list_key, []).append(_unquote_scalar(line[2:]))
             continue
         current_list_key = None
         if ":" not in line:
@@ -169,9 +219,9 @@ def parse_tool_md_text(text: str) -> tuple[dict[str, Any], str]:
             current_list_key = key
         elif val.startswith("[") and val.endswith("]"):
             inner = val[1:-1].strip()
-            meta[key] = [item.strip().strip("\"'") for item in inner.split(",") if item.strip()] if inner else []
+            meta[key] = _split_inline_list(inner) if inner else []
         else:
-            meta[key] = val.strip("\"'")
+            meta[key] = _unquote_scalar(val)
     return meta, body
 
 
@@ -238,9 +288,23 @@ def _inspect_executable(tool_dir: Path, name: str) -> tuple[Path | None, str]:
     return None, ""
 
 
-def _discover_builtin_tools(home: Path | None = None) -> dict[str, ToolEntry]:
-    """Load packaged built-in TOOL.md docs via importlib.resources and materialize `~/.btr/bin/` shims."""
-    shims = ensure_builtin_shims(home=home)
+def _builtin_shim_path(home: Path | None, name: str) -> Path:
+    bin_dir = btr_home(home) / "bin"
+    return (bin_dir / (f"{name}.cmd" if os.name == "nt" else name)).resolve()
+
+
+def _discover_builtin_tools(
+    home: Path | None = None,
+    *,
+    ensure_shims: bool = True,
+) -> dict[str, ToolEntry]:
+    """Load packaged built-in TOOL.md docs via importlib.resources (optionally writing `~/.btr/bin/` shims)."""
+    shims: dict[str, Path] = {}
+    if ensure_shims:
+        try:
+            shims = ensure_builtin_shims(home=home)
+        except OSError:
+            shims = {}
     builtin_root = importlib.resources.files("btr").joinpath("builtin_tools")
     entries: dict[str, ToolEntry] = {}
     for name, _module in BUILTIN_TOOLS:
@@ -251,25 +315,31 @@ def _discover_builtin_tools(home: Path | None = None) -> dict[str, ToolEntry]:
         except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError) as exc:
             print(f"toolbox: warning: failed to load built-in tool {name!r}: {exc}", file=sys.stderr)
             continue
-        shim = shims[name]
+        shim = shims.get(name) or _builtin_shim_path(home, name)
+        exe_str = str(shim) if shim.is_file() else ""
         entries[name] = ToolEntry(
             name=name,
             description=_extract_description(meta, body),
             tags=_extract_tags(meta),
             tool_dir=str(shim.parent),
             doc_path=str(doc_res),
-            executable=str(shim),
+            executable=exe_str,
             body=body,
             note="",
         )
     return entries
 
 
-def discover_tools(roots: list[Path] | None = None, home: Path | None = None) -> list[ToolEntry]:
+def discover_tools(
+    roots: list[Path] | None = None,
+    home: Path | None = None,
+    *,
+    ensure_shims: bool = False,
+) -> list[ToolEntry]:
     """Discover built-in packaged tools plus `<root>/<name>/TOOL.md` entries across configured tool roots."""
     by_name: dict[str, ToolEntry] = {}
     if roots is None:
-        by_name.update(_discover_builtin_tools(home=home))
+        by_name.update(_discover_builtin_tools(home=home, ensure_shims=ensure_shims))
         scan_roots = default_tool_roots(home)
     else:
         scan_roots = roots
@@ -317,7 +387,7 @@ def tool_bin_dirs(roots: list[Path] | None = None, home: Path | None = None) -> 
     dirs: list[Path] = []
     seen: set[Path] = set()
     include_builtin_bin = False
-    for tool in discover_tools(roots=roots, home=home):
+    for tool in discover_tools(roots=roots, home=home, ensure_shims=(roots is None)):
         if not tool.executable:
             continue
         parent = Path(tool.executable).parent.resolve()
@@ -355,7 +425,7 @@ def search_tools(query: str, *, roots: list[Path] | None = None, home: Path | No
 
 
 def show_tool(name: str, *, roots: list[Path] | None = None, home: Path | None = None) -> ToolEntry | None:
-    for tool in discover_tools(roots=roots, home=home):
+    for tool in discover_tools(roots=roots, home=home, ensure_shims=False):
         if tool.name == name:
             return tool
     return None

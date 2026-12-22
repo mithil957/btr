@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .cli import build_parser, main
-from .reader import MemoryReader
+from .reader import DEFAULT_QUERY_TIMEOUT_S, MemoryQueryTimeoutError, MemoryReader
 from .store import (
     SCHEMA_VERSION,
     ImportCheckpoint,
@@ -13,8 +13,10 @@ from .store import (
 )
 
 __all__ = [
+    "DEFAULT_QUERY_TIMEOUT_S",
     "SCHEMA_VERSION",
     "ImportCheckpoint",
+    "MemoryQueryTimeoutError",
     "MemoryReader",
     "MemoryStore",
     "build_parser",

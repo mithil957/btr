@@ -12,7 +12,12 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from btr.memory import SCHEMA_VERSION, MemoryReader, MemoryStore, normalize_utc_iso
+from btr.memory import (
+    MemoryQueryTimeoutError,
+    MemoryReader,
+    MemoryStore,
+    normalize_utc_iso,
+)
 from btr.memory import main as mem_main
 from btr.types import EventRecord, EventType
 
@@ -224,39 +229,62 @@ class TestMemory(unittest.TestCase):
             rows = reader.query("SELECT content, ts FROM events WHERE session_id = 'ts-sess' ORDER BY ts ASC")["rows"]
         self.assertEqual([r[0] for r in rows], ["first", "second", "third"])
 
-    def test_v1_database_rebuilt_cleanly_deleting_wal_and_shm(self) -> None:
-        v1_path = Path(self.tmp.name) / "legacy_v1.db"
-        conn = sqlite3.connect(str(v1_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT NOT NULL)")
-        conn.execute("INSERT INTO schema_meta VALUES ('schema_version', '1')")
-        conn.execute("INSERT INTO sessions VALUES ('old-v1-session', 'btr')")
-        conn.commit()
-        # Keep WAL sidecar files around explicitly to verify rebuild clears them.
-        wal_path = Path(f"{v1_path}-wal")
-        shm_path = Path(f"{v1_path}-shm")
-        conn.close()
-        wal_path.write_bytes(b"stale-v1-wal-bytes")
-        shm_path.write_bytes(b"stale-v1-shm-bytes")
+    def test_exclusive_lock_never_wipes_memory_db_and_query_timeout_aborts_recursive_cte(self) -> None:
+        # Hold an exclusive lock on memory.db in another connection.
+        locker = sqlite3.connect(str(self.db_path), isolation_level=None)
+        try:
+            locker.execute("PRAGMA locking_mode=EXCLUSIVE")
+            locker.execute("BEGIN EXCLUSIVE")
+            locker.execute("INSERT INTO sessions(source, session_id, title) VALUES ('btr', 'lock-test', 'Held')")
 
+            # Opening MemoryStore while exclusively locked must fail cleanly — NEVER unlink memory.db!
+            orig_connect = sqlite3.connect
+
+            def _fast_connect(*args, **kwargs):
+                kwargs["timeout"] = 0.05
+                return orig_connect(*args, **kwargs)
+
+            from unittest import mock
+
+            with (
+                mock.patch("btr.memory.store.sqlite3.connect", side_effect=_fast_connect),
+                self.assertRaises(sqlite3.OperationalError),
+            ):
+                MemoryStore(self.db_path)
+
+            self.assertTrue(self.db_path.is_file(), "memory.db must NEVER be unlinked on lock contention")
+            locker.execute("ROLLBACK")
+        finally:
+            locker.execute("PRAGMA locking_mode=NORMAL")
+            locker.close()
+
+        # All original sessions and events survived completely untouched!
+        with MemoryReader(self.db_path) as reader:
+            self.assertEqual(reader.stats(), (2, 4))
+
+            # Infinite recursive CTE must abort cleanly via set_progress_handler().
+            infinite_sql = (
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
+                "SELECT MAX(x) FROM c"
+            )
+            with self.assertRaises(MemoryQueryTimeoutError):
+                reader.query(infinite_sql, timeout_s=0.1)
+
+        # CLI `mem query --timeout` exits cleanly with code 1 and descriptive timeout message.
         err_buf = io.StringIO()
-        with redirect_stderr(err_buf), MemoryStore(v1_path) as store:
-            ver = store.conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
-            self.assertEqual(ver, SCHEMA_VERSION)
-            self.assertEqual(store.stats(), (0, 0))
-            # Composite PK works cleanly on the rebuilt DB.
-            store.upsert_session("dup", source="agy-cli", title="A")
-            store.upsert_session("dup", source="agy-app", title="B")
-            self.assertEqual(store.stats(), (2, 0))
-        self.assertIn("rebuilt v1 memory database", err_buf.getvalue())
-        self.assertIn("btr import all", err_buf.getvalue())
-
-        # Reopening v2 emits no rebuild warning and preserves data.
-        err_buf2 = io.StringIO()
-        with redirect_stderr(err_buf2), MemoryStore(v1_path) as store2:
-            self.assertEqual(store2.stats(), (2, 0))
-        self.assertEqual(err_buf2.getvalue(), "")
+        with redirect_stderr(err_buf):
+            rc = mem_main(
+                [
+                    "--db",
+                    str(self.db_path),
+                    "query",
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT MAX(x) FROM c",
+                    "--timeout",
+                    "0.1",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("timed out", err_buf.getvalue().lower())
 
     def test_append_live_event_batch_rowcount_and_module_entrypoint(self) -> None:
         with MemoryStore(self.db_path) as store:

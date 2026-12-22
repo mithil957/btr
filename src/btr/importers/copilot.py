@@ -62,7 +62,9 @@ def _parse_workspace_yaml(path: Path) -> dict[str, str]:
                 continue
             k, v = line.split(":", 1)
             k = k.strip()
-            v = v.strip().strip("\"'")
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
             if k:
                 meta[k] = v
     except OSError:

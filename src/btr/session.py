@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .config import Config, btr_home, ensure_home, load_config, memory_db_path, save_config, write_json_atomic
-from .memory import MemoryStore, utc_iso_from_timestamp, utc_now_iso
+from .memory import MemoryReader, MemoryStore, utc_iso_from_timestamp, utc_now_iso
 from .transcript import TranscriptManager
 from .types import EventType, SessionMeta, SessionStatus, TranscriptItem
 
@@ -236,8 +237,6 @@ class Session:
 
     def save_state(self) -> None:
         """Atomically persist `meta.json` and `<session_dir>/config.toml`."""
-        elapsed = round(max(0.0, time.time() - self.meta.t0), 1) if self.meta.t0 > 0 else self.meta.elapsed_s
-        self.meta = replace(self.meta, elapsed_s=elapsed)
         write_json_atomic(self.state_dir / "meta.json", self.meta.to_dict())
         save_config(self.session_dir / "config.toml", self.config, comment_none=False)
 
@@ -300,9 +299,9 @@ class Session:
             f.write(line)
 
     def status_line(self) -> str:
-        """Format the 1-line token, cache hit-rate, and elapsed-time meter for this session."""
+        """Format the 1-line token, cache hit-rate, and active elapsed-time meter for this session."""
         m = self.meta
-        elapsed_min = max(0.0, time.time() - m.t0) / 60.0 if m.t0 > 0 else m.elapsed_s / 60.0
+        elapsed_min = max(0.0, m.elapsed_s) / 60.0
         inp = m.input_tokens
         cached = m.cached_tokens
         pct = f", {round(cached / inp * 100)}%" if inp > 0 and cached > 0 else ""
@@ -375,13 +374,16 @@ class SessionStore:
         raise FileNotFoundError(f"session {query!r} not found")
 
     def memory_stats(self) -> tuple[int, int]:
-        """Return `(sessions_count, events_count)` without creating `memory.db` if absent."""
+        """Return `(sessions_count, events_count)` read-only without creating `memory.db` if absent."""
         if self._shared_store is not None:
             return self._shared_store.stats()
         if not self.db_path.is_file():
             return (0, 0)
-        with MemoryStore(self.db_path) as store:
-            return store.stats()
+        try:
+            with MemoryReader(self.db_path) as reader:
+                return reader.stats()
+        except (FileNotFoundError, sqlite3.Error):
+            return (0, 0)
 
     def list(self, *, limit: int = 15) -> SessionListing:
         """Return recent saved `btr` sessions that still exist on disk, newest first."""
@@ -394,8 +396,11 @@ class SessionStore:
         if self._shared_store is not None:
             rows = self._shared_store.list_sessions(source="btr", limit=max(1, limit * 2))
         elif self.db_path.is_file():
-            with MemoryStore(self.db_path) as store:
-                rows = store.list_sessions(source="btr", limit=max(1, limit * 2))
+            try:
+                with MemoryReader(self.db_path) as reader:
+                    rows = reader.list_sessions(source="btr", limit=max(1, limit * 2))
+            except (FileNotFoundError, sqlite3.Error):
+                rows = []
         else:
             rows = []
 
@@ -467,12 +472,15 @@ class SessionStore:
                     if session_dir_for(self.home, found).is_dir():
                         return found
         elif self.db_path.is_file():
-            with MemoryStore(self.db_path) as store:
-                found = store.find_latest_session_for_cwd(resolved_cwd)
-                if found is not None:
-                    with contextlib.suppress(InvalidSessionIdError):
-                        if session_dir_for(self.home, found).is_dir():
-                            return found
+            try:
+                with MemoryReader(self.db_path) as reader:
+                    found = reader.find_latest_session_for_cwd(resolved_cwd)
+            except (FileNotFoundError, sqlite3.Error):
+                found = None
+            if found is not None:
+                with contextlib.suppress(InvalidSessionIdError):
+                    if session_dir_for(self.home, found).is_dir():
+                        return found
 
         if not self.sessions_dir.is_dir():
             return None

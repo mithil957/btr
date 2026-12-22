@@ -113,31 +113,45 @@ def finalize_shell_output(
     display_output_path: str | None = None,
 ) -> ShellResult:
     shown_path = display_output_path or str(out_file)
-    size = out_file.stat().st_size
-    prefix_bytes = prefix.encode("utf-8", errors="replace")
-    with out_file.open("rb") as f:
-        head_check = f.read(len(prefix_bytes))
-        if head_check == prefix_bytes:
-            body_offset = len(prefix_bytes)
-        else:
-            body_offset = 0
-            f.seek(0)
-        body_size = max(0, size - body_offset)
-        if body_size <= MAX_READ_BYTES:
-            raw = f.read()
-        else:
-            half = MAX_READ_BYTES // 2
-            raw = (
-                f.read(half)
-                + f"\n…[{body_size - MAX_READ_BYTES} bytes omitted here; full output: {shown_path}]…\n".encode()
-            )
-            f.seek(size - half)
-            raw += f.read()
+    tail = f"[killed after {timeout_s}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+    try:
+        if not out_file.is_file():
+            raise FileNotFoundError(f"output file missing: {out_file}")
+        size = out_file.stat().st_size
+        prefix_bytes = prefix.encode("utf-8", errors="replace")
+        with out_file.open("rb") as f:
+            head_check = f.read(len(prefix_bytes))
+            if head_check == prefix_bytes:
+                body_offset = len(prefix_bytes)
+            else:
+                body_offset = 0
+                f.seek(0)
+            body_size = max(0, size - body_offset)
+            if body_size <= MAX_READ_BYTES:
+                raw = f.read()
+            else:
+                half = MAX_READ_BYTES // 2
+                raw = (
+                    f.read(half)
+                    + f"\n…[{body_size - MAX_READ_BYTES} bytes omitted here; full output: {shown_path}]…\n".encode()
+                )
+                f.seek(size - half)
+                raw += f.read()
+    except OSError as exc:
+        note = f"[btr] shell output file could not be read ({exc})"
+        return ShellResult(
+            exit_code=rc,
+            duration_s=dur,
+            killed=killed,
+            output_path=shown_path,
+            shown_output=f"{note}\n{tail}",
+            full_text=note + "\n",
+            full_chars=len(note) + 1,
+        )
 
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
     shown = truncate_middle(text, max_chars, shown_path)
-    tail = f"[killed after {timeout_s}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
     formatted = (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
     return ShellResult(
         exit_code=rc,

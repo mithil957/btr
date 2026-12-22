@@ -83,6 +83,7 @@ class TestToolbox(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "FAKE_PY:-m btr.memory describe")
 
     def test_search_and_show(self) -> None:
+        ensure_builtin_shims(home=self.home)
         hits = search_tools("greeting", home=self.home)
         self.assertEqual([h["tool"].name for h in hits], ["hello_tool"])
 

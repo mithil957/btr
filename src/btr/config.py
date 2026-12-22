@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import tempfile
 import tomllib
 from collections.abc import Mapping
@@ -171,12 +172,31 @@ class Config:
         )
 
 
+_KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "provider",
+        "shell",
+        "model",
+        "reasoning_effort",
+        "workdir",
+        "shell_timeout_s",
+        "provider_timeout_s",
+        "tool_output_max_chars",
+        "max_turns",
+        "status_line",
+        "show_thinking",
+        "cleanup_sessions",
+        "env_scrub_secrets",
+    }
+)
+
+
 def _toml_value(value: bool | int | str) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def dumps_config_toml(cfg: Config, *, comment_none: bool = True) -> str:
@@ -292,6 +312,12 @@ def load_config(home: Path | None = None, session_dir: Path | None = None) -> Co
             raw = tomllib.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ValueError(f"Failed to parse config file {path}: {exc}") from exc
+        unknown = sorted(k for k in raw if k not in _KNOWN_CONFIG_KEYS)
+        if unknown:
+            print(
+                f"btr: warning: unknown config key(s) in {path}: {', '.join(unknown)}",
+                file=sys.stderr,
+            )
         try:
             cfg = Config.from_mapping(raw, base=cfg)
         except ValueError as exc:

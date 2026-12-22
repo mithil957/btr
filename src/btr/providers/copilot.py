@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from ..config import btr_home, write_bytes_atomic
+from ..session import InvalidSessionIdError, validate_session_id
+from ..shell import kill_process_tree_async
 from ..transcript import serialize_items
 from ..types import TranscriptItem
 from .base import (
@@ -254,32 +256,6 @@ def _kill_proc_now(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
-async def _kill_proc_tree_async(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    if sys.platform == "win32":
-        with contextlib.suppress(OSError, TimeoutError):
-            tk = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/T",
-                "/F",
-                "/PID",
-                str(proc.pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                stdin=asyncio.subprocess.DEVNULL,
-            )
-            async with asyncio.timeout(5):
-                await tk.wait()
-        with contextlib.suppress(ProcessLookupError, OSError):
-            if proc.returncode is None:
-                proc.kill()
-    else:
-        _kill_proc_now(proc)
-    with contextlib.suppress(OSError):
-        await proc.wait()
-
-
 class CopilotProvider(Provider):
     """Async bare GitHub Copilot CLI provider using `--agent btr-bare`, stdin prompts, and `--resume` caching."""
 
@@ -415,11 +391,11 @@ class CopilotProvider(Provider):
                     async with asyncio.timeout(self.timeout_s):
                         stdout_bytes, stderr_bytes = await proc.communicate(payload_text.encode("utf-8"))
                 except TimeoutError:
-                    await _kill_proc_tree_async(proc)
+                    await kill_process_tree_async(proc)
                     self._session_id = ""
                     raise ProviderTransientError(f"`copilot` timed out after {self.timeout_s}s") from None
                 except asyncio.CancelledError:
-                    await _kill_proc_tree_async(proc)
+                    await kill_process_tree_async(proc)
                     self._session_id = ""
                     raise
                 finally:
@@ -494,12 +470,13 @@ class CopilotProvider(Provider):
             _kill_proc_now(proc)
 
     async def close(self) -> None:
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            await _kill_proc_tree_async(proc)
-        self._session_id = ""
-        self._synced_len = 0
-        self._prev_cum_usage = Usage()
+        async with self._lock:
+            proc, self._proc = self._proc, None
+            if proc is not None:
+                await kill_process_tree_async(proc)
+            self._session_id = ""
+            self._synced_len = 0
+            self._prev_cum_usage = Usage()
 
     async def cleanup(self) -> None:
         """Delete ephemeral `btr-bare` Copilot session-state directories spawned by this provider."""
@@ -507,14 +484,18 @@ class CopilotProvider(Provider):
         if not self.cleanup_sessions or not self.spawned_session_ids:
             return
         chome = _active_copilot_home(self.copilot_home)
-        ss_root = chome / "session-state"
+        ss_root = (chome / "session-state").resolve()
         ids = list(dict.fromkeys(self.spawned_session_ids))
         self.spawned_session_ids.clear()
-        for sid in ids:
-            sdir = ss_root / sid
-            if sdir.is_dir():
+        for raw_sid in ids:
+            try:
+                sid = validate_session_id(raw_sid)
+            except InvalidSessionIdError:
+                continue
+            sdir = (ss_root / sid).resolve()
+            if sdir.is_relative_to(ss_root) and sdir != ss_root and sdir.is_dir():
                 shutil.rmtree(sdir, ignore_errors=True)
-            lock_file = ss_root / ".session-operation-locks" / f"{sid}.lock"
-            if lock_file.is_file():
+            lock_file = (ss_root / ".session-operation-locks" / f"{sid}.lock").resolve()
+            if lock_file.is_relative_to(ss_root) and lock_file.is_file():
                 with contextlib.suppress(OSError):
                     lock_file.unlink(missing_ok=True)

@@ -1,8 +1,11 @@
 """Canonical model-editable transcript manager with strict schema validation and safe rollback."""
 from __future__ import annotations
 
+import collections
+import contextlib
 import hashlib
 import json
+import os
 import shutil
 import uuid
 from collections.abc import Mapping, Sequence
@@ -216,10 +219,36 @@ class TranscriptManager:
         write_bytes_atomic(self.rejected_path, raw)
         return str(self.rejected_path)
 
+    def _clear_non_regular_transcript_path(self) -> str:
+        """Move a rogue directory (or non-file node) occupying `transcript.json` into `.state/` safely."""
+        if not self.path.exists() or self.path.is_file():
+            return ""
+        stash_dir = self.state_dir / f"transcript.rejected.dir.{uuid.uuid4().hex[:8]}"
+        try:
+            os.replace(self.path, stash_dir)
+            return str(stash_dir)
+        except OSError:
+            if self.path.is_dir():
+                with contextlib.suppress(OSError):
+                    shutil.move(str(self.path), str(stash_dir))
+                    return str(stash_dir)
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(self.path)
+            return ""
+
     def load_existing(self) -> bool:
-        """Load and strictly validate `transcript.json`, falling back to `last_good` on any schema/JSON error."""
+        """Load and strictly validate `transcript.json`, falling back to `last_good` on any schema/JSON/FS error."""
         if not self.path.exists():
             return False
+        if not self.path.is_file():
+            self._clear_non_regular_transcript_path()
+            if self.last_good_path.is_file():
+                good_raw = self.last_good_path.read_bytes()
+                self.items = parse_transcript(good_raw)
+                self.edited_pending = False
+                self.save(mark_good=True)
+                return True
+            raise TranscriptValidationError(f"transcript.json is not a regular file: {self.path}")
         raw = self.path.read_bytes()
         try:
             self.items = parse_transcript(raw)
@@ -238,19 +267,25 @@ class TranscriptManager:
             raise
 
     def save(self, *, mark_good: bool = True) -> None:
+        if self.path.exists() and not self.path.is_file():
+            self._clear_non_regular_transcript_path()
         raw = write_json_atomic(self.path, self.to_payload())
         self.saved_sha = sha256_bytes(raw)
         self.saved_bytes = len(raw)
         self.saved_len = len(self.items)
         if mark_good and not self.edited_pending:
-            shutil.copyfile(self.path, self.last_good_path)
+            write_bytes_atomic(self.last_good_path, raw)
 
     def mark_accepted(self) -> None:
         """Promote the current transcript to `transcript.last_good.json` after a successful model call."""
         self.edited_pending = False
         self._pending_user = None
         if self.path.is_file():
-            shutil.copyfile(self.path, self.last_good_path)
+            try:
+                raw = self.path.read_bytes()
+            except OSError:
+                raw = (json.dumps(self.to_payload(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            write_bytes_atomic(self.last_good_path, raw)
 
     def rollback_to_last_good(self) -> bool:
         """Restore `last_good` while preserving any unaccepted current-turn user prompt."""
@@ -279,13 +314,36 @@ class TranscriptManager:
         """Detect external/model edits to `transcript.json`; stash rejected drafts and preserve mid-turn tail."""
         if not self.path.exists():
             return None
-        raw = self.path.read_bytes()
+        before_len = self.saved_len
+        before_bytes = self.saved_bytes
+        if not self.path.is_file():
+            stashed = self._clear_non_regular_transcript_path()
+            return EditEvent(
+                ok=False,
+                when=when,
+                items_before=before_len,
+                items_after=before_len,
+                bytes_before=before_bytes,
+                bytes_after=0,
+                error="transcript.json was replaced with a non-regular file (e.g. directory)",
+                rejected_path=stashed,
+            )
+        try:
+            raw = self.path.read_bytes()
+        except OSError as exc:
+            return EditEvent(
+                ok=False,
+                when=when,
+                items_before=before_len,
+                items_after=before_len,
+                bytes_before=before_bytes,
+                bytes_after=0,
+                error=f"could not read transcript.json: {exc}",
+            )
         digest = sha256_bytes(raw)
         if digest == self.saved_sha:
             return None
 
-        before_len = self.saved_len
-        before_bytes = self.saved_bytes
         tail = self.items[before_len:]
         try:
             parsed = parse_transcript(raw)
@@ -372,12 +430,14 @@ class TranscriptManager:
         return item
 
     def open_tool_calls(self) -> list[ToolCall]:
-        answered = {it.call_id for it in self.items if isinstance(it, ToolResultItem) and it.call_id}
+        answered = collections.Counter(it.call_id for it in self.items if isinstance(it, ToolResultItem))
         dangling: list[ToolCall] = []
         for it in self.items:
             if isinstance(it, AssistantItem):
                 for tc in it.tool_calls:
-                    if tc.id not in answered:
+                    if answered[tc.id] > 0:
+                        answered[tc.id] -= 1
+                    else:
                         dangling.append(tc)
         return dangling
 

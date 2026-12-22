@@ -7,11 +7,14 @@ import contextlib
 import json
 import os
 import shutil
+import signal
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ..config import btr_home, write_bytes_atomic
+from ..shell import kill_process_tree_async
 from ..transcript import serialize_items
 from ..types import TranscriptItem
 from .base import (
@@ -313,16 +316,16 @@ class AgyProvider(Provider):
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
             if proc.returncode is None:
+                if sys.platform != "win32" and getattr(proc, "pid", None):
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(proc.pid, signal.SIGTERM)
                 with contextlib.suppress(ProcessLookupError, OSError):
                     proc.terminate()
                 try:
                     async with asyncio.timeout(2.0):
                         await proc.wait()
                 except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.kill()
-                    with contextlib.suppress(OSError):
-                        await proc.wait()
+                    await kill_process_tree_async(proc)
 
         if task is not None:
             task.cancel()
@@ -359,15 +362,17 @@ class AgyProvider(Provider):
         self._prev_cum_usage = Usage()
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(self.runtime_dir),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=_STREAM_READER_LIMIT,
-                env=_clean_agy_env(),
-            )
+            subproc_kwargs: dict[str, Any] = {
+                "cwd": str(self.runtime_dir),
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "limit": _STREAM_READER_LIMIT,
+                "env": _clean_agy_env(),
+            }
+            if sys.platform != "win32":
+                subproc_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_exec(*cmd, **subproc_kwargs)
         except OSError as exc:
             raise ProviderError(f"Failed to launch `{self.agy_bin}`: {exc}") from exc
 
@@ -400,7 +405,11 @@ class AgyProvider(Provider):
             msg = {"event": "user", "message": {"content": payload_text}}
             encoded = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
 
-            step_usage: dict[str, Any] | None = None
+            step_usage_count = 0
+            step_uncached = 0
+            step_cached = 0
+            step_out = 0
+            step_think = 0
             result_obj: dict[str, Any] | None = None
 
             try:
@@ -413,7 +422,13 @@ class AgyProvider(Provider):
                         raise ProviderTransientError(f"Failed writing prompt to `agy`: {exc}") from exc
 
                     while True:
-                        raw_line = await proc.stdout.readline()
+                        try:
+                            raw_line = await proc.stdout.readline()
+                        except ValueError as exc:
+                            await self._close_proc_unlocked()
+                            raise ProviderError(
+                                f"`agy` stdout line exceeded {_STREAM_READER_LIMIT} bytes: {exc}"
+                            ) from exc
                         if not raw_line:
                             break
                         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -440,8 +455,13 @@ class AgyProvider(Provider):
                                     self._conv_id = str(su["conversation_id"])
                                     if self._conv_id not in self.spawned_conversation_ids:
                                         self.spawned_conversation_ids.append(self._conv_id)
-                                if isinstance(su.get("usage"), dict) and su.get("step_type") == "agent_response":
-                                    step_usage = su["usage"]
+                                raw_u = su.get("usage")
+                                if isinstance(raw_u, dict) and su.get("step_type") == "agent_response":
+                                    step_usage_count += 1
+                                    step_uncached += int(raw_u.get("input_tokens") or 0)
+                                    step_cached += int(raw_u.get("cache_read_tokens") or 0)
+                                    step_out += int(raw_u.get("output_tokens") or 0)
+                                    step_think += int(raw_u.get("thinking_tokens") or 0)
                         elif kind == "result":
                             raw_res = ev.get("result")
                             result_obj = raw_res if isinstance(raw_res, dict) else {}
@@ -488,14 +508,12 @@ class AgyProvider(Provider):
                 output_tokens=cum_out,
                 thinking_tokens=cum_think,
             )
-            if step_usage:
-                s_uncached = int(step_usage.get("input_tokens") or 0)
-                s_cached = int(step_usage.get("cache_read_tokens") or 0)
+            if step_usage_count > 0:
                 turn_usage = Usage(
-                    input_tokens=s_uncached + s_cached,
-                    cached_tokens=s_cached,
-                    output_tokens=int(step_usage.get("output_tokens") or 0),
-                    thinking_tokens=int(step_usage.get("thinking_tokens") or 0),
+                    input_tokens=step_uncached + step_cached,
+                    cached_tokens=step_cached,
+                    output_tokens=step_out,
+                    thinking_tokens=step_think,
                 )
             else:
                 turn_usage = Usage(
@@ -534,6 +552,9 @@ class AgyProvider(Provider):
     def cancel(self) -> None:
         proc = self._proc
         if proc is not None and proc.returncode is None:
+            if sys.platform != "win32" and getattr(proc, "pid", None):
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.terminate()
 

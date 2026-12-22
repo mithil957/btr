@@ -4,10 +4,19 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
 from ..config import memory_db_path
+
+DEFAULT_QUERY_TIMEOUT_S = 10.0
+_PROGRESS_HANDLER_STEP = 10_000
+
+
+class MemoryQueryTimeoutError(sqlite3.OperationalError):
+    """Raised when a read-only SQLite query exceeds its wall-clock timeout."""
+
 
 _READ_ONLY_ACTIONS: frozenset[int] = frozenset(
     {
@@ -34,8 +43,11 @@ def _safe_fts_query(raw: str) -> str:
 class MemoryReader:
     """Strictly read-only SQLite interface for `mem describe | search | query`."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, default_timeout_s: float = DEFAULT_QUERY_TIMEOUT_S) -> None:
         self.db_path = Path(db_path).expanduser().resolve() if db_path else memory_db_path()
+        if default_timeout_s <= 0:
+            raise ValueError(f"default_timeout_s must be > 0, got {default_timeout_s}")
+        self.default_timeout_s = float(default_timeout_s)
         if not self.db_path.exists():
             raise FileNotFoundError(
                 f"Memory database not found at {self.db_path}. "
@@ -67,9 +79,56 @@ class MemoryReader:
             return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
-    def _execute(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> sqlite3.Cursor:
+    def _run_with_timeout(
+        self,
+        sql: str,
+        params: list[Any] | tuple[Any, ...] = (),
+        *,
+        timeout_s: float | None = None,
+        limit: int | None = None,
+    ) -> tuple[list[str], list[sqlite3.Row], bool]:
+        effective = self.default_timeout_s if timeout_s is None else float(timeout_s)
+        if effective <= 0:
+            raise ValueError(f"timeout_s must be > 0, got {effective}")
+        deadline = time.monotonic() + effective
+        timed_out = False
+
+        def _progress() -> int:
+            nonlocal timed_out
+            if time.monotonic() >= deadline:
+                timed_out = True
+                return 1
+            return 0
+
         self._in_select_statement = False
-        return self.conn.execute(sql, params)
+        self.conn.set_progress_handler(_progress, _PROGRESS_HANDLER_STEP)
+        try:
+            cur = self.conn.execute(sql, params)
+            columns = [d[0] for d in (cur.description or [])]
+            if limit is not None and limit > 0:
+                fetched = cur.fetchmany(limit + 1)
+                truncated = len(fetched) > limit
+                rows = fetched[:limit]
+            else:
+                rows = cur.fetchall()
+                truncated = False
+            return columns, rows, truncated
+        except sqlite3.OperationalError as exc:
+            if timed_out or "interrupted" in str(exc).lower():
+                raise MemoryQueryTimeoutError(f"query timed out after {effective:g}s") from None
+            raise
+        finally:
+            self.conn.set_progress_handler(None, 0)
+
+    def _execute(
+        self,
+        sql: str,
+        params: list[Any] | tuple[Any, ...] = (),
+        *,
+        timeout_s: float | None = None,
+    ) -> list[sqlite3.Row]:
+        _, rows, _ = self._run_with_timeout(sql, params, timeout_s=timeout_s)
+        return rows
 
     def close(self) -> None:
         self.conn.close()
@@ -89,7 +148,7 @@ class MemoryReader:
                 "AND name NOT LIKE 'sqlite_%' "
                 "AND name NOT LIKE 'events_fts_%' "
                 "ORDER BY name"
-            ).fetchall()
+            )
         ]
         params: list[Any] = []
         where = ""
@@ -97,12 +156,12 @@ class MemoryReader:
             where = " WHERE source = ?"
             params.append(source)
 
-        sess_count = self._execute(f"SELECT COUNT(*) FROM sessions{where}", params).fetchone()[0]
+        sess_count = self._execute(f"SELECT COUNT(*) FROM sessions{where}", params)[0][0]
         ev_stats = self._execute(
             f"SELECT COUNT(*) AS n, MIN(NULLIF(ts, '')) AS min_ts, MAX(NULLIF(ts, '')) AS max_ts "
             f"FROM events{where}",
             params,
-        ).fetchone()
+        )[0]
 
         groups_raw = self._execute(
             f"""
@@ -112,7 +171,7 @@ class MemoryReader:
             ORDER BY source, event_count DESC
             """,
             params,
-        ).fetchall()
+        )
 
         groups: list[dict[str, Any]] = []
         for g in groups_raw:
@@ -120,7 +179,7 @@ class MemoryReader:
                 "SELECT payload_json FROM events WHERE source = ? AND event_type = ? "
                 "ORDER BY id DESC LIMIT 25",
                 (g["source"], g["event_type"]),
-            ).fetchall()
+            )
             keys: set[str] = set()
             for sr in sample_rows:
                 try:
@@ -197,7 +256,7 @@ class MemoryReader:
                 ORDER BY rank
                 LIMIT ?
             """
-            return self._execute(sql, params).fetchall()
+            return self._execute(sql, params)
 
         used_query = query.strip()
         if not used_query:
@@ -228,21 +287,41 @@ class MemoryReader:
         ]
         return {"query": query, "used_query": used_query, "hits": hits}
 
-    def query(self, sql: str, *, limit: int = 200) -> dict[str, Any]:
+    def query(self, sql: str, *, limit: int = 200, timeout_s: float | None = None) -> dict[str, Any]:
         if limit < 0:
             raise ValueError(f"query limit must be >= 0, got {limit}")
-        cur = self._execute(sql)
-        columns = [d[0] for d in (cur.description or [])]
-        if limit > 0:
-            fetched = cur.fetchmany(limit + 1)
-            truncated = len(fetched) > limit
-            rows = fetched[:limit]
-        else:
-            rows = cur.fetchall()
-            truncated = False
+        columns, rows, truncated = self._run_with_timeout(sql, timeout_s=timeout_s, limit=limit)
         return {
             "columns": columns,
             "rows": [list(r) for r in rows],
             "row_count": len(rows),
             "truncated": truncated,
         }
+
+    def list_sessions(self, *, source: str | None = "btr", limit: int = 20) -> list[dict[str, Any]]:
+        lim = max(1, int(limit))
+        if source is None:
+            rows = self._execute(
+                "SELECT source, session_id, cwd, title, model, parent_id, started_at, updated_at "
+                "FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                (lim,),
+            )
+        else:
+            rows = self._execute(
+                "SELECT source, session_id, cwd, title, model, parent_id, started_at, updated_at "
+                "FROM sessions WHERE source = ? ORDER BY updated_at DESC LIMIT ?",
+                (source, lim),
+            )
+        return [dict(r) for r in rows]
+
+    def find_latest_session_for_cwd(self, cwd: str, *, source: str = "btr") -> str | None:
+        rows = self._execute(
+            "SELECT session_id FROM sessions WHERE source = ? AND cwd = ? ORDER BY updated_at DESC LIMIT 1",
+            (source, cwd),
+        )
+        return str(rows[0]["session_id"]) if rows else None
+
+    def stats(self) -> tuple[int, int]:
+        s_count = int(self._execute("SELECT COUNT(*) FROM sessions")[0][0])
+        e_count = int(self._execute("SELECT COUNT(*) FROM events")[0][0])
+        return s_count, e_count

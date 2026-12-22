@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -236,6 +237,18 @@ class TurnEngine:
         await self._sync_before_turn()
 
         final_status: SessionStatus | None = None
+        active_t0 = time.monotonic()
+
+        def _flush_active_elapsed() -> None:
+            nonlocal active_t0
+            now = time.monotonic()
+            delta = max(0.0, now - active_t0)
+            active_t0 = now
+            self.session.meta = replace(
+                self.session.meta,
+                elapsed_s=round(self.session.meta.elapsed_s + delta, 3),
+            )
+
         try:
             between_ev = self._handle_edit(self.session.transcript.detect_and_load_edit("between_turns"))
             if between_ev is not None:
@@ -255,18 +268,11 @@ class TurnEngine:
             start_turn = self.session.meta.turn
             max_turns = self.session.config.max_turns
             empty_replies = 0
-            shell_env = build_shell_env(
-                home=self.session.home,
-                memory_db=self.session.db_path,
-                session_dir=self.session.session_dir,
-                session_id=self.session.session_id,
-                transcript_path=self.session.transcript.path,
-                scrub_secrets=self.session.config.env_scrub_secrets,
-            )
 
             while True:
                 if self.session.meta.turn - start_turn >= max_turns:
                     final_status = SessionStatus.STOPPED_MAX_TURNS
+                    _flush_active_elapsed()
                     self.session.meta = replace(self.session.meta, status=final_status)
                     self.session.save_state()
                     yield self._make_finished("stopped_max_turns", f"max_turns={max_turns} reached")
@@ -277,6 +283,16 @@ class TurnEngine:
                     yield before_ev
 
                 await self._sync_model_state()
+
+                # Refresh shell_env per turn so tools created under $BTR_HOME/tools/ work immediately on the next turn.
+                shell_env = build_shell_env(
+                    home=self.session.home,
+                    memory_db=self.session.db_path,
+                    session_dir=self.session.session_dir,
+                    session_id=self.session.session_id,
+                    transcript_path=self.session.transcript.path,
+                    scrub_secrets=self.session.config.env_scrub_secrets,
+                )
 
                 turn_num = self.session.meta.turn + 1
                 self.session.meta = replace(self.session.meta, turn=turn_num)
@@ -446,6 +462,7 @@ class TurnEngine:
                 if mid_ev is not None:
                     yield mid_ev
 
+                _flush_active_elapsed()
                 meter = self.session.status_line()
                 if self.session.config.status_line:
                     self.session.transcript.append_harness_note(meter)
@@ -489,6 +506,7 @@ class TurnEngine:
                 self.session.record_event(EventType.ERROR, role="harness", content=f"Unhandled error: {exc}")
             raise
         finally:
+            _flush_active_elapsed()
             if self.session.meta.status == SessionStatus.RUNNING or final_status is not None:
                 self.session.meta = replace(self.session.meta, status=final_status or SessionStatus.ERROR)
                 self.session.save_state()

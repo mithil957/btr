@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import Sequence
@@ -24,12 +25,18 @@ __all__ = ["DockerShellExecutor"]
 
 # Starts `bash -c <cmd>` in a brand-new POSIX session (`setsid`) so its PID is guaranteed to be
 # the process-group leader for clean timeout/cancel tree kills across all Linux container images.
+# Also appends `/btr_src` to container `PYTHONPATH` without clobbering any existing container entries.
 _GUEST_EXEC_LAUNCHER = (
     "import os, subprocess, sys\n"
     "pgid_file, cmd = sys.argv[1], sys.argv[2]\n"
     "tool_path = os.environ.get('BTR_TOOL_PATH', '')\n"
     "if tool_path:\n"
     "    os.environ['PATH'] = tool_path + ':' + os.environ.get('PATH', '')\n"
+    "existing_pp = os.environ.get('PYTHONPATH', '')\n"
+    "pp_parts = [p for p in existing_pp.split(':') if p]\n"
+    "if '/btr_src' not in pp_parts:\n"
+    "    pp_parts.append('/btr_src')\n"
+    "os.environ['PYTHONPATH'] = ':'.join(pp_parts)\n"
     "proc = subprocess.Popen(['bash', '-c', cmd], start_new_session=True)\n"
     "with open(pgid_file, 'w', encoding='utf-8') as f:\n"
     "    f.write(f'{proc.pid}\\n')\n"
@@ -40,6 +47,26 @@ _GUEST_EXEC_LAUNCHER = (
     "        os.unlink(pgid_file)\n"
     "    except OSError:\n"
     "        pass\n"
+)
+
+_GUEST_KILL_PGID_CODE = (
+    "import os, signal, sys\n"
+    "pf = sys.argv[1]\n"
+    "try:\n"
+    "    raw = open(pf, encoding='utf-8').read().strip()\n"
+    "except OSError:\n"
+    "    raw = ''\n"
+    "try:\n"
+    "    os.unlink(pf)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "if raw.isdigit():\n"
+    "    pgid = int(raw)\n"
+    "    for fn in (os.killpg, os.kill):\n"
+    "        try:\n"
+    "            fn(pgid, signal.SIGKILL)\n"
+    "        except OSError:\n"
+    "            pass\n"
 )
 
 
@@ -86,6 +113,7 @@ class DockerShellExecutor(ShellExecutor):
         self._container_id: str | None = container_id
         self._owns_container: bool = container_id is None
         self._btr_pkg_dir = Path(__file__).resolve().parent
+        self._active_pgid_file: str | None = None
 
     @classmethod
     def attach(
@@ -265,8 +293,6 @@ class DockerShellExecutor(ShellExecutor):
             "-w",
             guest_cwd,
             "-e",
-            "PYTHONPATH=/btr_src",
-            "-e",
             f"BTR_PYTHON={self.guest_python}",
             "-e",
             f"BTR_HOME={self.guest_home}",
@@ -289,25 +315,6 @@ class DockerShellExecutor(ShellExecutor):
         ]
 
     async def _kill_guest_pgid(self, container_id: str, pgid_file: str) -> None:
-        kill_code = (
-            "import os, signal, sys\n"
-            "pf = sys.argv[1]\n"
-            "try:\n"
-            "    raw = open(pf, encoding='utf-8').read().strip()\n"
-            "except OSError:\n"
-            "    raw = ''\n"
-            "try:\n"
-            "    os.unlink(pf)\n"
-            "except OSError:\n"
-            "    pass\n"
-            "if raw.isdigit():\n"
-            "    pgid = int(raw)\n"
-            "    for fn in (os.killpg, os.kill):\n"
-            "        try:\n"
-            "            fn(pgid, signal.SIGKILL)\n"
-            "        except OSError:\n"
-            "            pass\n"
-        )
         with contextlib.suppress(OSError, TimeoutError):
             proc = await asyncio.create_subprocess_exec(
                 self.docker_bin,
@@ -315,7 +322,7 @@ class DockerShellExecutor(ShellExecutor):
                 container_id,
                 self.guest_python,
                 "-c",
-                kill_code,
+                _GUEST_KILL_PGID_CODE,
                 pgid_file,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -323,6 +330,28 @@ class DockerShellExecutor(ShellExecutor):
             )
             async with asyncio.timeout(5.0):
                 await proc.wait()
+
+    def cancel(self) -> None:
+        """Terminate both the host `docker exec` wrapper and the guest process group."""
+        cid = self._container_id
+        pgid_file = self._active_pgid_file
+        if cid and pgid_file:
+            with contextlib.suppress(OSError):
+                subprocess.Popen(
+                    [
+                        self.docker_bin,
+                        "exec",
+                        cid,
+                        self.guest_python,
+                        "-c",
+                        _GUEST_KILL_PGID_CODE,
+                        pgid_file,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+        super().cancel()
 
     async def run(
         self,
@@ -381,6 +410,7 @@ class DockerShellExecutor(ShellExecutor):
                     start_new_session=True,
                 )
                 self._active_proc = proc
+                self._active_pgid_file = pgid_file
                 try:
                     async with asyncio.timeout(timeout_s):
                         rc = await proc.wait()
@@ -396,6 +426,8 @@ class DockerShellExecutor(ShellExecutor):
                 finally:
                     if self._active_proc is proc:
                         self._active_proc = None
+                    if self._active_pgid_file == pgid_file:
+                        self._active_pgid_file = None
         except OSError as exc:
             return failed_launch_result(
                 out_file=out_file,

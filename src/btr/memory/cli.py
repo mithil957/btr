@@ -8,7 +8,17 @@ from pathlib import Path
 
 from ..config import memory_db_path
 from .format import dumps_json, format_describe, format_search, format_table
-from .reader import MemoryReader
+from .reader import DEFAULT_QUERY_TIMEOUT_S, MemoryReader
+
+
+def _positive_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if val <= 0 or val != val or val == float("inf"):
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {raw!r}")
+    return val
 
 
 def _non_negative_int(raw: str) -> int:
@@ -65,6 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max rows to return (0 = unlimited, default: 200)",
     )
     p_query.add_argument("--format", choices=("table", "json"), default="json", help="Output format (default: json)")
+    p_query.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=DEFAULT_QUERY_TIMEOUT_S,
+        help=f"Query wall-clock timeout in seconds (default: {DEFAULT_QUERY_TIMEOUT_S:g})",
+    )
     p_query.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_query.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
     return p
@@ -93,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(dumps_json(res) if args.json else format_search(res))
                 case "query":
                     sql = sys.stdin.read() if args.sql == "-" else args.sql
-                    res = reader.query(sql, limit=args.limit)
+                    res = reader.query(sql, limit=args.limit, timeout_s=args.timeout)
                     if args.format == "table":
                         print(format_table(res))
                     else:
