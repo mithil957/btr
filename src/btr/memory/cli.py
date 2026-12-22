@@ -7,7 +7,15 @@ import sys
 from pathlib import Path
 
 from ..config import memory_db_path
-from .format import dumps_json, format_describe, format_search, format_table
+from .format import (
+    dumps_json,
+    format_describe,
+    format_jsonl,
+    format_search,
+    format_session,
+    format_table,
+    format_tsv,
+)
 from .reader import DEFAULT_QUERY_TIMEOUT_S, MemoryReader
 
 
@@ -52,7 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_desc = sub.add_parser("describe", help="Show tables, event counts by source/type, and payload_json keys")
     p_desc.add_argument("--source", default=None, help="Filter counts to one source (e.g. btr, agy-cli, agy-app)")
-    p_desc.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_desc.add_argument("--json", action="store_true", help="Emit compact JSON output")
+    p_desc.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
     p_desc.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_desc.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
 
@@ -62,7 +71,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--session", default=None, help="Filter by session_id")
     p_search.add_argument("--type", dest="event_type", default=None, help="Filter by event_type")
     p_search.add_argument("--limit", type=_positive_int, default=20, help="Maximum hits to return (>= 1, default: 20)")
-    p_search.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_search.add_argument("--json", action="store_true", help="Emit compact JSON output")
+    p_search.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
     p_search.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_search.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
 
@@ -74,7 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=200,
         help="Max rows to return (0 = unlimited, default: 200)",
     )
-    p_query.add_argument("--format", choices=("table", "json"), default="json", help="Output format (default: json)")
+    p_query.add_argument(
+        "--format",
+        choices=("json", "jsonl", "tsv", "table", "pretty"),
+        default="json",
+        help="Output format: compact json (default), jsonl, tsv, table, or pretty JSON",
+    )
     p_query.add_argument(
         "--timeout",
         type=_positive_float,
@@ -83,6 +98,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_query.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_query.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
+
+    p_sess = sub.add_parser("session", help="Read a session's event timeline read-only")
+    p_sess.add_argument("session_id", help="Exact session_id or unambiguous prefix")
+    p_sess.add_argument("--source", default=None, help="Disambiguate by source (e.g. btr, agy-cli, copilot-cli)")
+    p_sess.add_argument("--tail", type=_positive_int, default=None, help="Show only the last N matching events")
+    p_sess.add_argument("--user-only", action="store_true", help="Show only user prompt events")
+    p_sess.add_argument(
+        "--limit",
+        type=_non_negative_int,
+        default=200,
+        help="Max events to return (0 = unlimited, default: 200)",
+    )
+    p_sess.add_argument(
+        "--max-chars",
+        type=_non_negative_int,
+        default=0,
+        help="Truncate each event's content to N chars (0 = unlimited)",
+    )
+    p_sess.add_argument("--json", action="store_true", help="Emit compact JSON output")
+    p_sess.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
+    p_sess.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
+    p_sess.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
     return p
 
 
@@ -97,7 +134,10 @@ def main(argv: list[str] | None = None) -> int:
             match args.cmd:
                 case "describe":
                     info = reader.describe(source=args.source)
-                    print(dumps_json(info) if args.json else format_describe(info))
+                    if args.json or args.pretty:
+                        print(dumps_json(info, pretty=args.pretty))
+                    else:
+                        print(format_describe(info))
                 case "search":
                     res = reader.search(
                         args.query,
@@ -106,14 +146,41 @@ def main(argv: list[str] | None = None) -> int:
                         event_type=args.event_type,
                         limit=args.limit,
                     )
-                    print(dumps_json(res) if args.json else format_search(res))
+                    if args.json or args.pretty:
+                        print(dumps_json(res, pretty=args.pretty))
+                    else:
+                        print(format_search(res))
                 case "query":
                     sql = sys.stdin.read() if args.sql == "-" else args.sql
                     res = reader.query(sql, limit=args.limit, timeout_s=args.timeout)
-                    if args.format == "table":
-                        print(format_table(res))
+                    match args.format:
+                        case "table":
+                            print(format_table(res))
+                        case "jsonl":
+                            out = format_jsonl(res)
+                            if out:
+                                print(out)
+                        case "tsv":
+                            out = format_tsv(res)
+                            if out:
+                                print(out)
+                        case "pretty":
+                            print(dumps_json(res, pretty=True))
+                        case _:
+                            print(dumps_json(res, pretty=False))
+                case "session":
+                    res = reader.session_events(
+                        args.session_id,
+                        source=args.source,
+                        tail=args.tail,
+                        user_only=args.user_only,
+                        limit=args.limit,
+                        max_chars=args.max_chars,
+                    )
+                    if args.json or args.pretty:
+                        print(dumps_json(res, pretty=args.pretty))
                     else:
-                        print(dumps_json(res))
+                        print(format_session(res))
         return 0
     except FileNotFoundError as exc:
         print(f"mem: {exc}", file=sys.stderr)

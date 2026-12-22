@@ -6,15 +6,20 @@ import asyncio
 import atexit
 import contextlib
 import json
+import os
+import shlex
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from . import __version__, session_ops
-from .config import ensure_home, load_config, memory_db_path
+from .config import ensure_home, load_config, memory_db_path, write_bytes_atomic
+from .ctx import main as ctx_main
 from .events import HarnessEvent, RunFinishedEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
 from .memory import MemoryReader, MemoryStore
@@ -43,6 +48,8 @@ from .transcript import TranscriptValidationError
 from .types import ProviderKind, ShellKind
 
 SLASH_COMMANDS = (
+    "/edit",
+    "/export",
     "/resume",
     "/rewind",
     "/fork",
@@ -266,6 +273,42 @@ def _print_banner(runtime: SessionRuntime, *, resumed: bool, err_color: bool) ->
     print(banner, file=sys.stderr, flush=True)
 
 
+def _open_in_editor(initial_text: str = "") -> str | None:
+    """Launch `$VISUAL` / `$EDITOR` (fallback `vi`) on a temp `.md` file; return edited text or None."""
+    editor_raw = (os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi").strip()
+    try:
+        editor_cmd = shlex.split(editor_raw)
+    except ValueError:
+        editor_cmd = [editor_raw]
+    if not editor_cmd:
+        editor_cmd = ["vi"]
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="btr_prompt_",
+            suffix=".md",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            if initial_text:
+                f.write(initial_text)
+                if not initial_text.endswith("\n"):
+                    f.write("\n")
+
+        proc = subprocess.run([*editor_cmd, str(tmp_path)])
+        if proc.returncode != 0:
+            return None
+        edited = tmp_path.read_text(encoding="utf-8").strip()
+        return edited if edited else None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
 def _format_prompt(runtime: SessionRuntime, *, out_color: bool) -> str:
     title = sanitize_terminal_text(runtime.title).strip()
     label = f"btr({title[:20]})" if title else "btr"
@@ -323,6 +366,8 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                         return 0
                     case "/help":
                         print(
+                            "/edit [text]      Draft a prompt in $VISUAL/$EDITOR (empty cancels)\n"
+                            "/export [path] [--full] Export session to Obsidian Markdown (clean prose by default)\n"
                             "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
                             "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
                             "/fork [title]     Branch current conversation into a new session\n"
@@ -334,6 +379,53 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                             "/quit             Exit btr  (tip: end a line with \\ for multiline input)",
                             file=sys.stderr,
                         )
+                        continue
+                    case "/edit":
+                        try:
+                            draft = _open_in_editor(rest)
+                        except OSError as exc:
+                            print(f"btr: failed to launch editor: {exc}", file=sys.stderr)
+                            continue
+                        if not draft:
+                            print("(edit cancelled)", file=sys.stderr)
+                            continue
+                        line = draft
+                    case "/export":
+                        if runtime.session is None:
+                            print("(nothing to export yet — submit a prompt first)", file=sys.stderr)
+                            continue
+                        try:
+                            tokens = shlex.split(rest) if rest else []
+                        except ValueError as exc:
+                            print(f"btr: invalid /export arguments: {exc}", file=sys.stderr)
+                            continue
+                        include_tools = False
+                        explicit_path: str | None = None
+                        bad_arg = False
+                        for tok in tokens:
+                            if tok == "--full":
+                                include_tools = True
+                            elif tok.startswith("-"):
+                                print(f"Usage: /export [path.md] [--full] (unknown flag {tok!r})", file=sys.stderr)
+                                bad_arg = True
+                                break
+                            elif explicit_path is None:
+                                explicit_path = tok
+                            else:
+                                print("Usage: /export [path.md] [--full]", file=sys.stderr)
+                                bad_arg = True
+                                break
+                        if bad_arg:
+                            continue
+                        dest = session_ops.resolve_export_path(runtime.session, explicit_path)
+                        md_text = session_ops.export_markdown(runtime.session, include_tools=include_tools)
+                        try:
+                            write_bytes_atomic(dest, md_text.encode("utf-8"))
+                        except OSError as exc:
+                            print(f"btr: failed to export session to {dest}: {exc}", file=sys.stderr)
+                            continue
+                        mode_lbl = "full" if include_tools else "prose"
+                        print(f"Exported ({mode_lbl}) to {dest}", file=sys.stderr)
                         continue
                     case "/context":
                         safe_parent = sanitize_terminal_text(runtime.parent_id)
@@ -575,7 +667,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr import agy|copilot|all`, `btr mem ...`, `btr toolbox ...`, `btr sessions`."
+            "Subcommands: `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr toolbox ...`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -614,7 +706,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"mem", "toolbox", "import", "sessions"})
+_SUBCOMMANDS = frozenset({"mem", "ctx", "toolbox", "import", "sessions"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
@@ -681,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
             case "mem":
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
                 return mem_main(forwarded)
+            case "ctx":
+                return ctx_main(sub_argv)
             case "toolbox":
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
                 return toolbox_main(forwarded)

@@ -1,15 +1,21 @@
 """Ring 3 pure composable session workflows built strictly on Ring 2 (`SessionStore` + `Session`)."""
 from __future__ import annotations
 
+import datetime as _dt
+import json
 from dataclasses import dataclass
+from pathlib import Path
+from typing import assert_never
 
 from .session import Session, SessionStore
-from .types import AssistantItem, EventType, HarnessNote, UserItem
+from .types import AssistantItem, CustomItem, EventType, HarnessNote, ToolResultItem, UserItem
 
 __all__ = [
     "RewindResult",
+    "export_markdown",
     "fork",
     "rename",
+    "resolve_export_path",
     "rewind",
     "set_model",
 ]
@@ -129,3 +135,90 @@ def fork(store: SessionStore, session: Session, title: str | None = None) -> Ses
         },
     )
     return forked
+
+
+def _yaml_scalar(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def resolve_export_path(session: Session, explicit_path: str | None = None) -> Path:
+    """Resolve the destination `.md` file path for `/export [path.md]`."""
+    if explicit_path and explicit_path.strip():
+        raw = Path(explicit_path.strip()).expanduser()
+        return raw.resolve() if raw.is_absolute() else (session.workdir / raw).resolve()
+    if session.config.export_dir:
+        return (Path(session.config.export_dir).expanduser().resolve() / f"{session.session_id}.md")
+    return (session.workdir / f"{session.session_id}.md").resolve()
+
+
+def export_markdown(session: Session, *, include_tools: bool = False) -> str:
+    """Export *session* to clean Obsidian-ready Markdown with YAML frontmatter.
+
+    By default exports user/assistant prose only (skipping noisy tool outputs and `[btr]` meter notes);
+    pass `include_tools=True` (`--full`) to include shell commands, tool results, and harness notes.
+    """
+    m = session.meta
+    date_str = (
+        _dt.datetime.fromtimestamp(m.t0, _dt.UTC).strftime("%Y-%m-%d")
+        if m.t0 > 0
+        else _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%d")
+    )
+    title = m.title or session.session_id
+    model = m.model or session.config.model or ""
+    lines: list[str] = [
+        "---",
+        f"session_id: {_yaml_scalar(session.session_id)}",
+        f"title: {_yaml_scalar(title)}",
+        f"model: {_yaml_scalar(model)}",
+        f"date: {date_str}",
+        f"workdir: {_yaml_scalar(str(session.workdir))}",
+    ]
+    if m.parent_id:
+        lines.append(f"parent_id: {_yaml_scalar(m.parent_id)}")
+    lines.extend(["---", "", f"# {title}", ""])
+
+    blocks: list[str] = []
+    for item in session.transcript.items:
+        match item:
+            case UserItem(content=content):
+                text = content.strip()
+                if text:
+                    blocks.append(f"## User\n\n{text}")
+            case AssistantItem(content=content, tool_calls=calls):
+                parts: list[str] = []
+                text = content.strip()
+                if text:
+                    parts.append(text)
+                if include_tools and calls:
+                    call_lines = [
+                        f"- `{tc.description}`: `{tc.command}`" if tc.description else f"- `{tc.command}`"
+                        for tc in calls
+                    ]
+                    parts.append("**Tool Calls**\n" + "\n".join(call_lines))
+                if parts:
+                    blocks.append("## Assistant\n\n" + "\n\n".join(parts))
+            case ToolResultItem(call_id=cid, command=cmd, exit_code=rc, output=out):
+                if not include_tools:
+                    continue
+                head = f"### Tool Result (`{cid}`, exit `{rc}`)" + (f" — `{cmd}`" if cmd else "")
+                body = out.rstrip("\n")
+                blocks.append(f"{head}\n\n```text\n{body}\n```")
+            case HarnessNote(content=content):
+                if not include_tools:
+                    continue
+                text = content.strip()
+                if text:
+                    blocks.append(f"> {text}")
+            case CustomItem(role=role, data=data):
+                content_val = data.get("content")
+                body = content_val.strip() if isinstance(content_val, str) else json.dumps(dict(data), ensure_ascii=False)
+                if body:
+                    blocks.append(f"## {role.title()}\n\n{body}")
+            case _ as unreachable:
+                assert_never(unreachable)
+
+    if blocks:
+        lines.append("\n\n".join(blocks))
+    else:
+        lines.append("*(No conversation turns yet.)*")
+    return "\n".join(lines).rstrip() + "\n"

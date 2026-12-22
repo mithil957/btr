@@ -99,6 +99,7 @@ class Config:
     model: str | None = None
     reasoning_effort: ReasoningEffort | None = None
     workdir: str | None = None
+    export_dir: str | None = None
     shell_timeout_s: int = 120
     provider_timeout_s: int = 600
     tool_output_max_chars: int = 40_000
@@ -114,6 +115,7 @@ class Config:
         object.__setattr__(self, "model", _parse_optional_str("model", self.model))
         object.__setattr__(self, "reasoning_effort", _parse_reasoning_effort(self.reasoning_effort))
         object.__setattr__(self, "workdir", _parse_optional_str("workdir", self.workdir))
+        object.__setattr__(self, "export_dir", _parse_optional_str("export_dir", self.export_dir))
         object.__setattr__(self, "shell_timeout_s", _require_int("shell_timeout_s", self.shell_timeout_s, minimum=1))
         object.__setattr__(
             self, "provider_timeout_s", _require_int("provider_timeout_s", self.provider_timeout_s, minimum=1)
@@ -144,6 +146,7 @@ class Config:
             "model",
             "reasoning_effort",
             "workdir",
+            "export_dir",
             "shell_timeout_s",
             "provider_timeout_s",
             "tool_output_max_chars",
@@ -161,6 +164,7 @@ class Config:
             model=updates.get("model", cur.model),
             reasoning_effort=updates.get("reasoning_effort", cur.reasoning_effort),
             workdir=updates.get("workdir", cur.workdir),
+            export_dir=updates.get("export_dir", cur.export_dir),
             shell_timeout_s=updates.get("shell_timeout_s", cur.shell_timeout_s),
             provider_timeout_s=updates.get("provider_timeout_s", cur.provider_timeout_s),
             tool_output_max_chars=updates.get("tool_output_max_chars", cur.tool_output_max_chars),
@@ -179,6 +183,7 @@ _KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
         "model",
         "reasoning_effort",
         "workdir",
+        "export_dir",
         "shell_timeout_s",
         "provider_timeout_s",
         "tool_output_max_chars",
@@ -207,6 +212,7 @@ def dumps_config_toml(cfg: Config, *, comment_none: bool = True) -> str:
         ("model", cfg.model, "provider default when omitted or empty"),
         ("reasoning_effort", cfg.reasoning_effort.value if cfg.reasoning_effort else None, "none | minimal | low | medium | high | xhigh | max"),
         ("workdir", cfg.workdir, "session working directory (session config only)"),
+        ("export_dir", cfg.export_dir, "default directory for REPL /export Markdown files"),
         ("shell_timeout_s", cfg.shell_timeout_s, "default per-command shell timeout in seconds (>= 1)"),
         ("provider_timeout_s", cfg.provider_timeout_s, "per-turn provider timeout in seconds (>= 1)"),
         ("tool_output_max_chars", cfg.tool_output_max_chars, "middle-truncation limit (0 disables truncation)"),

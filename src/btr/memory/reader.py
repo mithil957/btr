@@ -298,6 +298,107 @@ class MemoryReader:
             "truncated": truncated,
         }
 
+    def session_events(
+        self,
+        session_id: str,
+        *,
+        source: str | None = None,
+        tail: int | None = None,
+        user_only: bool = False,
+        limit: int = 200,
+        max_chars: int = 0,
+    ) -> dict[str, Any]:
+        """Read a session's chronological event stream read-only (exact ID or unambiguous prefix)."""
+        if limit < 0:
+            raise ValueError(f"limit must be >= 0, got {limit}")
+        if tail is not None and tail < 1:
+            raise ValueError(f"tail must be >= 1, got {tail}")
+        if max_chars < 0:
+            raise ValueError(f"max_chars must be >= 0, got {max_chars}")
+
+        query_id = session_id.strip()
+        if not query_id:
+            raise ValueError("session_id cannot be empty")
+
+        params: list[Any] = [query_id]
+        src_clause = ""
+        if source:
+            src_clause = " AND source = ?"
+            params.append(source)
+
+        sess_rows = self._execute(
+            "SELECT source, session_id, cwd, title, model, parent_id, started_at, updated_at "
+            f"FROM sessions WHERE session_id = ?{src_clause} ORDER BY updated_at DESC",
+            params,
+        )
+        if not sess_rows:
+            like_params: list[Any] = [f"{query_id}%"]
+            if source:
+                like_params.append(source)
+            sess_rows = self._execute(
+                "SELECT source, session_id, cwd, title, model, parent_id, started_at, updated_at "
+                f"FROM sessions WHERE session_id LIKE ?{src_clause} ORDER BY updated_at DESC LIMIT 10",
+                like_params,
+            )
+        if not sess_rows:
+            src_note = f" in source {source!r}" if source else ""
+            raise ValueError(f"session {session_id!r} not found{src_note}")
+        if len(sess_rows) > 1:
+            choices = ", ".join(f"{r['session_id']}[{r['source']}]" for r in sess_rows[:5])
+            raise ValueError(f"ambiguous session {session_id!r} (pass --source or full ID): {choices}")
+
+        sess = dict(sess_rows[0])
+        ev_clauses = ["source = ?", "session_id = ?"]
+        ev_params: list[Any] = [sess["source"], sess["session_id"]]
+        if user_only:
+            ev_clauses.append("event_type = 'user'")
+        where_sql = " AND ".join(ev_clauses)
+
+        truncated = False
+        if tail is not None:
+            effective_lim = min(tail, limit) if limit > 0 else tail
+            raw_rows = self._execute(
+                f"SELECT seq, ts, event_type, role, content FROM events WHERE {where_sql} ORDER BY seq DESC LIMIT ?",
+                [*ev_params, effective_lim + 1],
+            )
+            truncated = len(raw_rows) > effective_lim
+            rows = list(reversed(raw_rows[:effective_lim]))
+        elif limit > 0:
+            raw_rows = self._execute(
+                f"SELECT seq, ts, event_type, role, content FROM events WHERE {where_sql} ORDER BY seq ASC LIMIT ?",
+                [*ev_params, limit + 1],
+            )
+            truncated = len(raw_rows) > limit
+            rows = raw_rows[:limit]
+        else:
+            rows = self._execute(
+                f"SELECT seq, ts, event_type, role, content FROM events WHERE {where_sql} ORDER BY seq ASC",
+                ev_params,
+            )
+
+        events: list[dict[str, Any]] = []
+        for r in rows:
+            content = str(r["content"] or "")
+            if max_chars > 0 and len(content) > max_chars:
+                omitted = len(content) - max_chars
+                content = content[:max_chars] + f"…[{omitted} chars truncated]"
+            events.append(
+                {
+                    "seq": int(r["seq"]),
+                    "ts": str(r["ts"] or ""),
+                    "event_type": str(r["event_type"] or ""),
+                    "role": str(r["role"] or ""),
+                    "content": content,
+                }
+            )
+
+        return {
+            "session": sess,
+            "events": events,
+            "event_count": len(events),
+            "truncated": truncated,
+        }
+
     def list_sessions(self, *, source: str | None = "btr", limit: int = 20) -> list[dict[str, Any]]:
         lim = max(1, int(limit))
         if source is None:
