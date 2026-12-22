@@ -68,6 +68,41 @@ Create `~/.btr/tools/<name>/` containing:
 
 Every discovered tool directory is automatically prepended to `PATH` inside `btr`'s shell (along with `BTR_PYTHON` pointing to the active Python interpreter).
 
+## Editor Integration (`btr acp` — Zed & Neovim)
+
+`btr acp` exposes a strictly zero-dependency **Agent Client Protocol (ACP v1)** JSON-RPC 2.0 server over `stdio`, running `btr`'s own autonomous shell tool and exposing `/fork`, `/rewind`, `/rename`, `/model`, `/export`, and `/context` as ACP slash commands.
+
+### Zed (`~/.config/zed/settings.json`)
+```json
+{
+  "agent_servers": {
+    "btr": {
+      "command": "btr",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+### Neovim (`codecompanion.nvim` ACP adapter example)
+```lua
+require("codecompanion").setup({
+  adapters = {
+    acp = {
+      btr = function()
+        return require("codecompanion.adapters").extend("acp", {
+          name = "btr",
+          formatted_name = "btr",
+          commands = {
+            default = { "btr", "acp" },
+          },
+        })
+      end,
+    },
+  },
+})
+```
+
 ## Tests & Static Checks
 
 ```bash

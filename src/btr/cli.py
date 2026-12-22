@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, session_ops
+from .acp import main as acp_main
 from .config import ensure_home, load_config, memory_db_path, write_bytes_atomic
 from .ctx import main as ctx_main
 from .events import HarnessEvent, ModelCallEvent, RunFinishedEvent, TextDeltaEvent
@@ -678,7 +679,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr view ...`, `btr toolbox ...`, `btr sessions`."
+            "Subcommands: `btr acp`, `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr view ...`, `btr toolbox ...`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -717,7 +718,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"mem", "ctx", "view", "toolbox", "import", "sessions"})
+_SUBCOMMANDS = frozenset({"acp", "mem", "ctx", "view", "toolbox", "import", "sessions"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
@@ -781,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
     subcmd, sub_argv, pre_home = _extract_subcommand_dispatch(args_list)
     if subcmd is not None:
         match subcmd:
+            case "acp":
+                return acp_main(sub_argv, default_home=pre_home)
             case "mem":
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
                 return mem_main(forwarded)
