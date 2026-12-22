@@ -64,6 +64,11 @@ _AVAILABLE_COMMANDS: list[dict[str, Any]] = [
         "input": {"hint": "[optional title]"},
     },
     {
+        "name": "merge",
+        "description": "Merge a forked branch into this session (squash by default, or --replay)",
+        "input": {"hint": "<branch_id> [--replay] [--summary \"...\"]"},
+    },
+    {
         "name": "rewind",
         "description": "Rewind conversation before 1-based user prompt #n (workspace files untouched)",
         "input": {"hint": "<turn_number>"},
@@ -344,9 +349,20 @@ class AcpServer:
             case "/context":
                 items_count = len(runtime.session.transcript.items) if runtime.session is not None else 0
                 meter = runtime.session.status_line() if runtime.session is not None else "[btr] (not started yet)"
+                related = runtime.related_sessions(limit=8)
+                children_ids = [str(r["session_id"]) for r in related["children"]]
+                sibling_ids = [str(r["session_id"]) for r in related["siblings"]]
+                extra = ""
+                if runtime.parent_id:
+                    extra += f"parent: {runtime.parent_id}\n"
+                if children_ids:
+                    extra += f"children: {', '.join(children_ids)} (inspect via `mem session <id>`)\n"
+                if sibling_ids:
+                    extra += f"siblings: {', '.join(sibling_ids)} (inspect via `mem session <id>`)\n"
                 reply = (
                     f"session: {runtime.session_id}\n"
                     f"title: {runtime.title or '(untitled)'}\n"
+                    f"{extra}"
                     f"backend: {runtime.provider.name} ({runtime.shell.shell_name})\n"
                     f"model: {runtime.model or f'({runtime.provider.name} default)'}\n"
                     f"transcript: {runtime.transcript_path}\n"
@@ -420,6 +436,64 @@ class AcpServer:
                     meta={"btr_forked_session_id": forked.session_id, "btr_parent_session_id": old_id},
                 )
                 return True, {"stopReason": "end_turn", "_meta": {"forkedSessionId": forked.session_id}}
+
+            case "/merge":
+                if runtime.session is None:
+                    await self._send_text_chunk(session_id, "(submit a prompt first before merging a branch)")
+                    return True, {"stopReason": "end_turn"}
+                try:
+                    m_tokens = shlex.split(rest) if rest else []
+                except ValueError as exc:
+                    await self._send_text_chunk(session_id, f"Error: invalid /merge arguments: {exc}")
+                    return True, {"stopReason": "end_turn"}
+                branch_query: str | None = None
+                merge_replay = False
+                merge_summary: str | None = None
+                mi = 0
+                while mi < len(m_tokens):
+                    tok = m_tokens[mi]
+                    if tok == "--replay":
+                        merge_replay = True
+                        mi += 1
+                    elif tok == "--summary" and mi + 1 < len(m_tokens):
+                        merge_summary = m_tokens[mi + 1]
+                        mi += 2
+                    elif tok.startswith("--summary="):
+                        merge_summary = tok.split("=", 1)[1]
+                        mi += 1
+                    elif not tok.startswith("-") and branch_query is None:
+                        branch_query = tok
+                        mi += 1
+                    else:
+                        await self._send_text_chunk(session_id, 'Usage: /merge <branch_id> [--replay] [--summary "..."]')
+                        return True, {"stopReason": "end_turn"}
+                if not branch_query:
+                    await self._send_text_chunk(session_id, 'Usage: /merge <branch_id> [--replay] [--summary "..."]')
+                    return True, {"stopReason": "end_turn"}
+                try:
+                    branch_id = runtime.store.resolve(branch_query)
+                    with runtime.store.open(branch_id) as branch_sess:
+                        merged = session_ops.merge(
+                            runtime.session,
+                            branch_sess,
+                            mode="replay" if merge_replay else "squash",
+                            summary=merge_summary,
+                        )
+                except (
+                    FileNotFoundError,
+                    InvalidSessionIdError,
+                    SessionBusy,
+                    TranscriptValidationError,
+                    ValueError,
+                    OSError,
+                ) as exc:
+                    await self._send_text_chunk(session_id, f"Error: {exc}")
+                    return True, {"stopReason": "end_turn"}
+                await self._send_text_chunk(
+                    session_id,
+                    f"Merged {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) from fork index {merged.fork_item_index}).",
+                )
+                return True, {"stopReason": "end_turn", "_meta": {"mergedBranchId": merged.branch_session_id, "mode": merged.mode}}
 
             case "/export":
                 if runtime.session is None:

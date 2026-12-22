@@ -239,6 +239,11 @@ class SessionRuntime:
             return self._session.memory_stats()
         return self.store.memory_stats()
 
+    def related_sessions(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
+        if self._session is not None:
+            return self._session.related_sessions(limit=limit)
+        return {"children": [], "siblings": []}
+
     def ensure_session(self) -> Session:
         """Materialize a pending session on disk and attach a Ring 1 `TurnEngine`."""
         if self._session is None:

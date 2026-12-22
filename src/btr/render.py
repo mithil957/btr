@@ -205,7 +205,7 @@ def render_banner(
             + _style(mem_part, color=color)
         )
     lines.append(rail + _style("workdir : ", DIM, color=color) + safe_workdir)
-    cmds = "/edit  /export  /resume  /rewind  /fork  /rename  /thinking  /context  /model  /new  /quit"
+    cmds = "/edit  /export  /resume  /rewind  /fork  /merge  /rename  /thinking  /context  /model  /new  /quit"
     lines.append(_style(" ╰─ ", DIM, color=color) + _style(cmds, DIM, color=color))
     return "\n".join(lines)
 

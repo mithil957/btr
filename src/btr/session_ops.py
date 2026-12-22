@@ -3,22 +3,37 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import assert_never
+from typing import Literal, assert_never
 
 from .session import Session, SessionStore
-from .types import AssistantItem, CustomItem, EventType, HarnessNote, ToolResultItem, UserItem
+from .types import AssistantItem, CustomItem, EventType, HarnessNote, ToolResultItem, TranscriptItem, UserItem
 
 __all__ = [
+    "MergeResult",
     "RewindResult",
     "export_markdown",
     "fork",
+    "merge",
     "rename",
     "resolve_export_path",
     "rewind",
     "set_model",
 ]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MergeResult:
+    """Outcome summary returned by `merge()`."""
+
+    branch_session_id: str
+    mode: Literal["squash", "replay"]
+    fork_item_index: int
+    merged_items: int
+    summary: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -111,8 +126,10 @@ def fork(store: SessionStore, session: Session, title: str | None = None) -> Ses
         provider=session.meta.provider,
         shell=session.meta.shell,
     )
+    fork_item_index = len(session.transcript.items)
     forked.update_meta(
         model=session.meta.model,
+        fork_item_index=fork_item_index,
         turn=session.meta.turn,
         model_calls=session.meta.model_calls,
         tool_calls=session.meta.tool_calls,
@@ -131,10 +148,154 @@ def fork(store: SessionStore, session: Session, title: str | None = None) -> Ses
         payload={
             "parent_session_id": session.session_id,
             "parent_turn": session.meta.turn,
+            "fork_item_index": fork_item_index,
             "items_copied": len(forked.transcript.items),
         },
     )
     return forked
+
+
+def _item_identity_key(item: TranscriptItem) -> tuple[str, str]:
+    match item:
+        case UserItem(id=iid):
+            return ("user", iid)
+        case AssistantItem(id=iid):
+            return ("assistant", iid)
+        case ToolResultItem(id=iid):
+            return ("tool", iid)
+        case HarnessNote(id=iid):
+            return ("harness", iid)
+        case CustomItem(role=role, data=data):
+            return (f"custom:{role}", json.dumps(dict(data), sort_keys=True, ensure_ascii=False))
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _common_prefix_len(left: Sequence[TranscriptItem], right: Sequence[TranscriptItem]) -> int:
+    n = min(len(left), len(right))
+    i = 0
+    while i < n and _item_identity_key(left[i]) == _item_identity_key(right[i]):
+        i += 1
+    return i
+
+
+def _resolve_fork_point(target: Session, branch: Session) -> int:
+    lcp = _common_prefix_len(target.transcript.items, branch.transcript.items)
+    recorded = branch.meta.fork_item_index
+    if branch.meta.parent_id == target.session_id and recorded is not None:
+        clamped = min(recorded, len(branch.transcript.items))
+        if lcp == 0 or lcp >= clamped:
+            return clamped
+    return lcp
+
+
+def _default_branch_summary(branch: Session, divergence: Sequence[TranscriptItem]) -> str:
+    for item in reversed(divergence):
+        if isinstance(item, AssistantItem) and item.content.strip():
+            text = item.content.strip()
+            return text if len(text) <= 1500 else text[:1497] + "..."
+    user_previews = [
+        it.content.strip().splitlines()[0][:120]
+        for it in divergence
+        if isinstance(it, UserItem) and it.content.strip()
+    ]
+    if user_previews:
+        return "Explored: " + "; ".join(user_previews[:3])
+    return f"Merged {len(divergence)} item(s) from {branch.session_id}"
+
+
+def _validate_replay_pairing(target_items: Sequence[TranscriptItem], divergence: Sequence[TranscriptItem]) -> None:
+    known_call_ids: set[str] = set()
+    for it in target_items:
+        if isinstance(it, AssistantItem):
+            for tc in it.tool_calls:
+                if tc.id:
+                    known_call_ids.add(tc.id)
+
+    div_call_ids: set[str] = set()
+    div_answered: set[str] = set()
+    for idx, it in enumerate(divergence):
+        if isinstance(it, AssistantItem):
+            for tc in it.tool_calls:
+                if tc.id:
+                    div_call_ids.add(tc.id)
+                    known_call_ids.add(tc.id)
+        elif isinstance(it, ToolResultItem) and it.call_id:
+            if it.call_id not in known_call_ids:
+                raise ValueError(
+                    f"replay merge failed: divergence item[{idx}] has tool result for unknown call_id {it.call_id!r}"
+                )
+            div_answered.add(it.call_id)
+
+    unanswered = sorted(div_call_ids - div_answered)
+    if unanswered:
+        raise ValueError(
+            f"replay merge failed: branch has unanswered tool_call(s) {unanswered} in divergence slice"
+        )
+
+
+def merge(
+    target: Session,
+    branch: Session,
+    *,
+    mode: Literal["squash", "replay"] = "squash",
+    summary: str | None = None,
+) -> MergeResult:
+    """Fold *branch*'s post-fork divergence into *target* (`squash` summary or verbatim `replay`)."""
+    if mode not in ("squash", "replay"):
+        raise ValueError(f"merge mode must be 'squash' or 'replay', got {mode!r}")
+    if target.session_id == branch.session_id:
+        raise ValueError("cannot merge a session into itself")
+
+    fork_idx = _resolve_fork_point(target, branch)
+    divergence = list(branch.transcript.items[fork_idx:])
+    if not divergence:
+        raise ValueError(f"branch {branch.session_id!r} has no new turns after fork point to merge")
+
+    branch_label = f"{branch.session_id} ({branch.meta.title})" if branch.meta.title else branch.session_id
+
+    if mode == "squash":
+        summary_text = (summary or "").strip() or _default_branch_summary(branch, divergence)
+        note_content = (
+            f"[merged branch {branch_label} — {len(divergence)} item(s) squashed]:\n"
+            f"{summary_text}\n"
+            f"(Full raw branch trace archived in memory.db; inspect via `mem session {branch.session_id}`.)"
+        )
+        new_items = [
+            *target.transcript.items,
+            HarnessNote(id=f"h_{uuid.uuid4().hex[:8]}", content=note_content),
+        ]
+        merged_count = len(divergence)
+    else:
+        _validate_replay_pairing(target.transcript.items, divergence)
+        summary_text = (summary or "").strip() or f"Replayed {len(divergence)} item(s) from {branch_label}"
+        header_note = HarnessNote(
+            id=f"h_{uuid.uuid4().hex[:8]}",
+            content=f"[merged branch {branch_label} via replay — {len(divergence)} item(s)]",
+        )
+        new_items = [*target.transcript.items, header_note, *divergence]
+        merged_count = len(divergence)
+
+    target.replace_transcript(
+        new_items,
+        reason=f"Merged branch {branch.session_id} ({mode}, {merged_count} item(s)): {summary_text[:200]}",
+        event_type=EventType.SESSION_MERGE,
+        payload={
+            "target_session_id": target.session_id,
+            "branch_session_id": branch.session_id,
+            "mode": mode,
+            "fork_item_index": fork_idx,
+            "merged_items": merged_count,
+            "summary": summary_text,
+        },
+    )
+    return MergeResult(
+        branch_session_id=branch.session_id,
+        mode=mode,
+        fork_item_index=fork_idx,
+        merged_items=merged_count,
+        summary=summary_text,
+    )
 
 
 def _yaml_scalar(value: str) -> str:

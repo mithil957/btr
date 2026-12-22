@@ -292,6 +292,15 @@ class Session:
         """Return `(sessions_count, events_count)` currently stored in `memory.db`."""
         return self.store.stats()
 
+    def related_sessions(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
+        """Return child forks and sibling branches linked via `parent_id` in `memory.db`."""
+        return self.store.list_related_sessions(
+            self.session_id,
+            parent_id=self.meta.parent_id,
+            source="btr",
+            limit=limit,
+        )
+
     def append_log(self, message: str) -> None:
         """Append a timestamped diagnostic line to `<session_dir>/log/harness.log`."""
         line = f"{time.strftime('%H:%M:%S')} {message}\n"

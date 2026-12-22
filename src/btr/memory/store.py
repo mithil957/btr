@@ -457,6 +457,33 @@ class MemoryStore:
         ).fetchone()
         return str(row["session_id"]) if row is not None else None
 
+    def list_related_sessions(
+        self,
+        session_id: str,
+        *,
+        parent_id: str = "",
+        source: str = "btr",
+        limit: int = 20,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return child forks and sibling branches linked via `parent_id`."""
+        lim = max(1, int(limit))
+        child_rows = self.conn.execute(
+            "SELECT session_id, title, updated_at FROM sessions "
+            "WHERE source = ? AND parent_id = ? ORDER BY updated_at DESC LIMIT ?",
+            (source, session_id, lim),
+        ).fetchall()
+        sibling_rows: list[sqlite3.Row] = []
+        if parent_id:
+            sibling_rows = self.conn.execute(
+                "SELECT session_id, title, updated_at FROM sessions "
+                "WHERE source = ? AND parent_id = ? AND session_id != ? ORDER BY updated_at DESC LIMIT ?",
+                (source, parent_id, session_id, lim),
+            ).fetchall()
+        return {
+            "children": [dict(r) for r in child_rows],
+            "siblings": [dict(r) for r in sibling_rows],
+        }
+
     def stats(self) -> tuple[int, int]:
         """Return `(sessions_count, events_count)` stored in memory.db."""
         s_count = int(self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])

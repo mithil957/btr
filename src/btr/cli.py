@@ -55,6 +55,7 @@ SLASH_COMMANDS = (
     "/resume",
     "/rewind",
     "/fork",
+    "/merge",
     "/rename",
     "/thinking",
     "/context",
@@ -382,6 +383,7 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                             "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
                             "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
                             "/fork [title]     Branch current conversation into a new session\n"
+                            "/merge <id> [--replay] [--summary \"...\"] Fold a forked branch into this session\n"
                             "/rename <title>   Set a custom title for the current session\n"
                             "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
                             "/context          Show session ID, transcript path, item count, and meter\n"
@@ -441,6 +443,19 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                     case "/context":
                         safe_parent = sanitize_terminal_text(runtime.parent_id)
                         parent_line = f"parent:     {safe_parent}\n" if safe_parent else ""
+                        related = runtime.related_sessions(limit=8)
+                        children_ids = [sanitize_terminal_text(str(r["session_id"])) for r in related["children"]]
+                        sibling_ids = [sanitize_terminal_text(str(r["session_id"])) for r in related["siblings"]]
+                        children_line = (
+                            f"children:   {', '.join(children_ids)}  (inspect via `mem session <id>`)\n"
+                            if children_ids
+                            else ""
+                        )
+                        siblings_line = (
+                            f"siblings:   {', '.join(sibling_ids)}  (inspect via `mem session <id>`)\n"
+                            if sibling_ids
+                            else ""
+                        )
                         safe_title = sanitize_terminal_text(runtime.title)
                         safe_model = sanitize_terminal_text(runtime.model)
                         safe_transcript = sanitize_terminal_text(str(runtime.transcript_path))
@@ -455,6 +470,8 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                             f"session:    {runtime.session_id}\n"
                             f"title:      {safe_title or '(untitled)'}\n"
                             f"{parent_line}"
+                            f"{children_line}"
+                            f"{siblings_line}"
                             f"backend:    {runtime.provider.name} ({runtime.shell.shell_name})\n"
                             f"model:      {safe_model or f'({runtime.provider.name} default)'}\n"
                             f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
@@ -503,6 +520,78 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                         state["show_thinking"] = runtime.config.show_thinking
                         _print_banner(runtime, resumed=False, err_color=err_color)
                         print(f"Forked from {old_id}. Run `/resume {old_id}` to jump back anytime.", file=sys.stderr)
+                        continue
+                    case "/merge":
+                        if runtime.session is None:
+                            print("(submit a prompt first before merging a branch)", file=sys.stderr)
+                            continue
+                        try:
+                            m_tokens = shlex.split(rest) if rest else []
+                        except ValueError as exc:
+                            print(f"btr: invalid /merge arguments: {exc}", file=sys.stderr)
+                            continue
+                        branch_query: str | None = None
+                        merge_replay = False
+                        merge_summary: str | None = None
+                        bad_merge = False
+                        mi = 0
+                        while mi < len(m_tokens):
+                            tok = m_tokens[mi]
+                            if tok == "--replay":
+                                merge_replay = True
+                                mi += 1
+                            elif tok == "--summary":
+                                if mi + 1 >= len(m_tokens):
+                                    print('Usage: /merge <branch_id> [--replay] [--summary "..."]', file=sys.stderr)
+                                    bad_merge = True
+                                    break
+                                merge_summary = m_tokens[mi + 1]
+                                mi += 2
+                            elif tok.startswith("--summary="):
+                                merge_summary = tok.split("=", 1)[1]
+                                mi += 1
+                            elif tok.startswith("-"):
+                                print(f"Usage: /merge <branch_id> [--replay] [--summary \"...\"] (unknown flag {tok!r})", file=sys.stderr)
+                                bad_merge = True
+                                break
+                            elif branch_query is None:
+                                branch_query = tok
+                                mi += 1
+                            else:
+                                print('Usage: /merge <branch_id> [--replay] [--summary "..."]', file=sys.stderr)
+                                bad_merge = True
+                                break
+                        if bad_merge or not branch_query:
+                            if not bad_merge:
+                                print('Usage: /merge <branch_id> [--replay] [--summary "..."]', file=sys.stderr)
+                            continue
+                        try:
+                            branch_id = runtime.store.resolve(branch_query)
+                            if branch_id == runtime.session_id:
+                                print("btr: cannot merge a session into itself.", file=sys.stderr)
+                                continue
+                            with runtime.store.open(branch_id) as branch_sess:
+                                merged = session_ops.merge(
+                                    runtime.session,
+                                    branch_sess,
+                                    mode="replay" if merge_replay else "squash",
+                                    summary=merge_summary,
+                                )
+                        except (
+                            FileNotFoundError,
+                            InvalidSessionIdError,
+                            SessionBusy,
+                            TranscriptValidationError,
+                            ValueError,
+                            OSError,
+                        ) as exc:
+                            print(f"btr: {exc}", file=sys.stderr)
+                            continue
+                        print(
+                            f"Merged {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) "
+                            f"from fork index {merged.fork_item_index}).",
+                            file=sys.stderr,
+                        )
                         continue
                     case "/rewind":
                         if runtime.session is None:

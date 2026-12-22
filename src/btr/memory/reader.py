@@ -422,6 +422,33 @@ class MemoryReader:
         )
         return str(rows[0]["session_id"]) if rows else None
 
+    def list_related_sessions(
+        self,
+        session_id: str,
+        *,
+        parent_id: str = "",
+        source: str = "btr",
+        limit: int = 20,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return child forks and sibling branches linked via `parent_id` read-only."""
+        lim = max(1, int(limit))
+        child_rows = self._execute(
+            "SELECT session_id, title, updated_at FROM sessions "
+            "WHERE source = ? AND parent_id = ? ORDER BY updated_at DESC LIMIT ?",
+            (source, session_id, lim),
+        )
+        sibling_rows: list[sqlite3.Row] = []
+        if parent_id:
+            sibling_rows = self._execute(
+                "SELECT session_id, title, updated_at FROM sessions "
+                "WHERE source = ? AND parent_id = ? AND session_id != ? ORDER BY updated_at DESC LIMIT ?",
+                (source, parent_id, session_id, lim),
+            )
+        return {
+            "children": [dict(r) for r in child_rows],
+            "siblings": [dict(r) for r in sibling_rows],
+        }
+
     def stats(self) -> tuple[int, int]:
         s_count = int(self._execute("SELECT COUNT(*) FROM sessions")[0][0])
         e_count = int(self._execute("SELECT COUNT(*) FROM events")[0][0])

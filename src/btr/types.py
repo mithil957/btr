@@ -49,6 +49,7 @@ class EventType(StrEnum):
     TRANSCRIPT_EDIT = "transcript_edit"
     REWIND = "rewind"
     SESSION_FORK = "session_fork"
+    SESSION_MERGE = "session_merge"
     SYSTEM = "system"
     CHECKPOINT = "checkpoint"
     ERROR = "error"
@@ -308,6 +309,7 @@ class SessionMeta:
     session_id: str
     workdir: str
     parent_id: str = ""
+    fork_item_index: int | None = None
     title: str = ""
     provider: str = ""
     shell: str = ""
@@ -327,7 +329,7 @@ class SessionMeta:
     provider_session_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "session_id": self.session_id,
             "parent_id": self.parent_id,
             "title": self.title,
@@ -349,6 +351,9 @@ class SessionMeta:
             "status": str(self.status),
             "provider_session_ids": list(self.provider_session_ids),
         }
+        if self.fork_item_index is not None:
+            d["fork_item_index"] = self.fork_item_index
+        return d
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -359,10 +364,17 @@ class SessionMeta:
             status = SessionStatus.IDLE
         raw_pids = data.get("provider_session_ids") or ()
         pids = tuple(str(x) for x in raw_pids if x) if isinstance(raw_pids, (list, tuple)) else ()
+        raw_fork_idx = data.get("fork_item_index")
+        fork_idx = (
+            raw_fork_idx
+            if isinstance(raw_fork_idx, int) and not isinstance(raw_fork_idx, bool) and raw_fork_idx >= 0
+            else None
+        )
         return cls(
             session_id=str(data.get("session_id") or ""),
             workdir=str(data.get("workdir") or ""),
             parent_id=str(data.get("parent_id") or ""),
+            fork_item_index=fork_idx,
             title=str(data.get("title") or ""),
             provider=str(data.get("provider") or ""),
             shell=str(data.get("shell") or ""),
