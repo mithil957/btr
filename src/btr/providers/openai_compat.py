@@ -48,6 +48,17 @@ __all__ = [
 ]
 
 _OPENAI_IMAGE_MIMES: frozenset[str] = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_PROMPT_CACHE_KEY_PROVIDERS: frozenset[str] = frozenset({"meta", "openai", "deepseek"})
+
+
+def _extract_session_id(session_header: str) -> str:
+    for line in session_header.splitlines():
+        s = line.strip()
+        if s.startswith("session_id:"):
+            val = s.split(":", 1)[1].strip()
+            if val:
+                return val
+    return ""
 
 
 def _shell_tool_schema(shell_name: str) -> list[dict[str, Any]]:
@@ -228,7 +239,11 @@ def build_openai_request_body(
     system_prompt = (
         prompt_text
         if prompt_text is not None
-        else render_prompt(shell_name=shell_name, response_mode="native_tool")
+        else render_prompt(
+            shell_name=shell_name,
+            response_mode="native_tool",
+            supports_vision=spec.supports_vision,
+        )
     ).strip()
     full_system = f"{system_prompt}\n\n{session_header.strip()}" if session_header.strip() else system_prompt
 
@@ -244,6 +259,10 @@ def build_openai_request_body(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+
+    session_id = _extract_session_id(session_header)
+    if session_id and spec.provider in _PROMPT_CACHE_KEY_PROVIDERS:
+        body["prompt_cache_key"] = session_id
 
     mapped_effort, toggle_enabled = map_reasoning_effort(spec, reasoning_effort)
     if toggle_enabled is True:
@@ -424,6 +443,9 @@ class OpenAICompatibleHttpProvider(Provider):
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
         }
+        session_id = _extract_session_id(session_header)
+        if session_id:
+            headers["X-Session-ID"] = session_id
         client = self._ensure_client()
 
         text_parts: list[str] = []

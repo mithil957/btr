@@ -212,7 +212,7 @@ def build_gemini_request_body(
     system_prompt = (
         prompt_text
         if prompt_text is not None
-        else render_prompt(shell_name=shell_name, response_mode="native_tool")
+        else render_prompt(shell_name=shell_name, response_mode="native_tool", supports_vision=True)
     ).strip()
     full_system = f"{system_prompt}\n\n{session_header.strip()}" if session_header.strip() else system_prompt
 

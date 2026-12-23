@@ -578,6 +578,52 @@ class TestOpenAICompatibleProviderAndGeminiHardening(unittest.TestCase):
         tr = ToolResultItem(id="t1", call_id="c1", output="ok")
         self.assertEqual(tr.call_id, "c1")
 
+    def test_prompt_vision_hint_and_sticky_cache_routing(self) -> None:
+        from btr.providers.base import render_prompt
+        from btr.providers.openai_compat import build_openai_request_body
+
+        text_only = render_prompt(shell_name="bash -c", response_mode="agy_finish_tool", supports_vision=False)
+        self.assertNotIn("view <path>", text_only)
+        self.assertIn("tool_calls", text_only)
+
+        vision_native = render_prompt(shell_name="bash -c", response_mode="native_tool", supports_vision=True)
+        self.assertIn("view <path>", vision_native)
+        self.assertNotIn("empty `tool_calls` array", vision_native)
+
+        spec = resolve_model_spec("meta", "muse-spark-1.3")
+        body = build_openai_request_body(
+            [{"role": "user", "content": "hi"}],
+            spec=spec,
+            session_header="[SESSION CONTEXT]\nsession_id: sess-sticky-42\nworkdir: /tmp",
+        )
+        self.assertEqual(body.get("prompt_cache_key"), "sess-sticky-42")
+        self.assertIn("view <path>", body["messages"][0]["content"])
+
+        seen_headers: list[dict[str, str]] = []
+
+        def _hdr_handler(req: httpx.Request) -> httpx.Response:
+            seen_headers.append(dict(req.headers))
+            return httpx.Response(
+                200,
+                content=_sse_openai([{"choices": [{"delta": {"content": "ok"}}]}]),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        prov = OpenAICompatibleHttpProvider(
+            provider_name="meta",
+            api_key="fake",
+            model="muse-spark-1.3",
+            transport=httpx.MockTransport(_hdr_handler),
+        )
+        asyncio.run(
+            prov.step(
+                [{"role": "user", "content": "hi"}],
+                session_header="[SESSION CONTEXT]\nsession_id: sess-sticky-42",
+            )
+        )
+        asyncio.run(prov.close())
+        self.assertEqual(seen_headers[0].get("x-session-id"), "sess-sticky-42")
+
 
 if __name__ == "__main__":
     unittest.main()

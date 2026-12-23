@@ -123,8 +123,13 @@ def runtime_subdir_key(shell_name: str, prompt_body: str) -> str:
     return f"{slug}-{digest}"
 
 
-def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_finish_tool") -> str:
-    """Render the minimal btr system prompt for the active shell and provider protocol."""
+def render_prompt(
+    *,
+    shell_name: str = "bash -c",
+    response_mode: str = "agy_finish_tool",
+    supports_vision: bool = False,
+) -> str:
+    """Render the minimal btr system prompt for the active shell, provider protocol, and vision capability."""
     template = importlib.resources.files("btr").joinpath("prompt.md").read_text(encoding="utf-8").strip()
 
     is_pwsh = "pwsh" in shell_name.lower() or "powershell" in shell_name.lower()
@@ -141,25 +146,45 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
             "and read `LOG` later."
         )
 
+    json_action_bullets = (
+        "- To run one or more shell commands in the target working directory, return `tool_calls` "
+        "(each with `command`, concise active-voice `description`, and optional `timeout_s`) and an "
+        "optional short progress `message`.\n"
+        "- When the task is complete, return an empty `tool_calls` array `[]` and put your complete "
+        "final answer in `message`."
+    )
+
     if response_mode == "raw_json":
         response_instructions = (
             "Respond on every turn with ONLY a single raw JSON object (no markdown fences, no prose outside the JSON) "
             'matching `{"message": "...", "tool_calls": [{"command": "...", "description": "...", "timeout_s": 120}]}` '
-            "(`timeout_s` is optional). Never invoke any built-in CLI tools; always emit shell commands inside `tool_calls`."
+            "(`timeout_s` is optional). Never invoke any built-in CLI tools; always emit shell commands inside `tool_calls`.\n"
+            f"{json_action_bullets}"
         )
     elif response_mode == "native_tool":
         response_instructions = (
-            "Use the declared `shell` tool whenever you need to run shell commands, inspect files, or edit code. "
-            "When the task is complete, respond directly in plain text with no tool calls."
+            "Use the declared `shell` tool whenever you need to run shell commands, inspect files, or edit code "
+            "(each call takes `command`, a concise active-voice `description`, and optional `timeout_s`).\n"
+            "- When the task is complete, respond directly in plain text with no tool calls."
         )
     else:
         response_instructions = (
             "Respond on every turn via the `finish` tool using the JSON schema:\n"
-            "- Never call any other declared tool besides `finish`."
+            "- Never call any other declared tool besides `finish`.\n"
+            f"{json_action_bullets}"
         )
 
-    return template.replace("{{RESPONSE_INSTRUCTIONS}}", response_instructions).replace(
-        "{{SHELL_INSTRUCTIONS}}", shell_instructions
+    vision_instructions = (
+        "\n- To visually inspect local images or PDFs (PNG, JPEG, GIF, WebP, PDF), run `view <path>` "
+        "in the shell; it attaches the file directly to your next turn."
+        if supports_vision
+        else ""
+    )
+
+    return (
+        template.replace("{{RESPONSE_INSTRUCTIONS}}", response_instructions)
+        .replace("{{SHELL_INSTRUCTIONS}}", shell_instructions)
+        .replace("{{VISION_INSTRUCTIONS}}", vision_instructions)
     )
 
 
