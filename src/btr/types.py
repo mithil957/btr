@@ -12,6 +12,10 @@ class ProviderKind(StrEnum):
     AGY = "agy"
     COPILOT = "copilot"
     GEMINI = "gemini"
+    META = "meta"
+    DEEPSEEK = "deepseek"
+    MIMO = "mimo"
+    OPENAI = "openai"
 
 
 class ShellKind(StrEnum):
@@ -75,6 +79,7 @@ class ToolCall:
     command: str
     description: str
     timeout_s: int | None = None
+    thought_signature: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -85,6 +90,8 @@ class ToolCall:
         }
         if self.timeout_s is not None:
             d["timeout_s"] = self.timeout_s
+        if self.thought_signature:
+            d["thought_signature"] = self.thought_signature
         return d
 
     @classmethod
@@ -97,12 +104,20 @@ class ToolCall:
             raise ValueError(f"tool_call.timeout_s must be an integer, got {type(raw_t).__name__}")
         else:
             timeout_s = raw_t
+        raw_sig = data.get("thought_signature")
+        if raw_sig is None:
+            thought_sig = ""
+        elif not isinstance(raw_sig, str):
+            raise ValueError(f"tool_call.thought_signature must be a string, got {type(raw_sig).__name__}")
+        else:
+            thought_sig = raw_sig
         return cls(
             id=str(data.get("id") or ""),
             name=str(data.get("name") or "shell"),
             command=str(data.get("command") or ""),
             description=str(data.get("description") or ""),
             timeout_s=timeout_s,
+            thought_signature=thought_sig,
         )
 
 

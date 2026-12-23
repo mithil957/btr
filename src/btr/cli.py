@@ -613,7 +613,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         "--reasoning-effort",
         choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
         default=None,
-        help="Optional reasoning effort level (Copilot CLI)",
+        help="Optional reasoning effort level (HTTP providers & Copilot CLI)",
     )
     p.add_argument("--workdir", default=None, help="Target working directory for shell commands (default: cwd)")
     p.add_argument("--max-turns", type=int, default=None, help="Max loop turns for this run")

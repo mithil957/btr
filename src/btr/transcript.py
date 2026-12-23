@@ -88,12 +88,23 @@ def _parse_tool_call(raw_tc: Any, item_idx: int, tc_idx: int) -> ToolCall:
     else:
         timeout_s = raw_timeout
 
+    raw_sig = raw_tc.get("thought_signature")
+    if raw_sig is None:
+        thought_sig = ""
+    elif not isinstance(raw_sig, str):
+        raise TranscriptValidationError(
+            f"{prefix}.thought_signature must be a string, got {type(raw_sig).__name__}"
+        )
+    else:
+        thought_sig = raw_sig
+
     return ToolCall(
         id=tc_id,
         name=tc_name or "shell",
         command=raw_tc["command"],
         description=tc_desc,
         timeout_s=timeout_s,
+        thought_signature=thought_sig,
     )
 
 

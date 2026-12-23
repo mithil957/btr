@@ -14,12 +14,14 @@ from .base import (
 )
 from .copilot import CopilotProvider
 from .gemini import GeminiHttpProvider
+from .openai_compat import OpenAICompatibleHttpProvider
 from .replay import ReplayCallRecord, ReplayProvider
 
 __all__ = [
     "AgyProvider",
     "CopilotProvider",
     "GeminiHttpProvider",
+    "OpenAICompatibleHttpProvider",
     "Provider",
     "ProviderError",
     "ProviderRequestError",

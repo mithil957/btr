@@ -6,11 +6,13 @@ import shutil
 from pathlib import Path
 from typing import Protocol
 
+from .auth import resolve_api_key
 from .config import Config
 from .protocols import Provider, ShellExecutor
 from .providers.agy import AgyProvider
 from .providers.copilot import CopilotProvider
 from .providers.gemini import GeminiHttpProvider
+from .providers.openai_compat import OpenAICompatibleHttpProvider
 from .shell import PosixBashExecutor, PowerShellExecutor
 
 __all__ = [
@@ -63,12 +65,27 @@ def _make_copilot_provider(*, home: Path, config: Config, shell_name: str) -> Pr
 
 
 def _make_gemini_provider(*, home: Path, config: Config, shell_name: str) -> Provider:
-    _ = home
     return GeminiHttpProvider(
+        home=home,
         model=config.model,
+        reasoning_effort=config.reasoning_effort.value if config.reasoning_effort else None,
         shell_name=shell_name,
         timeout_s=config.provider_timeout_s,
     )
+
+
+def _make_openai_compat_factory(provider_name: str) -> ProviderFactory:
+    def _factory(*, home: Path, config: Config, shell_name: str) -> Provider:
+        return OpenAICompatibleHttpProvider(
+            provider_name=provider_name,
+            home=home,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort.value if config.reasoning_effort else None,
+            shell_name=shell_name,
+            timeout_s=config.provider_timeout_s,
+        )
+
+    return _factory
 
 
 def _make_bash_shell() -> ShellExecutor:
@@ -87,6 +104,10 @@ PROVIDER_REGISTRY: dict[str, ProviderFactory] = {
     "agy": _make_agy_provider,
     "copilot": _make_copilot_provider,
     "gemini": _make_gemini_provider,
+    "meta": _make_openai_compat_factory("meta"),
+    "deepseek": _make_openai_compat_factory("deepseek"),
+    "mimo": _make_openai_compat_factory("mimo"),
+    "openai": _make_openai_compat_factory("openai"),
 }
 
 SHELL_REGISTRY: dict[str, ShellFactory] = {
@@ -127,9 +148,11 @@ def registered_shells() -> tuple[str, ...]:
     return tuple(SHELL_REGISTRY.keys())
 
 
-def resolve_provider_name(pref: str | None = None) -> str:
+def resolve_provider_name(pref: str | None = None, *, home: Path | None = None) -> str:
     """Resolve `auto` or an explicit provider name against `PROVIDER_REGISTRY`."""
     name = (pref or "auto").strip().lower()
+    if name == "google" and "gemini" in PROVIDER_REGISTRY:
+        return "gemini"
     if name in PROVIDER_REGISTRY:
         return name
     if name != "auto":
@@ -139,12 +162,16 @@ def resolve_provider_name(pref: str | None = None) -> str:
         for cand in ("copilot", "agy"):
             if cand in PROVIDER_REGISTRY and shutil.which(cand):
                 return cand
+        for http_cand in ("meta", "deepseek", "gemini", "openai", "mimo"):
+            if http_cand in PROVIDER_REGISTRY and resolve_api_key(http_cand, home=home):
+                return http_cand
         return "copilot" if "copilot" in PROVIDER_REGISTRY else next(iter(PROVIDER_REGISTRY))
     for cand in ("agy", "copilot"):
         if cand in PROVIDER_REGISTRY and shutil.which(cand):
             return cand
-    if "gemini" in PROVIDER_REGISTRY and (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
-        return "gemini"
+    for http_cand in ("gemini", "meta", "deepseek", "openai", "mimo"):
+        if http_cand in PROVIDER_REGISTRY and resolve_api_key(http_cand, home=home):
+            return http_cand
     return "agy" if "agy" in PROVIDER_REGISTRY else next(iter(PROVIDER_REGISTRY))
 
 
@@ -156,7 +183,7 @@ def create_provider(
     shell_name: str,
 ) -> Provider:
     """Instantiate a `Provider` via `PROVIDER_REGISTRY`."""
-    resolved = resolve_provider_name(pref if pref is not None else config.provider.value)
+    resolved = resolve_provider_name(pref if pref is not None else config.provider.value, home=home)
     return PROVIDER_REGISTRY[resolved](home=home, config=config, shell_name=shell_name)
 
 

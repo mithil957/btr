@@ -5,7 +5,8 @@ A minimal Python (3.13+) agent harness (lean pure-Python core deps: `httpx`, `ri
 * **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
 * **Hatchery's Bitter Lesson memory:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), exposed read-only via `mem` (`describe`, `search`, `query`).
 * **CLI-native `toolbox` discovery:** standalone executables (POSIX scripts + Windows `.cmd` wrappers) and `TOOL.md` docs on `PATH` (`toolbox list`, `toolbox search`, `toolbox show`), with `mem` as Tool #1.
-* **Bare CLI backends:**
+* **Direct HTTP & CLI backends:**
+  * **Direct HTTP (`--provider meta|deepseek|mimo|openai|gemini`):** async `httpx` SSE streaming with native `shell` function calling, multimodal `view` attachments, prompt-cache accounting, ETag-cached `models.dev` catalog + `~/.btr/models.json` overrides, and `~/.btr/auth.json` (`0600`) / env-var credentials.
   * **Antigravity (`--provider agy`):** persistent `agy --agent btr-bare --input-format stream-json --output-format stream-json --json-schema ...` in `~/.btr/agy-runtime`.
   * **GitHub Copilot CLI (`--provider copilot`):** isolated `copilot --agent btr-bare --excluded-tools skill sql --disable-builtin-mcps ...` (0 built-in tools) in `~/.btr/copilot-runtime`, with piped `stdin` prompt delivery and `--resume` prompt caching (auto-resetting whenever `transcript.json` is edited).
 

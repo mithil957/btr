@@ -1,25 +1,20 @@
-"""Direct Gemini Developer API (`v1beta`) async HTTP provider with SSE streaming, native tool calling, and vision.
-
-Requires the optional `http` extra (`httpx>=0.28`): `uv pip install 'btr[http]'`.
-Core `btr` remains strictly zero-dependency because `httpx` is imported lazily inside this module.
-"""
+"""Direct Gemini Developer API (`v1beta`) async HTTP provider with SSE streaming, native tool calling, and vision."""
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
-import os
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, assert_never
 
+from ..auth import redact_secret, resolve_api_key
 from ..events import TextDeltaEvent, ThoughtDeltaEvent
+from ..models import ModelSpec, map_reasoning_effort, resolve_model_spec
 from ..protocols import StreamStepItem
 from ..transcript import parse_transcript_item
 from ..types import (
-    ALLOWED_ATTACHMENT_MIME_TYPES,
     AssistantItem,
     Attachment,
     CustomItem,
@@ -31,7 +26,6 @@ from ..types import (
     Usage,
     UserItem,
 )
-from ..view import MAX_ATTACHMENT_BYTES
 from .base import (
     Provider,
     ProviderError,
@@ -39,6 +33,15 @@ from .base import (
     ProviderTransientError,
     parse_timeout_s,
     render_prompt,
+)
+from .http_common import (
+    classify_http_status as _classify_http_status_generic,
+)
+from .http_common import (
+    extract_http_error_detail,
+    import_httpx,
+    iter_sse_json,
+    read_attachment_base64,
 )
 
 __all__ = [
@@ -50,31 +53,12 @@ __all__ = [
 ]
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-
-_TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504, 529})
-_REQUEST_HTTP_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 413, 422})
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 
-def _import_httpx() -> Any:
-    try:
-        import httpx
-    except ImportError as exc:
-        raise ProviderError(
-            "Direct Gemini HTTP provider requires optional dependency `httpx`. "
-            "Install it with: uv pip install 'btr[http]' (or pip install 'btr[http]')."
-        ) from exc
-    return httpx
-
-
-def classify_http_status(status_code: int, detail: str) -> ProviderError:
+def classify_http_status(status_code: int, detail: str, *, secret: str | None = None) -> ProviderError:
     """Map an HTTP response status code directly to `ProviderTransientError` or `ProviderRequestError`."""
-    msg = f"Gemini HTTP {status_code}: {detail.strip()}" if detail.strip() else f"Gemini HTTP {status_code}"
-    if status_code in _TRANSIENT_HTTP_CODES or status_code >= 500:
-        return ProviderTransientError(msg)
-    if status_code in _REQUEST_HTTP_CODES or 400 <= status_code < 500:
-        return ProviderRequestError(msg)
-    return ProviderError(msg)
+    return _classify_http_status_generic(status_code, detail, provider_label="Gemini", secret=secret)
 
 
 def _shell_tool_declaration(shell_name: str) -> list[dict[str, Any]]:
@@ -111,20 +95,14 @@ def _shell_tool_declaration(shell_name: str) -> list[dict[str, Any]]:
     ]
 
 
-def _encode_attachment_part(att: Attachment) -> dict[str, Any]:
-    if att.mime_type not in ALLOWED_ATTACHMENT_MIME_TYPES:
-        return {"text": f"[btr] skipped attachment with unsupported mime_type {att.mime_type!r}"}
-    path = Path(att.path)
-    try:
-        if not path.is_file():
-            return {"text": f"[btr] attachment is not a regular file: {att.path}"}
-        size = path.stat().st_size
-        if size <= 0 or size > MAX_ATTACHMENT_BYTES:
-            return {"text": f"[btr] attachment {att.path} size {size} bytes out of allowed range"}
-        raw = path.read_bytes()
-    except OSError as exc:
-        return {"text": f"[btr] could not read attachment {att.path}: {exc}"}
-    b64 = base64.b64encode(raw).decode("ascii")
+def _encode_attachment_part(
+    att: Attachment,
+    *,
+    cache: dict[tuple[str, int, int], str] | None = None,
+) -> dict[str, Any]:
+    b64, err = read_attachment_base64(att, cache=cache)
+    if err is not None or b64 is None:
+        return {"text": err or f"[btr] could not encode attachment {att.path}"}
     return {
         "inlineData": {
             "mimeType": att.mime_type,
@@ -146,8 +124,9 @@ def _transcript_to_gemini_contents(
     items: Sequence[TranscriptItem | Mapping[str, Any]],
     *,
     thought_signatures: Mapping[str, str] | None = None,
+    attachment_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Convert canonical `TranscriptItem`s into Gemini `contents` with native functionCall/functionResponse and vision parts."""
+    """Convert canonical `TranscriptItem`s into Gemini `contents`, guaranteeing a valid `user`-first sequence."""
     contents: list[dict[str, Any]] = []
     sigs = thought_signatures or {}
 
@@ -177,8 +156,9 @@ def _transcript_to_gemini_contents(
                             "args": args,
                         }
                     }
-                    if tc.id and tc.id in sigs:
-                        fc_part["thoughtSignature"] = sigs[tc.id]
+                    sig = tc.thought_signature or (sigs.get(tc.id, "") if tc.id else "")
+                    if sig:
+                        fc_part["thoughtSignature"] = sig
                     parts.append(fc_part)
                 if not parts:
                     parts.append({"text": ""})
@@ -199,7 +179,7 @@ def _transcript_to_gemini_contents(
                     }
                 ]
                 for att in atts:
-                    parts.append(_encode_attachment_part(att))
+                    parts.append(_encode_attachment_part(att, cache=attachment_cache))
                 _append_content(contents, "user", parts)
             case HarnessNote(content=content):
                 if content.strip():
@@ -211,8 +191,8 @@ def _transcript_to_gemini_contents(
             case _ as unreachable:
                 assert_never(unreachable)
 
-    if not contents:
-        contents.append({"role": "user", "parts": [{"text": "Continue."}]})
+    if not contents or contents[0]["role"] != "user":
+        contents.insert(0, {"role": "user", "parts": [{"text": "Continue."}]})
     return contents
 
 
@@ -223,7 +203,10 @@ def build_gemini_request_body(
     shell_name: str = "bash -c",
     prompt_text: str | None = None,
     include_thoughts: bool = True,
+    reasoning_effort: str | None = None,
+    spec: ModelSpec | None = None,
     thought_signatures: Mapping[str, str] | None = None,
+    attachment_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON payload for Gemini `models/{model}:streamGenerateContent?alt=sse`."""
     system_prompt = (
@@ -235,32 +218,39 @@ def build_gemini_request_body(
 
     body: dict[str, Any] = {
         "systemInstruction": {"parts": [{"text": full_system}]},
-        "contents": _transcript_to_gemini_contents(items, thought_signatures=thought_signatures),
+        "contents": _transcript_to_gemini_contents(
+            items,
+            thought_signatures=thought_signatures,
+            attachment_cache=attachment_cache,
+        ),
         "tools": _shell_tool_declaration(shell_name),
     }
-    if include_thoughts:
-        body["generationConfig"] = {"thinkingConfig": {"includeThoughts": True}}
+
+    thinking_cfg: dict[str, Any] = {}
+    if reasoning_effort is not None:
+        if spec is not None:
+            mapped_level, toggle = map_reasoning_effort(spec, reasoning_effort)
+        else:
+            norm = reasoning_effort.strip().lower()
+            if norm in ("none", "off"):
+                mapped_level, toggle = None, False
+            else:
+                mapped_level, toggle = norm, None
+
+        if toggle is False:
+            # Explicit reasoning disable: omit thinkingConfig cleanly.
+            thinking_cfg = {}
+        else:
+            if include_thoughts:
+                thinking_cfg["includeThoughts"] = True
+            if mapped_level:
+                thinking_cfg["thinkingLevel"] = mapped_level
+    elif include_thoughts and (spec is None or spec.reasoning or not spec.id):
+        thinking_cfg["includeThoughts"] = True
+
+    if thinking_cfg:
+        body["generationConfig"] = {"thinkingConfig": thinking_cfg}
     return body
-
-
-def _extract_error_detail(raw_body: str) -> str:
-    txt = raw_body.strip()
-    if not txt:
-        return ""
-    try:
-        parsed = json.loads(txt)
-    except ValueError:
-        return txt[:500]
-    if isinstance(parsed, dict):
-        err = parsed.get("error")
-        if isinstance(err, dict):
-            msg = str(err.get("message") or "").strip()
-            status = str(err.get("status") or "").strip()
-            if status and msg:
-                return f"{status}: {msg}"
-            if msg:
-                return msg
-    return txt[:500]
 
 
 class GeminiHttpProvider(Provider):
@@ -275,6 +265,8 @@ class GeminiHttpProvider(Provider):
         api_key: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
+        reasoning_effort: str | None = None,
+        home: Path | None = None,
         shell_name: str = "bash -c",
         prompt_text: str | None = None,
         timeout_s: int = 600,
@@ -282,41 +274,50 @@ class GeminiHttpProvider(Provider):
         transport: Any = None,
     ) -> None:
         self._explicit_api_key = api_key
+        self._explicit_base_url = base_url
+        self.home = home
         self.model = model
-        self.base_url = (
-            (base_url or os.environ.get("BTR_GEMINI_BASE_URL") or DEFAULT_GEMINI_BASE_URL).rstrip("/")
-        )
+        self.reasoning_effort = reasoning_effort
         self.shell_name = shell_name
         self.prompt_text = prompt_text
         self.timeout_s = max(1, int(timeout_s))
         self.include_thoughts = include_thoughts
         self._transport = transport
 
+        spec = self._current_spec()
+        self.base_url = (spec.base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+
         self._client: Any = None
         self._active_response: Any = None
         self._cancel_tasks: set[asyncio.Task[Any]] = set()
         self._thought_signatures: dict[str, str] = {}
+        self._attachment_cache: dict[tuple[str, int, int], str] = {}
+
+    def _current_spec(self) -> ModelSpec:
+        spec = resolve_model_spec(
+            "gemini",
+            self.model,
+            home=self.home,
+            base_url=self._explicit_base_url,
+        )
+        self.base_url = (spec.base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+        return spec
 
     def _resolve_api_key(self) -> str:
-        key = (
-            self._explicit_api_key
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
-            or ""
-        ).strip()
+        key = resolve_api_key("gemini", explicit=self._explicit_api_key, home=self.home)
         if not key:
             raise ProviderRequestError(
-                "Gemini API key not found. Export `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) to use `--provider gemini`."
+                "Gemini API key not found. Export `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) or add `google` to ~/.btr/auth.json."
             )
         return key
 
     def _effective_model(self) -> str:
         raw = (self.model or DEFAULT_GEMINI_MODEL).strip()
-        return raw.removeprefix("models/")
+        return raw.removeprefix("google/").removeprefix("gemini/").removeprefix("models/")
 
     def _ensure_client(self) -> Any:
         if self._client is None:
-            httpx = _import_httpx()
+            httpx = import_httpx("Direct Gemini HTTP")
             kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(
                     connect=30.0,
@@ -333,6 +334,7 @@ class GeminiHttpProvider(Provider):
     def set_model(self, model: str | None) -> None:
         self.model = model
         self._thought_signatures.clear()
+        self._current_spec()
 
     async def stream_step(
         self,
@@ -342,8 +344,9 @@ class GeminiHttpProvider(Provider):
         reset: bool = False,
     ) -> AsyncIterator[StreamStepItem]:
         """Stream incremental `ThoughtDeltaEvent`/`TextDeltaEvent` chunks and yield the final `TurnResult`."""
-        httpx = _import_httpx()
+        httpx = import_httpx("Direct Gemini HTTP")
         api_key = self._resolve_api_key()
+        spec = self._current_spec()
         model_slug = self._effective_model()
         if reset:
             self._thought_signatures.clear()
@@ -355,7 +358,10 @@ class GeminiHttpProvider(Provider):
             shell_name=self.shell_name,
             prompt_text=self.prompt_text,
             include_thoughts=self.include_thoughts,
+            reasoning_effort=self.reasoning_effort,
+            spec=spec,
             thought_signatures=self._thought_signatures,
+            attachment_cache=self._attachment_cache,
         )
         headers = {
             "x-goog-api-key": api_key,
@@ -384,69 +390,32 @@ class GeminiHttpProvider(Provider):
                     try:
                         if response.status_code != 200:
                             raw_err = (await response.aread()).decode("utf-8", errors="replace")
-                            raise classify_http_status(response.status_code, _extract_error_detail(raw_err))
+                            detail = extract_http_error_detail(raw_err, secret=api_key)
+                            raise classify_http_status(response.status_code, detail, secret=api_key)
 
-                        data_buf: list[str] = []
-                        async for raw_line in response.aiter_lines():
-                            line = raw_line.rstrip("\r")
-                            if not line:
-                                if not data_buf:
-                                    continue
-                                payload_str = "\n".join(data_buf).strip()
-                                data_buf.clear()
-                                if not payload_str or payload_str == "[DONE]":
-                                    continue
-                                try:
-                                    chunk = json.loads(payload_str)
-                                except ValueError:
-                                    continue
-                                if not isinstance(chunk, dict):
-                                    continue
-                                saw_any_chunk = True
-                                for delta in self._ingest_chunk(
-                                    chunk,
-                                    text_parts=text_parts,
-                                    thought_parts=thought_parts,
-                                    tool_calls=tool_calls,
-                                    usage_out=last_usage,
-                                ):
-                                    yield delta
-                                if chunk.get("modelVersion"):
-                                    resolved_model = str(chunk["modelVersion"])
-                                continue
-
-                            if line.startswith("data:"):
-                                data_buf.append(line[5:].lstrip())
-
-                        # Handle any trailing SSE payload if stream closed without trailing blank line.
-                        if data_buf:
-                            payload_str = "\n".join(data_buf).strip()
-                            if payload_str and payload_str != "[DONE]":
-                                with contextlib.suppress(ValueError):
-                                    chunk = json.loads(payload_str)
-                                    if isinstance(chunk, dict):
-                                        saw_any_chunk = True
-                                        for delta in self._ingest_chunk(
-                                            chunk,
-                                            text_parts=text_parts,
-                                            thought_parts=thought_parts,
-                                            tool_calls=tool_calls,
-                                            usage_out=last_usage,
-                                        ):
-                                            yield delta
-                                        if chunk.get("modelVersion"):
-                                            resolved_model = str(chunk["modelVersion"])
+                        async for chunk in iter_sse_json(response):
+                            saw_any_chunk = True
+                            for delta in self._ingest_chunk(
+                                chunk,
+                                text_parts=text_parts,
+                                thought_parts=thought_parts,
+                                tool_calls=tool_calls,
+                                usage_out=last_usage,
+                            ):
+                                yield delta
+                            if chunk.get("modelVersion"):
+                                resolved_model = str(chunk["modelVersion"])
                     finally:
                         if self._active_response is response:
                             self._active_response = None
         except TimeoutError:
             raise ProviderTransientError(f"Gemini HTTP request timed out after {self.timeout_s}s") from None
         except httpx.TimeoutException as exc:
-            raise ProviderTransientError(f"Gemini HTTP timeout: {exc}") from exc
+            raise ProviderTransientError(redact_secret(f"Gemini HTTP timeout: {exc}", api_key)) from exc
         except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-            raise ProviderTransientError(f"Gemini HTTP network error: {exc}") from exc
+            raise ProviderTransientError(redact_secret(f"Gemini HTTP network error: {exc}", api_key)) from exc
         except httpx.HTTPError as exc:
-            raise ProviderError(f"Gemini HTTP error: {exc}") from exc
+            raise ProviderError(redact_secret(f"Gemini HTTP error: {exc}", api_key)) from exc
 
         if not saw_any_chunk:
             raise ProviderTransientError("Gemini SSE stream ended without any response chunks")
@@ -466,6 +435,7 @@ class GeminiHttpProvider(Provider):
                 cached_tokens=cached_tok,
                 output_tokens=total_out_tok,
                 thinking_tokens=think_tok,
+                context_tokens=prompt_tok,
             ),
             thoughts="".join(thought_parts).strip(),
             model=resolved_model,
@@ -512,8 +482,9 @@ class GeminiHttpProvider(Provider):
                     desc = str(args.get("description") or cmd[:80]).strip()
                     timeout_s = parse_timeout_s(args.get("timeout_s"))
                     cid = str(fc.get("id") or f"c_{uuid.uuid4().hex[:8]}")
-                    if isinstance(part.get("thoughtSignature"), str) and part["thoughtSignature"]:
-                        self._thought_signatures[cid] = part["thoughtSignature"]
+                    sig = part.get("thoughtSignature") if isinstance(part.get("thoughtSignature"), str) else ""
+                    if sig:
+                        self._thought_signatures[cid] = sig
                     tool_calls.append(
                         ToolCall(
                             id=cid,
@@ -521,6 +492,7 @@ class GeminiHttpProvider(Provider):
                             command=cmd,
                             description=desc,
                             timeout_s=timeout_s,
+                            thought_signature=sig,
                         )
                     )
                 continue
