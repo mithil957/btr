@@ -63,6 +63,7 @@ class Usage:
     cached_tokens: int = 0
     output_tokens: int = 0
     thinking_tokens: int = 0
+    context_tokens: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -165,6 +166,17 @@ class AssistantItem:
         return d
 
 
+ALLOWED_ATTACHMENT_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+    }
+)
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Attachment:
     """A multimodal image/PDF attachment linked to a `ToolResultItem` via `view <path>`."""
@@ -196,6 +208,9 @@ class Attachment:
             raise ValueError("attachment.path must be a non-empty string")
         if not isinstance(raw_mime, str) or not raw_mime.strip():
             raise ValueError("attachment.mime_type must be a non-empty string")
+        norm_mime = raw_mime.strip().lower()
+        if norm_mime not in ALLOWED_ATTACHMENT_MIME_TYPES:
+            raise ValueError(f"unsupported attachment.mime_type {raw_mime!r}")
         raw_size = data.get("size_bytes", 0)
         if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
             raise ValueError(f"attachment.size_bytes must be a non-negative int, got {raw_size!r}")
@@ -207,7 +222,7 @@ class Attachment:
             raise ValueError(f"attachment.height must be a non-negative int, got {raw_h!r}")
         return cls(
             path=raw_path,
-            mime_type=raw_mime,
+            mime_type=norm_mime,
             size_bytes=raw_size,
             width=raw_w,
             height=raw_h,

@@ -29,6 +29,11 @@ class TextDeltaEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class StreamResetEvent:
+    reason: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ProgressEvent:
     text: str
 
@@ -94,6 +99,7 @@ type HarnessEvent = (
     | ThoughtDeltaEvent
     | ThoughtEvent
     | TextDeltaEvent
+    | StreamResetEvent
     | ProgressEvent
     | ToolStartEvent
     | ToolEndEvent

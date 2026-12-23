@@ -111,11 +111,8 @@ def _detect_mime_and_dims(path: Path, data: bytes) -> tuple[str, int | None, int
     if data.startswith(b"%PDF-"):
         return "application/pdf", None, None
 
-    ext_mime = _EXT_TO_MIME.get(path.suffix.lower())
-    if ext_mime:
-        return ext_mime, None, None
     raise ValueError(
-        f"unsupported media format for {path.name!r} (supported: PNG, JPEG, GIF, WebP, PDF)"
+        f"unsupported or corrupt media file {path.name!r} (magic bytes must match PNG, JPEG, GIF, WebP, or PDF)"
     )
 
 

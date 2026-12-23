@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-nohup python3 mini_server.py > server.log 2>&1 </dev/null &
+python3 - <<'EOF'
+import subprocess
+with open("server.log", "wb") as log_f:
+    subprocess.Popen(
+        ["python3", "mini_server.py"],
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+EOF
 for _ in $(seq 1 40); do
   if [ -s server.port ]; then break; fi
   sleep 0.1

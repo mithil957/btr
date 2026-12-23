@@ -11,7 +11,9 @@ from typing import Any
 from ..config import memory_db_path
 
 DEFAULT_QUERY_TIMEOUT_S = 10.0
-_PROGRESS_HANDLER_STEP = 10_000
+_PROGRESS_HANDLER_STEP = 2_000
+MAX_VALUE_BYTES = 16 * 1024 * 1024  # 16 MiB cap blocking zeroblob / exponential string-doubling OOM
+_DENIED_SQL_FUNCTIONS: frozenset[str] = frozenset({"zeroblob", "randomblob"})
 
 
 class MemoryQueryTimeoutError(sqlite3.OperationalError):
@@ -57,6 +59,10 @@ class MemoryReader:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA query_only = ON")
         self.conn.execute("PRAGMA busy_timeout = 5000")
+        setlimit = getattr(self.conn, "setlimit", None)
+        length_limit = getattr(sqlite3, "SQLITE_LIMIT_LENGTH", None)
+        if callable(setlimit) and isinstance(length_limit, int):
+            setlimit(length_limit, MAX_VALUE_BYTES)
         self._in_select_statement = False
         self.conn.set_authorizer(self._authorize)
 
@@ -70,6 +76,10 @@ class MemoryReader:
     ) -> int:
         if action == sqlite3.SQLITE_SELECT:
             self._in_select_statement = True
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION:
+            if (arg2 or "").lower() in _DENIED_SQL_FUNCTIONS:
+                return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
         if action in _READ_ONLY_ACTIONS:
             return sqlite3.SQLITE_OK
@@ -258,7 +268,7 @@ class MemoryReader:
             """
             return self._execute(sql, params)
 
-        used_query = query.strip()
+        used_query = query.replace("\x00", "").strip()
         if not used_query:
             return {"query": query, "used_query": "", "hits": []}
         try:
@@ -332,12 +342,13 @@ class MemoryReader:
             params,
         )
         if not sess_rows:
-            like_params: list[Any] = [f"{query_id}%"]
+            escaped_prefix = query_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_params: list[Any] = [f"{escaped_prefix}%"]
             if source:
                 like_params.append(source)
             sess_rows = self._execute(
                 "SELECT source, session_id, cwd, title, model, parent_id, started_at, updated_at "
-                f"FROM sessions WHERE session_id LIKE ?{src_clause} ORDER BY updated_at DESC LIMIT 10",
+                f"FROM sessions WHERE session_id LIKE ? ESCAPE '\\'{src_clause} ORDER BY updated_at DESC LIMIT 10",
                 like_params,
             )
         if not sess_rows:

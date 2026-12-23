@@ -22,6 +22,7 @@ from btr.events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    StreamResetEvent,
     TextDeltaEvent,
     ThoughtDeltaEvent,
     ThoughtEvent,
@@ -79,6 +80,8 @@ def _describe_event(ev: HarnessEvent) -> str:
             return f"thought:{t}"
         case TextDeltaEvent(text=t):
             return f"text_delta:{t}"
+        case StreamResetEvent(reason=r):
+            return f"stream_reset:{r}"
         case ProgressEvent(text=t):
             return f"progress:{t}"
         case ToolStartEvent(index=i):

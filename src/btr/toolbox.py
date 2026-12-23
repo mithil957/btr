@@ -196,7 +196,7 @@ def _split_inline_list(inner: str) -> list[str]:
 
 def parse_tool_md_text(text: str) -> tuple[dict[str, Any], str]:
     """Parse minimal YAML-style frontmatter and markdown body from TOOL.md text without external deps."""
-    normalized = text.replace("\r\n", "\n")
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n")
     meta: dict[str, Any] = {}
     body = normalized
     m = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)(.*)$", normalized, re.DOTALL)

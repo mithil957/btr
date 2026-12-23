@@ -18,6 +18,22 @@ _WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _BTR_BARE_AGENT_NAMES = frozenset({"btr-bare"})
 
 
+def _looks_like_btr_session_header(text: str) -> bool:
+    """Match btr's `[SESSION CONTEXT]` header without blacklisting normal user chats that quote a snippet."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2 or lines[0] != "[SESSION CONTEXT]" or not lines[1].startswith("session_id: "):
+        return False
+    if len(lines) == 2:
+        return True
+    return (
+        len(lines) >= 6
+        and lines[2].startswith("workdir: ")
+        and lines[3].startswith("shell: ")
+        and lines[4].startswith("transcript_path: ")
+        and lines[5].startswith("memory_db: ")
+    )
+
+
 def default_agy_sources() -> list[tuple[str, Path]]:
     home = Path.home()
     return [
@@ -306,7 +322,7 @@ class _AgySessionParser:
             if rec.event_type == EventType.USER:
                 if not self._checked_first_user:
                     self._checked_first_user = True
-                    if rec.content.startswith("[SESSION CONTEXT]\nsession_id:"):
+                    if _looks_like_btr_session_header(rec.content):
                         self.is_wrapper = True
                         return []
                 if not self.resuming and not self._first_user_preview and rec.content:

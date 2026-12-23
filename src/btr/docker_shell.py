@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import posixpath
 import shutil
 import subprocess
 import time
@@ -172,18 +173,33 @@ class DockerShellExecutor(ShellExecutor):
                 return f"{prefix}/{rel.as_posix()}"
         return str(host_path)
 
-    def unmap_path(self, guest_path: str) -> Path:
-        """Map a container guest path back to its host filesystem path when inside a bind mount."""
-        raw = guest_path.rstrip("/") or "/"
+    def unmap_path(self, guest_path: str) -> Path | None:
+        """Fail-closed mapping from a container guest path back to its host path inside bind mounts.
+
+        Returns `None` for non-mounted paths, relative paths, or any `..` / symlink traversal
+        that resolves outside the matched host mount root.
+        """
+        raw = guest_path.strip()
+        if not raw or not raw.startswith("/"):
+            return None
+        norm = posixpath.normpath(raw)
         pairs = sorted(self._mount_pairs(), key=lambda item: len(item[1]), reverse=True)
         for host_root, guest_root in pairs:
-            if raw == guest_root:
-                return host_root
+            resolved_root = host_root.resolve()
+            if norm == guest_root:
+                return resolved_root
             prefix = "/" if guest_root == "/" else guest_root + "/"
-            if raw.startswith(prefix):
-                rel = raw[len(prefix) :]
-                return (host_root / rel).resolve()
-        return Path(guest_path)
+            if norm.startswith(prefix):
+                rel = norm[len(prefix) :]
+                candidate = (resolved_root / rel).resolve()
+                if candidate.is_relative_to(resolved_root):
+                    return candidate
+                return None
+        return None
+
+    def allowed_attachment_roots(self, *, workdir: Path, session_dir: Path) -> tuple[Path, ...]:
+        """Allow multimodal attachments strictly inside `host_workdir` and `host_session_dir`."""
+        return (workdir.expanduser().resolve(), session_dir.expanduser().resolve())
 
     def context_paths(
         self,

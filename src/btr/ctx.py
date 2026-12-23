@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import re
@@ -54,6 +55,7 @@ class PrunePlan:
     items_after: int
     chars_before: int
     chars_after: int
+    dropped_attachments: int = 0
 
 
 def _resolve_transcript_path(explicit: str | None) -> Path:
@@ -203,8 +205,10 @@ def plan_prune(
     # and replace ONLY `output` with a concise pruned placeholder.
     if all(isinstance(items[i], ToolResultItem) for i in selected):
         new_items: list[TranscriptItem] = []
+        dropped_attachments = 0
         for idx, item in enumerate(items):
             if idx in selected_set and isinstance(item, ToolResultItem):
+                dropped_attachments += len(item.attachments)
                 where = f"{item.output_path} / memory.db" if item.output_path else "memory.db"
                 pruned_out = f"[pruned: {clean_summary} — full output in {where}]"
                 new_items.append(
@@ -228,37 +232,43 @@ def plan_prune(
             items_after=len(new_items),
             chars_before=chars_before,
             chars_after=chars_after,
+            dropped_attachments=dropped_attachments,
         )
 
     # Mode 2: Range / multi-role collapse -> verify no `tool_call` <-> `tool` pair crosses the boundary!
-    call_to_assistant_idx: dict[str, int] = {}
-    call_to_tool_indices: dict[str, list[int]] = {}
+    # Pair each ToolResultItem with its matching preceding AssistantItem call via FIFO queue per call_id
+    # so duplicate call_ids across turns cannot hide boundary splits.
+    open_calls: dict[str, collections.deque[int]] = collections.defaultdict(collections.deque)
+    paired_edges: list[tuple[str, int, int]] = []
     for idx, item in enumerate(items):
         if isinstance(item, AssistantItem):
             for tc in item.tool_calls:
                 if tc.id:
-                    call_to_assistant_idx[tc.id] = idx
+                    open_calls[tc.id].append(idx)
         elif isinstance(item, ToolResultItem) and item.call_id:
-            call_to_tool_indices.setdefault(item.call_id, []).append(idx)
+            q = open_calls.get(item.call_id)
+            if q:
+                a_idx = q.popleft()
+                paired_edges.append((item.call_id, a_idx, idx))
 
-    for cid, a_idx in call_to_assistant_idx.items():
-        t_indices = call_to_tool_indices.get(cid, [])
-        if not t_indices:
-            continue
+    for cid, a_idx, t_idx in paired_edges:
         a_in = a_idx in selected_set
-        t_in = [ti for ti in t_indices if ti in selected_set]
-        t_out = [ti for ti in t_indices if ti not in selected_set]
-        if a_in and t_out:
+        t_in = t_idx in selected_set
+        if a_in and not t_in:
             raise ValueError(
                 f"refusing to split tool_call/tool_result pair {cid!r}: assistant item[{a_idx}] is selected "
-                f"but tool result item(s) {t_out} remain outside selection (include them in the range)"
+                f"but tool result item [{t_idx}] remains outside selection (include it in the range)"
             )
         if not a_in and t_in:
             raise ValueError(
-                f"refusing to split tool_call/tool_result pair {cid!r}: tool result item(s) {t_in} are selected "
+                f"refusing to split tool_call/tool_result pair {cid!r}: tool result item [{t_idx}] is selected "
                 f"but assistant item[{a_idx}] remains outside selection "
                 "(either include the assistant item or prune only the tool result item(s))"
             )
+
+    dropped_attachments = sum(
+        len(it.attachments) for i in selected if isinstance((it := items[i]), ToolResultItem)
+    )
 
     spans = _group_contiguous(selected)
     span_by_start = {s: e for s, e in spans}
@@ -289,6 +299,7 @@ def plan_prune(
         items_after=len(new_items),
         chars_before=chars_before,
         chars_after=chars_after,
+        dropped_attachments=dropped_attachments,
     )
 
 
@@ -436,14 +447,20 @@ def main(argv: list[str] | None = None) -> int:
                         "chars_after": plan.chars_after,
                         "saved_chars": saved_chars,
                         "saved_pct": round(saved_pct, 1),
+                        "dropped_attachments": plan.dropped_attachments,
                     }
                     print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
                 else:
                     prefix = "[dry-run] Would prune" if args.dry_run else "Pruned"
+                    att_note = (
+                        f", stripped {plan.dropped_attachments} attachment(s)"
+                        if plan.dropped_attachments > 0
+                        else ""
+                    )
                     print(
                         f"{prefix} {len(plan.selected_indices)} item(s) ({plan.mode}): "
                         f"{plan.items_before} -> {plan.items_after} items, "
-                        f"{plan.chars_before:,} -> {plan.chars_after:,} chars ({saved_pct:+.1f}% saved)"
+                        f"{plan.chars_before:,} -> {plan.chars_after:,} chars ({saved_pct:+.1f}% saved{att_note})"
                     )
         return 0
     except (FileNotFoundError, TranscriptValidationError, ValueError, OSError) as exc:

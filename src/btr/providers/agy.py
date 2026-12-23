@@ -221,6 +221,7 @@ def extract_usage_from_steps(steps: Sequence[dict[str, Any]]) -> tuple[Usage, st
     cached_tok = 0
     out_tok = 0
     think_tok = 0
+    last_step_ctx = 0
     thoughts: list[str] = []
     model = ""
     for step in steps:
@@ -235,16 +236,20 @@ def extract_usage_from_steps(steps: Sequence[dict[str, Any]]) -> tuple[Usage, st
         if isinstance(raw_u, dict):
             uncached = int(raw_u.get("input_tokens") or 0)
             cached = int(raw_u.get("cache_read_tokens") or raw_u.get("cache_read_input_tokens") or 0)
-            in_tok += uncached + cached
+            step_ctx = uncached + cached
+            in_tok += step_ctx
             cached_tok += cached
             out_tok += int(raw_u.get("output_tokens") or 0)
             think_tok += int(raw_u.get("thinking_tokens") or 0)
+            if step_ctx > 0:
+                last_step_ctx = step_ctx
     return (
         Usage(
             input_tokens=in_tok,
             cached_tokens=cached_tok,
             output_tokens=out_tok,
             thinking_tokens=think_tok,
+            context_tokens=last_step_ctx,
         ),
         "\n\n".join(thoughts),
         model,
@@ -410,6 +415,7 @@ class AgyProvider(Provider):
             step_cached = 0
             step_out = 0
             step_think = 0
+            last_step_context = 0
             result_obj: dict[str, Any] | None = None
 
             try:
@@ -457,11 +463,15 @@ class AgyProvider(Provider):
                                         self.spawned_conversation_ids.append(self._conv_id)
                                 raw_u = su.get("usage")
                                 if isinstance(raw_u, dict) and su.get("step_type") == "agent_response":
+                                    u_unc = int(raw_u.get("input_tokens") or 0)
+                                    u_cac = int(raw_u.get("cache_read_tokens") or 0)
                                     step_usage_count += 1
-                                    step_uncached += int(raw_u.get("input_tokens") or 0)
-                                    step_cached += int(raw_u.get("cache_read_tokens") or 0)
+                                    step_uncached += u_unc
+                                    step_cached += u_cac
                                     step_out += int(raw_u.get("output_tokens") or 0)
                                     step_think += int(raw_u.get("thinking_tokens") or 0)
+                                    if u_unc + u_cac > 0:
+                                        last_step_context = u_unc + u_cac
                         elif kind == "result":
                             raw_res = ev.get("result")
                             result_obj = raw_res if isinstance(raw_res, dict) else {}
@@ -514,13 +524,16 @@ class AgyProvider(Provider):
                     cached_tokens=step_cached,
                     output_tokens=step_out,
                     thinking_tokens=step_think,
+                    context_tokens=last_step_context,
                 )
             else:
+                delta_in = max(0, cum.input_tokens - self._prev_cum_usage.input_tokens)
                 turn_usage = Usage(
-                    input_tokens=max(0, cum.input_tokens - self._prev_cum_usage.input_tokens),
+                    input_tokens=delta_in,
                     cached_tokens=max(0, cum.cached_tokens - self._prev_cum_usage.cached_tokens),
                     output_tokens=max(0, cum.output_tokens - self._prev_cum_usage.output_tokens),
                     thinking_tokens=max(0, cum.thinking_tokens - self._prev_cum_usage.thinking_tokens),
+                    context_tokens=delta_in,
                 )
             self._prev_cum_usage = cum
             self._synced_len = len(items)

@@ -328,6 +328,15 @@ class TranscriptManager:
         self.version += 1
         self.save(mark_good=True)
 
+    def _restore_valid_disk_file(self) -> None:
+        """Heal `transcript.json` on disk from valid in-memory items without touching `last_good`."""
+        if self.path.exists() and not self.path.is_file():
+            self._clear_non_regular_transcript_path()
+        raw = write_json_atomic(self.path, self.to_payload())
+        self.saved_sha = sha256_bytes(raw)
+        self.saved_bytes = len(raw)
+        self.saved_len = len(self.items)
+
     def detect_and_load_edit(self, when: str = "before_call") -> EditEvent | None:
         """Detect external/model edits to `transcript.json`; stash rejected drafts and preserve mid-turn tail."""
         if not self.path.exists():
@@ -336,6 +345,7 @@ class TranscriptManager:
         before_bytes = self.saved_bytes
         if not self.path.is_file():
             stashed = self._clear_non_regular_transcript_path()
+            self._restore_valid_disk_file()
             return EditEvent(
                 ok=False,
                 when=when,
@@ -367,8 +377,7 @@ class TranscriptManager:
             parsed = parse_transcript(raw)
         except TranscriptValidationError as exc:
             rejected = self._stash_rejected(raw)
-            # Record digest so we don't repeatedly re-report the exact same broken file.
-            self.saved_sha = digest
+            self._restore_valid_disk_file()
             return EditEvent(
                 ok=False,
                 when=when,
@@ -379,6 +388,12 @@ class TranscriptManager:
                 error=str(exc),
                 rejected_path=rejected,
             )
+
+        # Preserve complete pre-edit in-memory state (including Turn 1 assistant/tool tail on mid-turn edits)
+        # into `last_good` before activating the pending edit so rollback never wipes completed turns.
+        if not self.edited_pending and self.items:
+            pre_edit_raw = (json.dumps(self.to_payload(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            write_bytes_atomic(self.last_good_path, pre_edit_raw)
 
         self.items = parsed + tail
         self.saved_sha = digest

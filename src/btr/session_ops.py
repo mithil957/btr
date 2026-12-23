@@ -92,6 +92,9 @@ def rewind(session: Session, turn_number_1based: int) -> RewindResult:
     remaining = list(session.transcript.items[:item_idx])
     removed_count = before_len - len(remaining)
 
+    if session.meta.fork_item_index is not None and item_idx < session.meta.fork_item_index:
+        session.update_meta(fork_item_index=item_idx)
+
     session.replace_transcript(
         remaining,
         reason=f"Rewound conversation before prompt #{turn_number_1based}: {rewound_prompt[:200]}",

@@ -14,6 +14,7 @@ from .events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    StreamResetEvent,
     TextDeltaEvent,
     ThoughtDeltaEvent,
     ThoughtEvent,
@@ -29,7 +30,15 @@ from .providers.base import ProviderError, ProviderTransientError
 from .session import Session
 from .shell import build_shell_env
 from .transcript import EditEvent
-from .types import Attachment, EventType, SessionStatus, TurnResult
+from .types import (
+    ALLOWED_ATTACHMENT_MIME_TYPES,
+    Attachment,
+    EventType,
+    SessionStatus,
+    ToolResultItem,
+    TranscriptItem,
+    TurnResult,
+)
 
 __all__ = [
     "TurnEngine",
@@ -173,10 +182,11 @@ class TurnEngine:
             pids_changed = True
         model_changed = bool(res.model and m.model != res.model)
 
+        ctx_tokens = u.context_tokens if u.context_tokens > 0 else u.input_tokens
         self.session.meta = replace(
             m,
             model_calls=m.model_calls + 1,
-            last_context_tokens=u.input_tokens if u.input_tokens > 0 else m.last_context_tokens,
+            last_context_tokens=ctx_tokens if ctx_tokens > 0 else m.last_context_tokens,
             input_tokens=m.input_tokens + u.input_tokens,
             cached_tokens=m.cached_tokens + u.cached_tokens,
             output_tokens=m.output_tokens + u.output_tokens,
@@ -203,6 +213,26 @@ class TurnEngine:
         self.session.transcript.save()
         self.session.save_state()
 
+    def _allowed_attachment_roots(self) -> tuple[Path, ...] | None:
+        roots_fn = getattr(self.shell, "allowed_attachment_roots", None)
+        if callable(roots_fn):
+            raw_roots = roots_fn(workdir=self.session.workdir, session_dir=self.session.session_dir)
+            if isinstance(raw_roots, tuple):
+                return tuple(Path(r).expanduser().resolve() for r in raw_roots)
+        return None
+
+    def _validate_host_attachment(self, att: Attachment, *, allowed_roots: tuple[Path, ...] | None) -> Attachment | None:
+        if att.mime_type not in ALLOWED_ATTACHMENT_MIME_TYPES:
+            return None
+        try:
+            resolved = Path(att.path).expanduser().resolve()
+        except OSError:
+            return None
+        if allowed_roots is not None and not any(resolved.is_relative_to(root) for root in allowed_roots):
+            self.session.append_log(f"blocked attachment outside allowed roots: {att.path}")
+            return None
+        return replace(att, path=str(resolved)) if str(resolved) != att.path else att
+
     def _consume_pending_attachments(self, queue_path: Path) -> tuple[Attachment, ...]:
         if not queue_path.is_file():
             return ()
@@ -215,6 +245,7 @@ class TurnEngine:
                 queue_path.unlink(missing_ok=True)
         out: list[Attachment] = []
         unmap_fn = getattr(self.shell, "unmap_path", None)
+        allowed_roots = self._allowed_attachment_roots()
         for line in raw_text.splitlines():
             s = line.strip()
             if not s:
@@ -228,10 +259,34 @@ class TurnEngine:
                 continue
             if callable(unmap_fn):
                 mapped_host = unmap_fn(att.path)
-                if isinstance(mapped_host, (str, Path)) and str(mapped_host) != att.path:
-                    att = replace(att, path=str(mapped_host))
-            out.append(att)
+                if mapped_host is None or not isinstance(mapped_host, (str, Path)):
+                    self.session.append_log(f"blocked unmapped container attachment path: {att.path}")
+                    continue
+                att = replace(att, path=str(mapped_host))
+            validated = self._validate_host_attachment(att, allowed_roots=allowed_roots)
+            if validated is not None:
+                out.append(validated)
         return tuple(out)
+
+    def _items_for_provider(self) -> list[TranscriptItem]:
+        allowed_roots = self._allowed_attachment_roots()
+        if allowed_roots is None:
+            return self.session.transcript.items
+        sanitized: list[TranscriptItem] = []
+        for item in self.session.transcript.items:
+            if isinstance(item, ToolResultItem) and item.attachments:
+                safe_atts = tuple(
+                    v
+                    for att in item.attachments
+                    if (v := self._validate_host_attachment(att, allowed_roots=allowed_roots)) is not None
+                )
+                if safe_atts != item.attachments:
+                    sanitized.append(replace(item, attachments=safe_atts))
+                else:
+                    sanitized.append(item)
+            else:
+                sanitized.append(item)
+        return sanitized
 
     async def _step_provider_streaming(
         self,
@@ -240,16 +295,17 @@ class TurnEngine:
         reset: bool,
     ) -> AsyncIterator[TextDeltaEvent | ThoughtDeltaEvent | TurnResult]:
         self._has_called_provider = True
+        items = self._items_for_provider()
         if isinstance(self.provider, StreamingProvider):
             async for chunk in self.provider.stream_step(
-                self.session.transcript.items,
+                items,
                 session_header=header,
                 reset=reset,
             ):
                 yield chunk
         else:
             yield await self.provider.step(
-                self.session.transcript.items,
+                items,
                 session_header=header,
                 reset=reset,
             )
@@ -361,23 +417,29 @@ class TurnEngine:
 
                 header = format_session_header(self.session, self.shell)
                 res: TurnResult | None = None
+                streamed_any = False
                 try:
                     try:
                         async for item in self._step_provider_streaming(header=header, reset=self._need_reset):
                             if isinstance(item, TurnResult):
                                 res = item
                             else:
+                                streamed_any = True
                                 yield item
                     except ProviderTransientError as exc:
                         self.session.append_log(
                             f"transient provider error ({exc}); retrying without discarding transcript edit"
                         )
+                        if streamed_any:
+                            yield StreamResetEvent(reason=str(exc))
+                            streamed_any = False
                         self._need_reset = True
                         res = None
                         async for item in self._step_provider_streaming(header=header, reset=True):
                             if isinstance(item, TurnResult):
                                 res = item
                             else:
+                                streamed_any = True
                                 yield item
                     if res is None:
                         raise ProviderTransientError("provider stream ended without a TurnResult")
@@ -389,6 +451,9 @@ class TurnEngine:
                         and self.session.transcript.edited_pending
                         and self.session.transcript.rollback_to_last_good()
                     ):
+                        if streamed_any:
+                            yield StreamResetEvent(reason=str(exc))
+                            streamed_any = False
                         note = (
                             f"[btr] model call failed after transcript.json edit ({exc}); "
                             "restored last accepted transcript."

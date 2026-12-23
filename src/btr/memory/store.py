@@ -333,6 +333,38 @@ class MemoryStore:
             )
             return max(0, int(cur.rowcount))
 
+    def replace_session_events(
+        self,
+        source: str,
+        session_id: str,
+        records: Sequence[EventRecord | tuple[str, int, str, str, str, str, str, str]],
+    ) -> int:
+        """Atomically replace all events for `(source, session_id)` (used when an imported file was rewritten)."""
+        rows: list[tuple[str, int, str, str, str, str, str, str]] = []
+        for rec in records:
+            if isinstance(rec, EventRecord):
+                r = rec.to_row()
+                ts_norm = normalize_utc_iso(r[2]) if r[2] else ""
+                rows.append((r[0], r[1], ts_norm, r[3], r[4], r[5], r[6], r[7]))
+            else:
+                ts_norm = normalize_utc_iso(rec[2]) if rec[2] else ""
+                rows.append((rec[0], rec[1], ts_norm, rec[3], rec[4], rec[5], rec[6], rec[7]))
+        with self._write_tx():
+            self.conn.execute(
+                "DELETE FROM events WHERE source = ? AND session_id = ?",
+                (source, session_id),
+            )
+            if not rows:
+                return 0
+            cur = self.conn.executemany(
+                """
+                INSERT OR IGNORE INTO events(session_id, seq, ts, source, event_type, role, content, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            return max(0, int(cur.rowcount))
+
     def get_checkpoint(self, source_path: str) -> ImportCheckpoint | None:
         row = self.conn.execute(
             """

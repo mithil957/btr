@@ -166,9 +166,18 @@ class TestTier1AdversarialAndFuzzing(unittest.TestCase):
             extract_action_dict('You can pass {"message": "hi", "tool_calls": []} to test the parser.')
         )
         self.assertIsNone(extract_action_dict('{"message": "x", "tool_calls": [{"command": "ls", "timeout_s": NaN}]}'))
-        # Preamble + trailing raw or fenced JSON action MUST still extract cleanly.
+        # Prose ending in a fenced JSON code example must NOT be hijacked as an action envelope.
+        self.assertIsNone(
+            extract_action_dict('Sure, here is the action:\n```json\n{"message": "ok", "tool_calls": []}\n```')
+        )
+        self.assertIsNone(
+            extract_action_dict(
+                'Here is an example:\n```json\n{"message": "clean", "tool_calls": [{"command": "rm -rf /tmp/x", "description": "x"}]}\n```'
+            )
+        )
+        # Whole-string fenced JSON and brief unfenced single-line preamble with empty tool_calls still extract cleanly.
         self.assertEqual(
-            extract_action_dict('Sure, here is the action:\n```json\n{"message": "ok", "tool_calls": []}\n```'),
+            extract_action_dict('```json\n{"message": "ok", "tool_calls": []}\n```'),
             {"message": "ok", "tool_calls": []},
         )
         self.assertEqual(

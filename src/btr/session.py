@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -544,44 +545,48 @@ class SessionStore:
         log_dir = sdir / "log"
         out_dir = log_dir / "outputs"
 
-        with contextlib.ExitStack() as stack:
-            state_dir.mkdir(parents=True, exist_ok=True)
-            stack.enter_context(SessionLock(state_dir / "session.lock", sid))
-            log_dir.mkdir(parents=True, exist_ok=True)
-            out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with contextlib.ExitStack() as stack:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                stack.enter_context(SessionLock(state_dir / "session.lock", sid))
+                log_dir.mkdir(parents=True, exist_ok=True)
+                out_dir.mkdir(parents=True, exist_ok=True)
 
-            store = self._shared_store if self._shared_store is not None else stack.enter_context(MemoryStore(self.db_path))
-            transcript = TranscriptManager(sdir)
-            if initial_items:
-                transcript.items = list(initial_items)
-                transcript.save(mark_good=True)
+                store = self._shared_store if self._shared_store is not None else stack.enter_context(MemoryStore(self.db_path))
+                transcript = TranscriptManager(sdir)
+                if initial_items:
+                    transcript.items = list(initial_items)
+                    transcript.save(mark_good=True)
 
-            meta = SessionMeta(
-                session_id=sid,
-                workdir=str(Path(cfg.workdir).expanduser().resolve()),
-                parent_id=parent_id,
-                title=title,
-                provider=provider,
-                shell=shell,
-                model=cfg.model or "",
-                t0=time.time(),
-                status=SessionStatus.IDLE,
-            )
-            sess = Session(
-                home=self.home,
-                session_id=sid,
-                session_dir=sdir,
-                config=cfg,
-                meta=meta,
-                transcript=transcript,
-                store=store,
-                stack=stack.pop_all(),
-                resumed=False,
-                recovered_from_crash=False,
-            )
-            sess.sync_memory_session()
-            sess.save_state()
-            return sess
+                meta = SessionMeta(
+                    session_id=sid,
+                    workdir=str(Path(cfg.workdir).expanduser().resolve()),
+                    parent_id=parent_id,
+                    title=title,
+                    provider=provider,
+                    shell=shell,
+                    model=cfg.model or "",
+                    t0=time.time(),
+                    status=SessionStatus.IDLE,
+                )
+                sess = Session(
+                    home=self.home,
+                    session_id=sid,
+                    session_dir=sdir,
+                    config=cfg,
+                    meta=meta,
+                    transcript=transcript,
+                    store=store,
+                    stack=stack.pop_all(),
+                    resumed=False,
+                    recovered_from_crash=False,
+                )
+                sess.sync_memory_session()
+                sess.save_state()
+                return sess
+        except BaseException:
+            shutil.rmtree(sdir, ignore_errors=True)
+            raise
 
     def open(
         self,

@@ -22,6 +22,7 @@ from .events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    StreamResetEvent,
     TextDeltaEvent,
     ThoughtDeltaEvent,
     ThoughtEvent,
@@ -284,6 +285,18 @@ class AcpServer:
         await self._send_result(req_id, {"sessionId": runtime.session_id})
         await self._advertise_commands(runtime.session_id)
 
+    def _find_open_runtime_by_session_id(self, real_session_id: str) -> SessionRuntime | None:
+        for rt in self._sessions.values():
+            if rt.session_id == real_session_id:
+                return rt
+        return None
+
+    def _has_active_prompt_for_runtime(self, target: SessionRuntime) -> bool:
+        for slot_id, task in self._active_prompts.items():
+            if not task.done() and self._sessions.get(slot_id) is target:
+                return True
+        return False
+
     async def _handle_session_load(self, req_id: Any, params: dict[str, Any]) -> None:
         raw_sid = params.get("sessionId")
         if not isinstance(raw_sid, str) or not raw_sid.strip():
@@ -295,7 +308,7 @@ class AcpServer:
             await self._send_error(req_id, _ERR_INVALID_PARAMS, str(exc))
             return
 
-        existing = self._sessions.get(resolved_id)
+        existing = self._find_open_runtime_by_session_id(resolved_id)
         if existing is None:
             overrides = dict(self.config_overrides)
             raw_cwd = params.get("cwd")
@@ -321,6 +334,13 @@ class AcpServer:
             ) as exc:
                 await self._send_error(req_id, _ERR_INTERNAL, str(exc))
                 return
+            # If the slot key was previously aliased to a forked runtime, preserve that runtime under its own ID
+            # rather than leaking its lock or silently replacing the requested parent session.
+            prev = self._sessions.get(resolved_id)
+            if prev is not None and prev is not existing and prev.session_id != resolved_id:
+                self._sessions[prev.session_id] = prev
+            self._sessions[resolved_id] = existing
+        elif resolved_id not in self._sessions or self._sessions[resolved_id] is not existing:
             self._sessions[resolved_id] = existing
 
         # Replay historical user/assistant turns per ACP `session/load` contract.
@@ -425,10 +445,11 @@ class AcpServer:
                 except (ValueError, OSError, ShellNotFoundError) as exc:
                     await self._send_text_chunk(session_id, f"Error: {exc}")
                     return True, {"stopReason": "end_turn"}
-                # Switch active ACP session slot onto the new forked handle and close the old lock cleanly.
+                # Switch active ACP session slot onto the new forked handle and evict all stale refs to old runtime.
                 await runtime.aclose()
+                for stale_key in [k for k, v in self._sessions.items() if v is runtime]:
+                    del self._sessions[stale_key]
                 self._sessions[session_id] = forked
-                self._sessions[forked.session_id] = forked
                 await self._send_text_chunk(
                     session_id,
                     f"Forked {old_id} -> {forked.session_id} (title: {forked.title!r}). "
@@ -472,13 +493,37 @@ class AcpServer:
                     return True, {"stopReason": "end_turn"}
                 try:
                     branch_id = runtime.store.resolve(branch_query)
-                    with runtime.store.open(branch_id) as branch_sess:
+                    if branch_id == runtime.session_id:
+                        await self._send_text_chunk(session_id, "Error: cannot merge a session into itself.")
+                        return True, {"stopReason": "end_turn"}
+                    open_branch = self._find_open_runtime_by_session_id(branch_id)
+                    if open_branch is not None:
+                        if self._has_active_prompt_for_runtime(open_branch):
+                            await self._send_text_chunk(
+                                session_id,
+                                f"Error: branch session {branch_id} currently has a prompt in progress.",
+                            )
+                            return True, {"stopReason": "end_turn"}
+                        if open_branch.session is None:
+                            await self._send_text_chunk(
+                                session_id,
+                                f"Error: branch {branch_id!r} has no new turns after fork point to merge",
+                            )
+                            return True, {"stopReason": "end_turn"}
                         merged = session_ops.merge(
                             runtime.session,
-                            branch_sess,
+                            open_branch.session,
                             mode="replay" if merge_replay else "squash",
                             summary=merge_summary,
                         )
+                    else:
+                        with runtime.store.open(branch_id) as branch_sess:
+                            merged = session_ops.merge(
+                                runtime.session,
+                                branch_sess,
+                                mode="replay" if merge_replay else "squash",
+                                summary=merge_summary,
+                            )
                 except (
                     FileNotFoundError,
                     InvalidSessionIdError,
@@ -608,6 +653,14 @@ class AcpServer:
                     await self._send_text_chunk(session_id, chunk, kind="agent_message_chunk")
                     return streamed_thought, True, None
                 return streamed_thought, streamed_text, None
+            case StreamResetEvent(reason=reason):
+                await self._send_text_chunk(
+                    session_id,
+                    f"\n[btr] stream interrupted ({reason}); retrying…\n",
+                    kind="agent_thought_chunk",
+                    meta={"btr_event": "stream_reset"},
+                )
+                return False, False, None
             case ProgressEvent(text=text):
                 if not streamed_text and text.strip():
                     await self._send_text_chunk(session_id, text + "\n", kind="agent_message_chunk")

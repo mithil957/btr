@@ -164,7 +164,6 @@ def render_prompt(*, shell_name: str = "bash -c", response_mode: str = "agy_fini
 
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
-_TRAILING_FENCE_ONLY_RE = re.compile(r"^\s*(?:```+\s*)?$")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -194,10 +193,10 @@ def _is_inline_code_wrapped(text: str, start: int, end: int) -> bool:
 
 
 def extract_action_dict(text: str) -> dict[str, Any] | None:
-    """Extract a validated JSON action object (`message` / `tool_calls`) from raw or fenced model output.
+    """Extract a validated JSON action object (`message` / `tool_calls`) from raw or whole-string fenced output.
 
     Never swallows plain non-action JSON (`{"host": ...}`), never hijacks inline prose examples
-    (like `` `{"message": "hello"}` ``), and rejects `NaN`/`Infinity`.
+    or prose responses ending in fenced JSON code blocks as executable `tool_calls`, and rejects `NaN`/`Infinity`.
     """
     s = (text or "").strip()
     if not s:
@@ -212,7 +211,7 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
         if _is_action_dict(obj):
             return obj
 
-    # 2. Whole-string Markdown ```json ... ``` fence.
+    # 2. Whole-string Markdown ```json ... ``` fence (no prose outside the fence).
     fm = _CODE_FENCE_RE.match(s)
     if fm:
         try:
@@ -222,8 +221,10 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
         if _is_action_dict(obj):
             return obj
 
-    # 3. Embedded trailing JSON action object (tolerates brief model preamble before a trailing JSON action,
-    #    while refusing to hijack JSON examples embedded mid-prose with text both before and after).
+    # 3. Unfenced trailing JSON action with empty tool_calls after a short single-line preamble.
+    #    Refuses fenced code blocks preceded by prose AND refuses executing tool_calls embedded after prose.
+    if "```" in s or "~~~" in s:
+        return None
     dec = json.JSONDecoder(parse_constant=_reject_json_constant)
     candidates: list[dict[str, Any]] = []
     idx = 0
@@ -236,10 +237,13 @@ def extract_action_dict(text: str) -> dict[str, Any] | None:
         except ValueError:
             idx = pos + 1
             continue
+        preamble = s[:pos].strip()
         if (
             _is_action_dict(obj, require_both=True)
+            and obj["tool_calls"] == []
             and not _is_inline_code_wrapped(s, pos, end)
-            and _TRAILING_FENCE_ONLY_RE.fullmatch(s[end:]) is not None
+            and not s[end:].strip()
+            and "\n" not in preamble
         ):
             candidates.append(obj)
         idx = max(pos + 1, end)

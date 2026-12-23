@@ -94,7 +94,8 @@ def import_jsonl_sessions(
             summary.errors.append(f"{cand.path}: {exc}")
             continue
 
-        cp = None if force else store.get_checkpoint(str(cand.path))
+        existing_cp = store.get_checkpoint(str(cand.path))
+        cp = None if force else existing_cp
 
         # Fast-path: file metadata unchanged since last checkpoint (avoids even opening the file).
         if cp is not None and cp.mtime_ns == st.st_mtime_ns and cp.file_size == st.st_size:
@@ -125,18 +126,18 @@ def import_jsonl_sessions(
             summary.sessions_skipped_btr_wrapper += 1
             continue
 
-        # Verify the previously checkpointed prefix [0 : min(cp.byte_offset, HEADER_HASH_BYTES)] is intact.
+        # Verify the previously checkpointed prefix [0 : min(existing_cp.byte_offset, HEADER_HASH_BYTES)] is intact.
         # Invariant: stored `header_sha` always hashes `min(byte_offset, HEADER_HASH_BYTES)` bytes so files
         # starting under 4 KB (and files with incomplete trailing lines) resume incrementally as they grow.
         prefix_matches = False
         prev_prefix_sha = ""
-        if cp is not None and not force and cp.byte_offset > 0 and st.st_size >= cp.byte_offset:
+        if existing_cp is not None and existing_cp.byte_offset > 0 and st.st_size >= existing_cp.byte_offset:
             try:
-                prev_prefix_sha = file_header_sha(cand.path, min(cp.byte_offset, HEADER_HASH_BYTES))
+                prev_prefix_sha = file_header_sha(cand.path, min(existing_cp.byte_offset, HEADER_HASH_BYTES))
             except OSError as exc:
                 summary.errors.append(f"{cand.path}: {exc}")
                 continue
-            prefix_matches = cp.header_sha == prev_prefix_sha
+            prefix_matches = existing_cp.header_sha == prev_prefix_sha
 
         # Previously detected wrapper file that grew: previous prefix still matches -> stay skipped without re-parsing.
         if cp is not None and cp.skipped and prefix_matches:
@@ -290,7 +291,11 @@ def import_jsonl_sessions(
             updated_at=meta.updated_at,
             meta=meta.meta,
         )
-        inserted = store.append_events_batch(records)
+        is_rewrite = existing_cp is not None and not existing_cp.skipped and not prefix_matches
+        if is_rewrite:
+            inserted = store.replace_session_events(cand.source, cand.session_id, records)
+        else:
+            inserted = store.append_events_batch(records)
         store.set_checkpoint(
             str(cand.path),
             source=cand.source,

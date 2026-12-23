@@ -14,6 +14,7 @@ from .events import (
     ModelCallEvent,
     ProgressEvent,
     RunFinishedEvent,
+    StreamResetEvent,
     TextDeltaEvent,
     ThoughtDeltaEvent,
     ThoughtEvent,
@@ -489,6 +490,13 @@ def make_event_renderer(
                 stream_state["text_needs_nl"] = not chunk.endswith("\n")
                 text_stream.write(chunk)
                 text_stream.flush()
+            case StreamResetEvent(reason=raw_reason):
+                _close_thought_stream()
+                _close_text_stream()
+                stream_state["streamed_thought"] = False
+                stream_state["streamed_text"] = False
+                safe_reason = sanitize_terminal_text(raw_reason)
+                _emit("  " + _style(f"↻ stream interrupted ({safe_reason}); retrying…", YELLOW, color=use_color))
             case ProgressEvent(text=raw_text):
                 _close_thought_stream()
                 _close_text_stream()

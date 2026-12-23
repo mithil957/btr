@@ -19,6 +19,7 @@ from ..events import TextDeltaEvent, ThoughtDeltaEvent
 from ..protocols import StreamStepItem
 from ..transcript import parse_transcript_item
 from ..types import (
+    ALLOWED_ATTACHMENT_MIME_TYPES,
     AssistantItem,
     Attachment,
     CustomItem,
@@ -30,6 +31,7 @@ from ..types import (
     Usage,
     UserItem,
 )
+from ..view import MAX_ATTACHMENT_BYTES
 from .base import (
     Provider,
     ProviderError,
@@ -110,8 +112,15 @@ def _shell_tool_declaration(shell_name: str) -> list[dict[str, Any]]:
 
 
 def _encode_attachment_part(att: Attachment) -> dict[str, Any]:
+    if att.mime_type not in ALLOWED_ATTACHMENT_MIME_TYPES:
+        return {"text": f"[btr] skipped attachment with unsupported mime_type {att.mime_type!r}"}
     path = Path(att.path)
     try:
+        if not path.is_file():
+            return {"text": f"[btr] attachment is not a regular file: {att.path}"}
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_ATTACHMENT_BYTES:
+            return {"text": f"[btr] attachment {att.path} size {size} bytes out of allowed range"}
         raw = path.read_bytes()
     except OSError as exc:
         return {"text": f"[btr] could not read attachment {att.path}: {exc}"}

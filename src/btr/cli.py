@@ -21,7 +21,7 @@ from . import __version__, session_ops
 from .acp import main as acp_main
 from .config import ensure_home, load_config, memory_db_path, write_bytes_atomic
 from .ctx import main as ctx_main
-from .events import HarnessEvent, ModelCallEvent, RunFinishedEvent, TextDeltaEvent
+from .events import HarnessEvent, ModelCallEvent, RunFinishedEvent, StreamResetEvent, TextDeltaEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
 from .memory import MemoryReader, MemoryStore
 from .memory import main as mem_main
@@ -341,7 +341,7 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
     )
 
     def render_event(ev: HarnessEvent) -> None:
-        if isinstance(ev, ModelCallEvent):
+        if isinstance(ev, (ModelCallEvent, StreamResetEvent)):
             state["streamed_last_turn_text"] = False
         elif isinstance(ev, TextDeltaEvent) and ev.text:
             state["streamed_last_turn_text"] = True
@@ -877,8 +877,12 @@ def main(argv: list[str] | None = None) -> int:
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
                 return mem_main(forwarded)
             case "ctx":
+                if pre_home is not None:
+                    os.environ["BTR_HOME"] = str(Path(pre_home).expanduser().resolve())
                 return ctx_main(sub_argv)
             case "view":
+                if pre_home is not None:
+                    os.environ["BTR_HOME"] = str(Path(pre_home).expanduser().resolve())
                 return view_main(sub_argv)
             case "toolbox":
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
