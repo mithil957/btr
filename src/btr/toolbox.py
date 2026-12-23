@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .config import btr_home
 
 BUILTIN_TOOLS: tuple[tuple[str, str], ...] = (
@@ -144,87 +146,22 @@ def default_tool_roots(home: Path | None = None) -> list[Path]:
     return roots
 
 
-def _unquote_scalar(raw: str) -> str:
-    """Strip a single matching pair of outer quotes while preserving internal quotes."""
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
-        return s[1:-1]
-    return s
-
-
-def _split_inline_list(inner: str) -> list[str]:
-    """Split a YAML-style `[a, "b, c", 'd']` list respecting single and double quotes."""
-    items: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(inner)
-    while i < n:
-        ch = inner[i]
-        if quote is not None:
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                buf.append(inner[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-                buf.append(ch)
-                i += 1
-                continue
-            buf.append(ch)
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == ",":
-            tok = _unquote_scalar("".join(buf))
-            if tok:
-                items.append(tok)
-            buf.clear()
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    tok = _unquote_scalar("".join(buf))
-    if tok:
-        items.append(tok)
-    return items
-
-
 def parse_tool_md_text(text: str) -> tuple[dict[str, Any], str]:
-    """Parse minimal YAML-style frontmatter and markdown body from TOOL.md text without external deps."""
+    """Parse YAML frontmatter and Markdown body from TOOL.md text via `yaml.safe_load`."""
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n")
-    meta: dict[str, Any] = {}
-    body = normalized
     m = re.match(r"^---\s*\n(.*?)\n---\s*(?:\n|$)(.*)$", normalized, re.DOTALL)
     if not m:
-        return meta, body.strip()
+        return {}, normalized.strip()
     front, body = m.group(1), m.group(2).strip()
-    current_list_key: str | None = None
-    for raw_line in front.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("- ") and current_list_key:
-            meta.setdefault(current_list_key, []).append(_unquote_scalar(line[2:]))
-            continue
-        current_list_key = None
-        if ":" not in line:
-            continue
-        key, val = line.split(":", 1)
-        key, val = key.strip(), val.strip()
-        if not val:
-            meta[key] = []
-            current_list_key = key
-        elif val.startswith("[") and val.endswith("]"):
-            inner = val[1:-1].strip()
-            meta[key] = _split_inline_list(inner) if inner else []
-        else:
-            meta[key] = _unquote_scalar(val)
-    return meta, body
+    try:
+        loaded = yaml.safe_load(front)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML frontmatter: {exc}") from exc
+    if loaded is None:
+        return {}, body
+    if not isinstance(loaded, dict):
+        raise ValueError(f"YAML frontmatter must be a mapping, got {type(loaded).__name__}")
+    return {str(k): v for k, v in loaded.items()}, body
 
 
 def parse_tool_md(path: Path) -> tuple[dict[str, Any], str]:

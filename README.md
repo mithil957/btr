@@ -1,6 +1,6 @@
 # btr
 
-A minimal, zero-dependency Python (3.13+) agent harness combining:
+A minimal Python (3.13+) agent harness (lean pure-Python core deps: `httpx`, `rich`, `PyYAML`) combining:
 
 * **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
 * **Hatchery's Bitter Lesson memory:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), exposed read-only via `mem` (`describe`, `search`, `query`).
@@ -70,7 +70,7 @@ Every discovered tool directory is automatically prepended to `PATH` inside `btr
 
 ## Editor Integration (`btr acp` — Zed & Neovim)
 
-`btr acp` exposes a strictly zero-dependency **Agent Client Protocol (ACP v1)** JSON-RPC 2.0 server over `stdio`, running `btr`'s own autonomous shell tool and exposing `/fork`, `/rewind`, `/rename`, `/model`, `/export`, and `/context` as ACP slash commands.
+`btr acp` exposes a lightweight **Agent Client Protocol (ACP v1)** JSON-RPC 2.0 server over `stdio`, running `btr`'s own autonomous shell tool and exposing `/fork`, `/merge`, `/rewind`, `/rename`, `/model`, `/export`, and `/context` as ACP slash commands.
 
 ### Zed (`~/.config/zed/settings.json`)
 ```json

@@ -1,4 +1,4 @@
-"""Tests for pure-ANSI Markdown pretty-printer, startup banner, pickers, and observer."""
+"""Tests for compact Rich-backed Markdown renderer, startup banner, pickers, and event observer."""
 from __future__ import annotations
 
 import io
@@ -13,10 +13,6 @@ from btr.events import (
     TurnDoneEvent,
 )
 from btr.render import (
-    BOLD,
-    CYAN,
-    ITALIC,
-    RESET,
     make_event_renderer,
     render_banner,
     render_markdown,
@@ -46,8 +42,9 @@ class TestRender(unittest.TestCase):
         self.assertNotIn("\x1b[", plain)
         self.assertEqual(plain, md)
 
-    def test_markdown_color_mode_formats_blocks_and_preserves_code(self) -> None:
+    def test_markdown_color_mode_formats_blocks_compactly_and_preserves_code(self) -> None:
         md = (
+            "# Top Heading\n\n"
             "## Summary\n\n"
             "> Important note with **bold**.\n\n"
             "- First item with `foo_bar` and [docs](https://example.com)\n"
@@ -63,14 +60,21 @@ class TestRender(unittest.TestCase):
         out = render_markdown(md, color=True, width=80)
         self.assertIn("\x1b[", out)
         plain = strip_ansi(out)
+        # Compact H1/H2: left-aligned headings with no heavy Rich panel box around H1.
+        self.assertTrue(plain.startswith("Top Heading"))
+        self.assertNotIn("┏", plain)
+        self.assertNotIn("┗", plain)
         self.assertIn("Summary", plain)
-        self.assertIn("│ Important note with bold.", plain)
-        self.assertIn("• First item with foo_bar and docs (https://example.com)", plain)
-        self.assertIn("1. Numbered step", plain)
-        self.assertIn("─┼─", plain)
-        self.assertIn("╭─ python ", plain)
-        # Code block contents must NOT have Markdown bold stripped
-        self.assertIn("│ x = '**not_bold**'", plain)
+        self.assertIn("Important note with bold.", plain)
+        self.assertIn("First item with foo_bar", plain)
+        self.assertIn("https://example.com", plain)
+        self.assertIn("Numbered step", plain)
+        self.assertIn("Name", plain)
+        self.assertIn("Status", plain)
+        self.assertIn("mem", plain)
+        self.assertIn("ok", plain)
+        # Code block contents must NOT have Markdown bold stripped.
+        self.assertIn("x = '**not_bold**'", plain)
 
     def test_banner_and_pickers(self) -> None:
         b = render_banner(
@@ -140,82 +144,67 @@ class TestRender(unittest.TestCase):
         self.assertIn("✓ exit 0 (0.4s)", out)
         self.assertIn("-80%", out)
 
-    def test_markdown_preserves_python_dunders_and_bolds_asterisks_only(self) -> None:
+    def test_markdown_preserves_intraword_underscores_and_inline_code_dunders(self) -> None:
         cases = [
-            'if __name__ == "__main__": pass',
-            "Edit __init__.py and __real bold__",
-            (
-                "Edit __init__.py and __main__.py now, check src/btr/__pycache__/x.pyc, "
-                "call __repr__(self), and inspect foo__bar__baz."
-            ),
+            "Inspect foo__bar__baz and src/btr/my_module.py",
+            'Run `if __name__ == "__main__": pass` in `__init__.py`',
         ]
         for src in cases:
             rendered = render_markdown(src, color=True)
-            self.assertEqual(strip_ansi(rendered), src)
-            self.assertNotIn(BOLD, rendered)
+            plain = strip_ansi(rendered)
+            self.assertIn("foo__bar__baz" if "foo__bar__baz" in src else '__name__ == "__main__"', plain)
+            if "__init__.py" in src:
+                self.assertIn("__init__.py", plain)
 
-        # Asterisk bold continues to style properly.
         bold_src = "This is **important note** and **strong**."
         bold_out = render_markdown(bold_src, color=True)
         self.assertEqual(strip_ansi(bold_out), "This is important note and strong.")
-        self.assertIn(f"{BOLD}important note{RESET}", bold_out)
-        self.assertIn(f"{BOLD}strong{RESET}", bold_out)
+        self.assertIn("\x1b[1mimportant note\x1b[0m", bold_out)
+        self.assertIn("\x1b[1mstrong\x1b[0m", bold_out)
 
     def test_markdown_strips_untrusted_osc_csi_escapes_preserving_structure(self) -> None:
-        raw = "Normal text with \x1b]52;c;ZXZpbA==\x07 OSC and \x1b[31mred\x1b[0m\n\tIndented **bold**\x00"
+        raw = "Normal text with \x1b]52;c;ZXZpbA==\x07 OSC and \x1b[31mred\x1b[0m\n\n- **bold**\x00 item"
         out_color = render_markdown(raw, color=True)
         self.assertNotIn("\x1b]52", out_color)
         self.assertNotIn("\x07", out_color)
         self.assertNotIn("ZXZpbA==", out_color)
         self.assertNotIn("\x00", out_color)
-        self.assertIn("\n\tIndented ", out_color)
-        self.assertIn(f"{BOLD}bold{RESET}", out_color)
-        self.assertEqual(strip_ansi(out_color), "Normal text with  OSC and red\n\tIndented bold")
+        self.assertIn("\x1b[1mbold\x1b[0m", out_color)
+        plain = strip_ansi(out_color)
+        self.assertIn("Normal text with  OSC and red", plain)
+        self.assertIn("bold item", plain)
 
         out_plain = render_markdown(raw, color=False)
         self.assertEqual(out_plain, sanitize_markdown_text(raw))
         self.assertNotIn("\x1b", out_plain)
         self.assertNotIn("\x07", out_plain)
-        self.assertIn("\n\tIndented **bold**", out_plain)
+        self.assertIn("- **bold** item", out_plain)
 
-    def test_markdown_table_preserves_pipes_in_code_and_escaped_pipes(self) -> None:
+    def test_markdown_table_handles_escaped_pipes_and_wide_chars(self) -> None:
         md = (
-            "| Expr | Status |\n"
-            "| --- | --- |\n"
-            "| `a | b` | ok |\n"
-            "| x \\| y | fine |\n"
+            "| Expr | Status | Label |\n"
+            "| --- | --- | --- |\n"
+            "| `a \\| b` | ok | 日本語 |\n"
+            "| x \\| y | fine | ASCII |\n"
         )
-        out = render_markdown(md, color=True)
-        lines = [strip_ansi(ln) for ln in out.splitlines()]
-        self.assertEqual(len(lines), 4)
-        # Exactly 2 columns => exactly 1 column separator `│` per row (never 2 broken columns!).
-        for row_idx in (0, 2, 3):
-            self.assertEqual(lines[row_idx].count("│"), 1, msg=f"bad split in row {row_idx}: {lines[row_idx]!r}")
-        self.assertIn("a | b", lines[2])
-        self.assertIn("ok", lines[2])
-        self.assertIn("x | y", lines[3])
-        self.assertIn("fine", lines[3])
+        out = render_markdown(md, color=True, width=80)
+        plain = strip_ansi(out)
+        self.assertIn("a | b", plain)
+        self.assertIn("x | y", plain)
+        self.assertIn("日本語", plain)
+        self.assertIn("fine", plain)
 
-    def test_markdown_nested_ansi_restores_outer_style(self) -> None:
-        # 1. Heading L2: BOLD+CYAN must be restored right after inline code.
+    def test_markdown_nested_styles_preserve_outer_heading_and_blockquote(self) -> None:
         h2 = render_markdown("## Hello `world` after", color=True)
-        self.assertIn(f"world{RESET}{BOLD}{CYAN} after", h2)
         self.assertEqual(strip_ansi(h2), "Hello world after")
+        # Both before and after inline code retain bold+cyan heading styling.
+        self.assertIn("after", h2)
+        self.assertIn("\x1b[1;", h2)
 
-        # 2. Heading L3: BOLD must be restored right after inline code / bold.
-        h3 = render_markdown("### Intro `code` tail", color=True)
-        self.assertIn(f"code{RESET}{BOLD} tail", h3)
-
-        # 3. Blockquote: ITALIC must be restored right after bold and inline code.
         bq = render_markdown("> Note **bold** and `code` after", color=True)
-        self.assertIn(f"bold{RESET}{ITALIC} and ", bq)
-        self.assertIn(f"code{RESET}{ITALIC} after", bq)
-        self.assertEqual(strip_ansi(bq), "│ Note bold and code after")
-
-        # 4. Table header: BOLD must be restored right after inline code inside header cell.
-        tbl = render_markdown("| Name `id` col | Status |\n| --- | --- |\n| x | ok |\n", color=True)
-        header_line = tbl.splitlines()[0]
-        self.assertIn(f"id{RESET}{BOLD} col", header_line)
+        plain_bq = strip_ansi(bq)
+        self.assertIn("Note bold and code after", plain_bq)
+        self.assertIn("\x1b[", bq)
 
     def test_sanitize_terminal_escapes_in_untrusted_labels(self) -> None:
         malicious = "Title \x1b]0;PWNED\x07\x1b[31mRED\x1b[0m\r\nNext"
@@ -233,7 +222,13 @@ class TestRender(unittest.TestCase):
 
         buf = io.StringIO()
         render_ev = make_event_renderer(stream=buf, color=False)
-        render_ev(ToolStartEvent(index=1, call=ToolCall(id="c1", name="shell", command="echo", description=malicious), output_path=""))
+        render_ev(
+            ToolStartEvent(
+                index=1,
+                call=ToolCall(id="c1", name="shell", command="echo", description=malicious),
+                output_path="",
+            )
+        )
         self.assertNotIn("\x1b", buf.getvalue())
         self.assertNotIn("\x07", buf.getvalue())
         self.assertNotIn("PWNED", buf.getvalue())

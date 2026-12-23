@@ -1,12 +1,18 @@
-"""Zero-dependency ANSI terminal styling, startup banner, and Markdown pretty-printer."""
+"""Compact Rich-backed terminal styling, startup banner, Markdown renderer, and event observer."""
 from __future__ import annotations
 
+import io
 import os
 import re
 import shutil
 import sys
 from collections.abc import Callable
-from typing import Any, TextIO, assert_never
+from typing import Any, ClassVar, TextIO, assert_never
+
+from rich.console import Console, ConsoleOptions, RenderResult
+from rich.markdown import Heading, Markdown
+from rich.text import Text
+from rich.theme import Theme
 
 from . import __version__
 from .events import (
@@ -43,25 +49,46 @@ _OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
 _ESC_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CTRL_KEEP_WS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-_FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
-_UL_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
-_OL_RE = re.compile(r"^(\s*)(\d+)\.\s+(.*)$")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 
-_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
-_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
-_BOLD_RE = re.compile(r"\*\*(?!\s)(.+?)(?<!\s)\*\*")
-_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)")
+_COMPACT_THEME = Theme(
+    {
+        "markdown.h1": "bold cyan",
+        "markdown.h2": "bold cyan",
+        "markdown.h3": "bold",
+        "markdown.h4": "bold",
+        "markdown.code": "cyan",
+        "markdown.code_block": "cyan",
+        "markdown.block_quote": "italic",
+        "markdown.item.bullet": "cyan",
+        "markdown.item.number": "cyan",
+        "markdown.link": "bold",
+        "markdown.link_url": "dim",
+        "markdown.hr": "dim",
+    }
+)
+
+
+class _CompactHeading(Heading):
+    """Compact left-aligned Markdown heading without Rich's heavy centered H1 panel box."""
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        text = self.text.copy()
+        text.justify = "left"
+        style = "bold cyan" if self.tag in ("h1", "h2") else "bold"
+        text.stylize(style, 0, len(text))
+        yield text
+
+
+class _CompactMarkdown(Markdown):
+    elements: ClassVar[dict[str, type[Any]]] = {**Markdown.elements, "heading_open": _CompactHeading}
 
 
 def strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
+    return _ANSI_RE.sub("", _OSC_RE.sub("", text))
 
 
 def sanitize_terminal_text(text: str) -> str:
-    """Strip ANSI CSI/OSC escape sequences and ASCII control bytes from untrusted single-line terminal labels."""
+    """Strip ANSI CSI/OSC escape sequences and ASCII/C1 control bytes from untrusted single-line labels."""
     s = _OSC_RE.sub("", text)
     s = _CSI_RE.sub("", s)
     s = _ESC_OTHER_RE.sub("", s)
@@ -69,38 +96,12 @@ def sanitize_terminal_text(text: str) -> str:
 
 
 def sanitize_markdown_text(text: str) -> str:
-    """Strip untrusted OSC/CSI/ESC sequences and C0 control bytes while preserving newlines and tabs."""
+    """Strip untrusted OSC/CSI/ESC sequences and C0/C1 control bytes while preserving newlines and tabs."""
     s = _OSC_RE.sub("", text)
     s = _CSI_RE.sub("", s)
     s = _ESC_OTHER_RE.sub("", s)
     s = s.replace("\r\n", "\n").replace("\r", "")
     return _CTRL_KEEP_WS_RE.sub("", s)
-
-
-def _enable_windows_vt(stream: TextIO) -> bool:
-    """Enable ANSI Virtual Terminal Processing on Windows consoles via stdlib ctypes."""
-    if os.name != "nt":
-        return True
-    try:
-        import ctypes
-
-        handle_id = -12 if stream is sys.stderr else -11  # STD_ERROR_HANDLE / STD_OUTPUT_HANDLE
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
-            return False
-        kernel32 = windll.kernel32
-        handle = kernel32.GetStdHandle(handle_id)
-        if handle in (0, -1):
-            return False
-        mode = ctypes.c_uint32()
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            return False
-        vt_flag = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-        if mode.value & vt_flag:
-            return True
-        return bool(kernel32.SetConsoleMode(handle, mode.value | vt_flag))
-    except Exception:
-        return False
 
 
 def supports_color(stream: TextIO | None = None) -> bool:
@@ -113,12 +114,8 @@ def supports_color(stream: TextIO | None = None) -> bool:
     isatty = getattr(target, "isatty", None)
     if not (isatty and isatty()):
         return False
-    if os.name == "nt":
-        if os.environ.get("WT_SESSION") or os.environ.get("ANSICON") or os.environ.get("TERM_PROGRAM"):
-            _enable_windows_vt(target)
-            return True
-        return _enable_windows_vt(target)
-    return True
+    console = Console(file=target, force_terminal=None)
+    return console.is_terminal
 
 
 def _term_width(explicit: int | None = None) -> int:
@@ -211,102 +208,8 @@ def render_banner(
     return "\n".join(lines)
 
 
-def _render_inline(text: str, *, color: bool, base_style: str = "") -> str:
-    if not color:
-        return text
-    parts = _INLINE_CODE_SPLIT_RE.split(text)
-    out: list[str] = []
-    restore = f"{RESET}{base_style}"
-    for part in parts:
-        if not part:
-            continue
-        if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
-            prefix = f"{RESET}{CYAN}" if base_style else CYAN
-            out.append(f"{prefix}{part[1:-1]}{restore}")
-            continue
-        seg = _LINK_RE.sub(lambda m: f"{BOLD}{m.group(1)}{RESET}{DIM} ({m.group(2)}){restore}", part)
-        seg = _BOLD_RE.sub(lambda m: f"{BOLD}{m.group(1)}{restore}", seg)
-        seg = _ITALIC_RE.sub(lambda m: f"{ITALIC}{m.group(1)}{restore}", seg)
-        out.append(seg)
-    return "".join(out)
-
-
-def _split_table_row(line: str) -> list[str]:
-    """Split a Markdown table row on `|` outside inline-code backticks and escaped `\\|`."""
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|") and not s.endswith("\\|"):
-        s = s[:-1]
-
-    cells: list[str] = []
-    buf: list[str] = []
-    i = 0
-    n = len(s)
-    in_code_ticks = 0
-    while i < n:
-        ch = s[i]
-        if ch == "`":
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            run = j - i
-            buf.append(s[i:j])
-            if in_code_ticks == 0:
-                in_code_ticks = run
-            elif in_code_ticks == run:
-                in_code_ticks = 0
-            i = j
-            continue
-        if in_code_ticks == 0 and ch == "\\" and i + 1 < n and s[i + 1] == "|":
-            buf.append("|")
-            i += 2
-            continue
-        if in_code_ticks == 0 and ch == "|":
-            cells.append("".join(buf).strip())
-            buf.clear()
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
-
-
-def _render_table(rows: list[list[str]], *, color: bool) -> list[str]:
-    if not rows:
-        return []
-    ncols = max(len(r) for r in rows)
-    norm = [r + [""] * (ncols - len(r)) for r in rows]
-    rendered = [
-        [_render_inline(c, color=color, base_style=BOLD) for c in norm[0]],
-        *[[_render_inline(c, color=color) for c in r] for r in norm[1:]],
-    ]
-    widths = [0] * ncols
-    for r in rendered:
-        for j, cell in enumerate(r):
-            widths[j] = max(widths[j], len(strip_ansi(cell)))
-
-    def pad(cell: str, w: int) -> str:
-        vis = len(strip_ansi(cell))
-        return cell + (" " * max(0, w - vis))
-
-    sep_pipe = _style(" │ ", DIM, color=color)
-    out: list[str] = []
-    header_cells = [
-        _style(pad(rendered[0][j], widths[j]), BOLD, color=color) if color else pad(rendered[0][j], widths[j])
-        for j in range(ncols)
-    ]
-    out.append("  " + sep_pipe.join(header_cells))
-    rule = "─┼─".join("─" * max(1, w) for w in widths)
-    out.append("  " + _style(rule, DIM, color=color))
-    for r in rendered[1:]:
-        out.append("  " + sep_pipe.join(pad(r[j], widths[j]) for j in range(ncols)))
-    return out
-
-
 def render_markdown(text: str, *, color: bool = True, width: int | None = None) -> str:
-    """Pretty-print Markdown with pure ANSI styling after stripping untrusted terminal escape sequences."""
+    """Pretty-print Markdown with compact Rich styling after stripping untrusted terminal escape sequences."""
     if not text:
         return text
     clean = sanitize_markdown_text(text)
@@ -314,89 +217,25 @@ def render_markdown(text: str, *, color: bool = True, width: int | None = None) 
         return clean
 
     w = min(max(_term_width(width), 40), 100)
-    raw_lines = clean.splitlines()
-    out: list[str] = []
-    i = 0
-    n = len(raw_lines)
-
-    while i < n:
-        line = raw_lines[i]
-
-        # Fenced code block
-        fm = _FENCE_RE.match(line)
-        if fm:
-            indent, fence_chars, lang = fm.group(1), fm.group(2), fm.group(3)
-            fence_char = fence_chars[0]
-            fence_len = len(fence_chars)
-            label = f" {lang} " if lang else " code "
-            out.append(f"{indent}{DIM}╭─{RESET}{DIM}{CYAN}{label}{RESET}{DIM}{'─' * max(4, min(32, w - len(label) - 4))}{RESET}")
-            i += 1
-            while i < n:
-                cl = raw_lines[i]
-                stripped = cl.strip()
-                if stripped and all(ch == fence_char for ch in stripped) and len(stripped) >= fence_len:
-                    i += 1
-                    break
-                out.append(f"{indent}{DIM}│ {RESET}{CYAN}{cl}{RESET}")
-                i += 1
-            out.append(f"{indent}{DIM}╰{'─' * 24}{RESET}")
-            continue
-
-        # Markdown table (header + separator + 0..N rows)
-        if "|" in line and i + 1 < n and _TABLE_SEP_RE.match(raw_lines[i + 1]):
-            table_rows = [_split_table_row(line)]
-            i += 2
-            while i < n and "|" in raw_lines[i] and raw_lines[i].strip():
-                table_rows.append(_split_table_row(raw_lines[i]))
-                i += 1
-            out.extend(_render_table(table_rows, color=color))
-            continue
-
-        # Horizontal rule
-        if _HR_RE.match(line):
-            out.append(_style("─" * min(48, w), DIM, color=color))
-            i += 1
-            continue
-
-        # Headings
-        hm = _HEADING_RE.match(line)
-        if hm:
-            level = len(hm.group(1))
-            heading_style = f"{BOLD}{CYAN}" if level <= 2 else BOLD
-            body = _render_inline(hm.group(2).strip(), color=color, base_style=heading_style)
-            out.append(f"{heading_style}{body}{RESET}")
-            i += 1
-            continue
-
-        # Blockquote
-        if line.lstrip().startswith(">"):
-            quote_body = re.sub(r"^\s*>\s?", "", line)
-            body = _render_inline(quote_body, color=color, base_style=ITALIC)
-            out.append(f"{DIM}│ {RESET}{ITALIC}{body}{RESET}")
-            i += 1
-            continue
-
-        # Unordered list
-        ulm = _UL_RE.match(line)
-        if ulm:
-            indent, item_body = ulm.group(1), ulm.group(2)
-            out.append(f"{indent}{CYAN}•{RESET} {_render_inline(item_body, color=color)}")
-            i += 1
-            continue
-
-        # Ordered list
-        olm = _OL_RE.match(line)
-        if olm:
-            indent, num, item_body = olm.group(1), olm.group(2), olm.group(3)
-            out.append(f"{indent}{CYAN}{num}.{RESET} {_render_inline(item_body, color=color)}")
-            i += 1
-            continue
-
-        # Normal paragraph line
-        out.append(_render_inline(line, color=color))
-        i += 1
-
-    return "\n".join(out)
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        force_terminal=True,
+        color_system="standard",
+        width=w,
+        theme=_COMPACT_THEME,
+        highlight=False,
+        legacy_windows=False,
+    )
+    console.print(
+        _CompactMarkdown(
+            clean,
+            code_theme="ansi_dark",
+            inline_code_theme="ansi_dark",
+            hyperlinks=False,
+        )
+    )
+    return "\n".join(line.rstrip() for line in buf.getvalue().splitlines()).rstrip("\n")
 
 
 def make_event_renderer(
@@ -615,3 +454,29 @@ def render_refresher(exchanges: list[tuple[str, str]], *, color: bool = True) ->
         tag = _style("you: ", CYAN, BOLD, color=color) if role == "user" else _style("btr: ", GREEN, BOLD, color=color)
         lines.append("  " + tag + _style(short, DIM, color=color))
     return "\n".join(lines)
+
+
+# Keep Text re-exported for callers needing safe Rich markup-free rendering.
+__all__ = [
+    "BLUE",
+    "BOLD",
+    "CYAN",
+    "DIM",
+    "GREEN",
+    "ITALIC",
+    "MAGENTA",
+    "RED",
+    "RESET",
+    "YELLOW",
+    "Text",
+    "make_event_renderer",
+    "render_banner",
+    "render_markdown",
+    "render_refresher",
+    "render_rewind_picker",
+    "render_session_picker",
+    "sanitize_markdown_text",
+    "sanitize_terminal_text",
+    "strip_ansi",
+    "supports_color",
+]

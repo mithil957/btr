@@ -1,13 +1,13 @@
 # `btr` Design
 
-`btr` is a minimal, zero-core-runtime-dependency Python (`>=3.13`) coding agent harness built around the Bitter Lesson:
+`btr` is a minimal Python (`>=3.13`) coding agent harness built around the Bitter Lesson — keeping the **LLM loop minimal** while using a tiny, fast-installing set of pure-Python core libraries (`httpx`, `rich`, `PyYAML`) instead of brittle hand-rolled parsers:
 
 - **Minimal prompt (~200 words)** in `src/btr/prompt.md`, packaged via `importlib.resources`.
 - **One shell tool** (`bash -c` on POSIX, `pwsh`/`powershell` on Windows, or containerized `DockerShellExecutor` for benchmarks) with full output spillover to disk and middle truncation.
 - **Model-editable `transcript.json`** with strict schema validation, mid-turn tail preservation, rejected-edit audit stashing, and safe rollback.
 - **Lossless SQLite + FTS5 memory (`~/.btr/memory.db`)** archiving every turn and raw tool output across `btr`, `agy`, and `copilot`, exposed read-only via `mem`.
 - **CLI-native `toolbox`** discovering packaged built-in tools (`mem`, `toolbox`, `ctx`, `view` via private `~/.btr/bin/` shims) plus user tools in `~/.btr/tools/`.
-- **Optional direct HTTP extra (`btr[http]`):** Core `btr` (`[project].dependencies = []`, including CLI, REPL, `mem`, `ctx`, `view`, `toolbox`, `agy`/`copilot` bridges, and `btr acp`) remains strictly stdlib-only. Direct HTTP model providers (such as `GeminiHttpProvider`) use the optional `httpx` extra (`uv pip install 'btr[http]'`).
+- **Pragmatic pure-Python core dependencies (`httpx`, `rich`, `PyYAML`):** Core `[project].dependencies` stays tiny and C-extension-free so container installs stay sub-second. Direct HTTP providers lazily import `httpx` so CLI subcommands (`mem`, `ctx`, `view`, `acp`) stay fast to launch, `rich` powers compact Markdown rendering, and `PyYAML` (`yaml.safe_load`) handles `TOOL.md` frontmatter and `workspace.yaml`.
 
 ---
 
@@ -16,8 +16,9 @@
 The runtime separates core execution, storage, and workflows into three strictly layered rings (no `Agent` God Object or facade):
 
 ```text
-CLI / REPL / Benchmarks / Future `btr acp`
-  └── Ring 3: session_ops        (pure workflows: rename, set_model, rewind, fork)
+CLI / REPL / `btr acp` / Benchmarks
+  ├── Shared outer helper: btr.commands  (unified slash-command parsing & dispatch for REPL + ACP)
+  └── Ring 3: session_ops        (pure workflows: rename, set_model, rewind, fork, merge, export)
         └── Ring 2: SessionStore + Session  (disk layout, strict ID boundary, whole-session lock, lazy create)
               └── Ring 1: TurnEngine        (2-verb ReAct kernel: run_turn() -> AsyncIterator[HarnessEvent], cancel())
 ```

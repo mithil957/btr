@@ -17,9 +17,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import __version__, session_ops
+from . import __version__
 from .acp import main as acp_main
-from .config import ensure_home, load_config, memory_db_path, write_bytes_atomic
+from .commands import SHARED_SLASH_COMMANDS, dispatch_slash_command
+from .config import ensure_home, load_config, memory_db_path
 from .ctx import main as ctx_main
 from .events import HarnessEvent, ModelCallEvent, RunFinishedEvent, StreamResetEvent, TextDeltaEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
@@ -323,6 +324,126 @@ def _format_prompt(runtime: SessionRuntime, *, out_color: bool) -> str:
     return f"\n{label}> "
 
 
+_REPL_HELP_TEXT = (
+    "/edit [text]      Draft a prompt in $VISUAL/$EDITOR (empty cancels)\n"
+    "/export [path] [--full] Export session to Obsidian Markdown (clean prose by default)\n"
+    "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
+    "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
+    "/fork [title]     Branch current conversation into a new session\n"
+    '/merge <id> [--replay] [--summary "..."] Fold a forked branch into this session\n'
+    "/rename <title>   Set a custom title for the current session\n"
+    "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
+    "/context          Show session ID, transcript path, item count, and meter\n"
+    "/model [slug]     Show current model or switch model (resets warm backend session)\n"
+    "/new              Start a brand-new session in the same workdir\n"
+    "/quit             Exit btr  (tip: end a line with \\ for multiline input)"
+)
+
+
+def _pick_rewind_turn(turns: list[tuple[int, str]], *, err_color: bool) -> int | None:
+    print(render_rewind_picker(turns, color=err_color), file=sys.stderr)
+    try:
+        raw_choice = input("Enter turn number (or Enter to cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return None
+    if not raw_choice:
+        return None
+    try:
+        return int(raw_choice)
+    except ValueError:
+        print("Invalid turn number.", file=sys.stderr)
+        return None
+
+
+def _handle_repl_thinking(rest: str, runtime: SessionRuntime, state: dict[str, bool]) -> None:
+    if not rest:
+        print(f"thinking: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
+        return
+    val = rest.lower()
+    if val in ("on", "true", "1", "yes"):
+        state["show_thinking"] = True
+    elif val in ("off", "false", "0", "no"):
+        state["show_thinking"] = False
+    else:
+        print("Usage: /thinking [on|off]", file=sys.stderr)
+        return
+    runtime.set_show_thinking(state["show_thinking"])
+    print(f"thinking display: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
+
+
+def _handle_repl_resume(
+    rest: str,
+    runtime: SessionRuntime,
+    *,
+    runner: asyncio.Runner,
+    err_color: bool,
+) -> SessionRuntime | None:
+    target_id: str | None = None
+    if rest:
+        try:
+            target_id = runtime.store.resolve(rest)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"btr: {exc}", file=sys.stderr)
+            return None
+    else:
+        recent = runtime.store.list_recent(limit=15)
+        if not recent:
+            print("(no saved btr sessions)", file=sys.stderr)
+            return None
+        print(render_session_picker(recent, current_id=runtime.session_id, color=err_color), file=sys.stderr)
+        try:
+            raw_pick = input("Pick session # or ID prefix (Enter to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(file=sys.stderr)
+            return None
+        if not raw_pick:
+            return None
+        if raw_pick.isdigit():
+            idx = int(raw_pick)
+            if 1 <= idx <= len(recent):
+                target_id = str(recent[idx - 1]["session_id"])
+            else:
+                print(f"Pick a number between 1 and {len(recent)}.", file=sys.stderr)
+                return None
+        else:
+            try:
+                target_id = runtime.store.resolve(raw_pick)
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"btr: {exc}", file=sys.stderr)
+                return None
+
+    if target_id == runtime.session_id and runtime.is_materialized:
+        print(f"Already in session {target_id}.", file=sys.stderr)
+        return None
+
+    try:
+        resumed_rt = SessionRuntime.open(
+            store=runtime.store,
+            session_id=target_id,
+            provider_factory=runtime.provider_factory,
+        )
+    except (
+        FileNotFoundError,
+        InvalidSessionIdError,
+        SessionBusy,
+        ShellNotFoundError,
+        TranscriptValidationError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"btr: {exc}", file=sys.stderr)
+        return None
+
+    runner.run(runtime.aclose())
+    _print_banner(resumed_rt, resumed=True, err_color=err_color)
+    if resumed_rt.session is not None:
+        recap = render_refresher(resumed_rt.session.transcript.recent_exchanges(2), color=err_color)
+        if recap:
+            print(recap, file=sys.stderr, flush=True)
+    return resumed_rt
+
+
 def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
     _setup_readline(runtime.home)
     err_color = supports_color(sys.stderr)
@@ -373,25 +494,37 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                 cmd = parts[0]
                 rest = parts[1].strip() if len(parts) > 1 else ""
 
+                if cmd in SHARED_SLASH_COMMANDS:
+                    res = dispatch_slash_command(
+                        cmd,
+                        rest,
+                        runtime,
+                        show_thinking=state["show_thinking"],
+                        sanitize=True,
+                        choose_rewind_turn=lambda turns: _pick_rewind_turn(turns, err_color=err_color),
+                    )
+                    if res.new_runtime is not None:
+                        runner.run(runtime.aclose())
+                        runtime = res.new_runtime
+                        state["show_thinking"] = runtime.config.show_thinking
+                        _print_banner(runtime, resumed=False, err_color=err_color)
+                        print(
+                            f"Forked from {res.old_session_id}. Run `/resume {res.old_session_id}` to jump back anytime.",
+                            file=sys.stderr,
+                        )
+                    elif res.message:
+                        prefix = "btr: " if res.is_error else ""
+                        print(f"{prefix}{res.message}", file=sys.stderr)
+                    if res.rewound_prompt:
+                        print("Rewound prompt (copy/edit to re-send):", file=sys.stderr)
+                        print(f"  {sanitize_terminal_text(res.rewound_prompt)}", file=sys.stderr)
+                    continue
+
                 match cmd:
                     case "/quit" | "/exit":
                         return 0
                     case "/help":
-                        print(
-                            "/edit [text]      Draft a prompt in $VISUAL/$EDITOR (empty cancels)\n"
-                            "/export [path] [--full] Export session to Obsidian Markdown (clean prose by default)\n"
-                            "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
-                            "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
-                            "/fork [title]     Branch current conversation into a new session\n"
-                            "/merge <id> [--replay] [--summary \"...\"] Fold a forked branch into this session\n"
-                            "/rename <title>   Set a custom title for the current session\n"
-                            "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
-                            "/context          Show session ID, transcript path, item count, and meter\n"
-                            "/model [slug]     Show current model or switch model (resets warm backend session)\n"
-                            "/new              Start a brand-new session in the same workdir\n"
-                            "/quit             Exit btr  (tip: end a line with \\ for multiline input)",
-                            file=sys.stderr,
-                        )
+                        print(_REPL_HELP_TEXT, file=sys.stderr)
                         continue
                     case "/edit":
                         try:
@@ -403,316 +536,14 @@ def _run_repl(runtime: SessionRuntime, *, quiet: bool = False) -> int:
                             print("(edit cancelled)", file=sys.stderr)
                             continue
                         line = draft
-                    case "/export":
-                        if runtime.session is None:
-                            print("(nothing to export yet — submit a prompt first)", file=sys.stderr)
-                            continue
-                        try:
-                            tokens = shlex.split(rest) if rest else []
-                        except ValueError as exc:
-                            print(f"btr: invalid /export arguments: {exc}", file=sys.stderr)
-                            continue
-                        include_tools = False
-                        explicit_path: str | None = None
-                        bad_arg = False
-                        for tok in tokens:
-                            if tok == "--full":
-                                include_tools = True
-                            elif tok.startswith("-"):
-                                print(f"Usage: /export [path.md] [--full] (unknown flag {tok!r})", file=sys.stderr)
-                                bad_arg = True
-                                break
-                            elif explicit_path is None:
-                                explicit_path = tok
-                            else:
-                                print("Usage: /export [path.md] [--full]", file=sys.stderr)
-                                bad_arg = True
-                                break
-                        if bad_arg:
-                            continue
-                        dest = session_ops.resolve_export_path(runtime.session, explicit_path)
-                        md_text = session_ops.export_markdown(runtime.session, include_tools=include_tools)
-                        try:
-                            write_bytes_atomic(dest, md_text.encode("utf-8"))
-                        except OSError as exc:
-                            print(f"btr: failed to export session to {dest}: {exc}", file=sys.stderr)
-                            continue
-                        mode_lbl = "full" if include_tools else "prose"
-                        print(f"Exported ({mode_lbl}) to {dest}", file=sys.stderr)
-                        continue
-                    case "/context":
-                        safe_parent = sanitize_terminal_text(runtime.parent_id)
-                        parent_line = f"parent:     {safe_parent}\n" if safe_parent else ""
-                        related = runtime.related_sessions(limit=8)
-                        children_ids = [sanitize_terminal_text(str(r["session_id"])) for r in related["children"]]
-                        sibling_ids = [sanitize_terminal_text(str(r["session_id"])) for r in related["siblings"]]
-                        children_line = (
-                            f"children:   {', '.join(children_ids)}  (inspect via `mem session <id>`)\n"
-                            if children_ids
-                            else ""
-                        )
-                        siblings_line = (
-                            f"siblings:   {', '.join(sibling_ids)}  (inspect via `mem session <id>`)\n"
-                            if sibling_ids
-                            else ""
-                        )
-                        safe_title = sanitize_terminal_text(runtime.title)
-                        safe_model = sanitize_terminal_text(runtime.model)
-                        safe_transcript = sanitize_terminal_text(str(runtime.transcript_path))
-                        safe_db = sanitize_terminal_text(str(runtime.db_path))
-                        items_count = len(runtime.session.transcript.items) if runtime.session is not None else 0
-                        meter = (
-                            sanitize_terminal_text(runtime.session.status_line())
-                            if runtime.session is not None
-                            else "[btr] (not started yet)"
-                        )
-                        print(
-                            f"session:    {runtime.session_id}\n"
-                            f"title:      {safe_title or '(untitled)'}\n"
-                            f"{parent_line}"
-                            f"{children_line}"
-                            f"{siblings_line}"
-                            f"backend:    {runtime.provider.name} ({runtime.shell.shell_name})\n"
-                            f"model:      {safe_model or f'({runtime.provider.name} default)'}\n"
-                            f"thinking:   {'on' if state['show_thinking'] else 'off'}\n"
-                            f"transcript: {safe_transcript}\n"
-                            f"memory_db:  {safe_db}\n"
-                            f"items:      {items_count}\n"
-                            f"meter:      {meter}",
-                            file=sys.stderr,
-                        )
-                        continue
                     case "/thinking":
-                        if not rest:
-                            print(f"thinking: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
-                        else:
-                            val = rest.lower()
-                            if val in ("on", "true", "1", "yes"):
-                                state["show_thinking"] = True
-                            elif val in ("off", "false", "0", "no"):
-                                state["show_thinking"] = False
-                            else:
-                                print("Usage: /thinking [on|off]", file=sys.stderr)
-                                continue
-                            runtime.set_show_thinking(state["show_thinking"])
-                            print(f"thinking display: {'on' if state['show_thinking'] else 'off'}", file=sys.stderr)
-                        continue
-                    case "/rename":
-                        if not rest:
-                            print("Usage: /rename <new title>", file=sys.stderr)
-                            continue
-                        try:
-                            new_title = runtime.rename(rest)
-                            print(f"Renamed session {runtime.session_id} -> {new_title!r}", file=sys.stderr)
-                        except ValueError as exc:
-                            print(f"btr: {exc}", file=sys.stderr)
-                        continue
-                    case "/fork":
-                        fork_title = rest or None
-                        old_id = runtime.session_id
-                        try:
-                            forked = runtime.spawn_fork(title=fork_title)
-                        except (ValueError, OSError, ShellNotFoundError) as exc:
-                            print(f"btr: {exc}", file=sys.stderr)
-                            continue
-                        runner.run(runtime.aclose())
-                        runtime = forked
-                        state["show_thinking"] = runtime.config.show_thinking
-                        _print_banner(runtime, resumed=False, err_color=err_color)
-                        print(f"Forked from {old_id}. Run `/resume {old_id}` to jump back anytime.", file=sys.stderr)
-                        continue
-                    case "/merge":
-                        if runtime.session is None:
-                            print("(submit a prompt first before merging a branch)", file=sys.stderr)
-                            continue
-                        try:
-                            m_tokens = shlex.split(rest) if rest else []
-                        except ValueError as exc:
-                            print(f"btr: invalid /merge arguments: {exc}", file=sys.stderr)
-                            continue
-                        branch_query: str | None = None
-                        merge_replay = False
-                        merge_summary: str | None = None
-                        bad_merge = False
-                        mi = 0
-                        while mi < len(m_tokens):
-                            tok = m_tokens[mi]
-                            if tok == "--replay":
-                                merge_replay = True
-                                mi += 1
-                            elif tok == "--summary":
-                                if mi + 1 >= len(m_tokens):
-                                    print('Usage: /merge <branch_id> [--replay] [--summary "..."]', file=sys.stderr)
-                                    bad_merge = True
-                                    break
-                                merge_summary = m_tokens[mi + 1]
-                                mi += 2
-                            elif tok.startswith("--summary="):
-                                merge_summary = tok.split("=", 1)[1]
-                                mi += 1
-                            elif tok.startswith("-"):
-                                print(f"Usage: /merge <branch_id> [--replay] [--summary \"...\"] (unknown flag {tok!r})", file=sys.stderr)
-                                bad_merge = True
-                                break
-                            elif branch_query is None:
-                                branch_query = tok
-                                mi += 1
-                            else:
-                                print('Usage: /merge <branch_id> [--replay] [--summary "..."]', file=sys.stderr)
-                                bad_merge = True
-                                break
-                        if bad_merge or not branch_query:
-                            if not bad_merge:
-                                print('Usage: /merge <branch_id> [--replay] [--summary "..."]', file=sys.stderr)
-                            continue
-                        try:
-                            branch_id = runtime.store.resolve(branch_query)
-                            if branch_id == runtime.session_id:
-                                print("btr: cannot merge a session into itself.", file=sys.stderr)
-                                continue
-                            with runtime.store.open(branch_id) as branch_sess:
-                                merged = session_ops.merge(
-                                    runtime.session,
-                                    branch_sess,
-                                    mode="replay" if merge_replay else "squash",
-                                    summary=merge_summary,
-                                )
-                        except (
-                            FileNotFoundError,
-                            InvalidSessionIdError,
-                            SessionBusy,
-                            TranscriptValidationError,
-                            ValueError,
-                            OSError,
-                        ) as exc:
-                            print(f"btr: {exc}", file=sys.stderr)
-                            continue
-                        print(
-                            f"Merged {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) "
-                            f"from fork index {merged.fork_item_index}).",
-                            file=sys.stderr,
-                        )
-                        continue
-                    case "/rewind":
-                        if runtime.session is None:
-                            print("(no user turns in transcript to rewind)", file=sys.stderr)
-                            continue
-                        turns = runtime.session.list_user_turns()
-                        if not turns:
-                            print("(no user turns in transcript to rewind)", file=sys.stderr)
-                            continue
-                        choice_num: int | None = None
-                        if rest:
-                            try:
-                                choice_num = int(rest)
-                            except ValueError:
-                                print("Usage: /rewind [turn_number]", file=sys.stderr)
-                                continue
-                        else:
-                            print(render_rewind_picker(turns, color=err_color), file=sys.stderr)
-                            try:
-                                raw_choice = input("Enter turn number (or Enter to cancel): ").strip()
-                            except (EOFError, KeyboardInterrupt):
-                                print(file=sys.stderr)
-                                continue
-                            if not raw_choice:
-                                continue
-                            try:
-                                choice_num = int(raw_choice)
-                            except ValueError:
-                                print("Invalid turn number.", file=sys.stderr)
-                                continue
-                        try:
-                            rw = session_ops.rewind(runtime.session, choice_num)
-                        except ValueError as exc:
-                            print(f"btr: {exc}", file=sys.stderr)
-                            continue
-                        print(
-                            f"Rewound before prompt #{rw.turn_number} "
-                            f"(removed {rw.removed_items} items, {rw.remaining_items} remaining; "
-                            "history preserved in memory.db).",
-                            file=sys.stderr,
-                        )
-                        if rw.rewound_prompt:
-                            print("Rewound prompt (copy/edit to re-send):", file=sys.stderr)
-                            print(f"  {sanitize_terminal_text(rw.rewound_prompt)}", file=sys.stderr)
+                        _handle_repl_thinking(rest, runtime, state)
                         continue
                     case "/resume":
-                        target_id: str | None = None
-                        if rest:
-                            try:
-                                target_id = runtime.store.resolve(rest)
-                            except (FileNotFoundError, ValueError) as exc:
-                                print(f"btr: {exc}", file=sys.stderr)
-                                continue
-                        else:
-                            recent = runtime.store.list_recent(limit=15)
-                            if not recent:
-                                print("(no saved btr sessions)", file=sys.stderr)
-                                continue
-                            print(
-                                render_session_picker(recent, current_id=runtime.session_id, color=err_color),
-                                file=sys.stderr,
-                            )
-                            try:
-                                raw_pick = input("Pick session # or ID prefix (Enter to cancel): ").strip()
-                            except (EOFError, KeyboardInterrupt):
-                                print(file=sys.stderr)
-                                continue
-                            if not raw_pick:
-                                continue
-                            if raw_pick.isdigit():
-                                idx = int(raw_pick)
-                                if 1 <= idx <= len(recent):
-                                    target_id = str(recent[idx - 1]["session_id"])
-                                else:
-                                    print(f"Pick a number between 1 and {len(recent)}.", file=sys.stderr)
-                                    continue
-                            else:
-                                try:
-                                    target_id = runtime.store.resolve(raw_pick)
-                                except (FileNotFoundError, ValueError) as exc:
-                                    print(f"btr: {exc}", file=sys.stderr)
-                                    continue
-
-                        if target_id == runtime.session_id and runtime.is_materialized:
-                            print(f"Already in session {target_id}.", file=sys.stderr)
-                            continue
-
-                        try:
-                            resumed_rt = SessionRuntime.open(
-                                store=runtime.store,
-                                session_id=target_id,
-                                provider_factory=runtime.provider_factory,
-                            )
-                        except (
-                            FileNotFoundError,
-                            InvalidSessionIdError,
-                            SessionBusy,
-                            ShellNotFoundError,
-                            TranscriptValidationError,
-                            ValueError,
-                            OSError,
-                        ) as exc:
-                            print(f"btr: {exc}", file=sys.stderr)
-                            continue
-
-                        runner.run(runtime.aclose())
-                        runtime = resumed_rt
-                        state["show_thinking"] = runtime.config.show_thinking
-                        _print_banner(runtime, resumed=True, err_color=err_color)
-                        if runtime.session is not None:
-                            recap = render_refresher(runtime.session.transcript.recent_exchanges(2), color=err_color)
-                            if recap:
-                                print(recap, file=sys.stderr, flush=True)
-                        continue
-                    case "/model":
-                        default_lbl = f"({runtime.provider.name} default)"
-                        if not rest:
-                            print(f"model: {runtime.model or default_lbl}", file=sys.stderr)
-                        else:
-                            new_m = runtime.set_model(rest)
-                            print(f"switched model to: {new_m or default_lbl}", file=sys.stderr)
+                        resumed_rt = _handle_repl_resume(rest, runtime, runner=runner, err_color=err_color)
+                        if resumed_rt is not None:
+                            runtime = resumed_rt
+                            state["show_thinking"] = runtime.config.show_thinking
                         continue
                     case "/new":
                         next_cfg = runtime.config.with_overrides(show_thinking=state["show_thinking"])

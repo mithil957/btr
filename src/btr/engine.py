@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -35,6 +35,7 @@ from .types import (
     Attachment,
     EventType,
     SessionStatus,
+    ToolCall,
     ToolResultItem,
     TranscriptItem,
     TurnResult,
@@ -336,6 +337,210 @@ class TurnEngine:
             transcript_edits=m.transcript_edits,
         )
 
+    def _flush_active_elapsed(self, active_t0: float) -> float:
+        now = time.monotonic()
+        delta = max(0.0, now - active_t0)
+        self.session.meta = replace(
+            self.session.meta,
+            elapsed_s=round(self.session.meta.elapsed_s + delta, 3),
+        )
+        return now
+
+    def _build_turn_shell_env(self) -> tuple[dict[str, str], Path]:
+        """Refresh per-turn shell env so tools added under `$BTR_HOME/tools/` work on the next turn."""
+        attachments_queue = self.session.state_dir / "pending_attachments.jsonl"
+        shell_env = build_shell_env(
+            home=self.session.home,
+            memory_db=self.session.db_path,
+            session_dir=self.session.session_dir,
+            session_id=self.session.session_id,
+            transcript_path=self.session.transcript.path,
+            scrub_secrets=self.session.config.env_scrub_secrets,
+        )
+        shell_env["BTR_ATTACHMENTS_FILE"] = str(attachments_queue)
+        shell_env["BTR_PROVIDER_NAME"] = self.provider.name
+        shell_env["BTR_PROVIDER_MULTIMODAL"] = (
+            "1" if bool(getattr(self.provider, "supports_vision", False)) else "0"
+        )
+        return shell_env, attachments_queue
+
+    async def _invoke_provider_with_recovery(
+        self,
+        *,
+        header: str,
+    ) -> AsyncIterator[
+        TextDeltaEvent | ThoughtDeltaEvent | StreamResetEvent | TranscriptRollbackEvent | TurnResult
+    ]:
+        """Invoke the active provider with transient retry and post-edit transcript rollback recovery."""
+        res: TurnResult | None = None
+        streamed_any = False
+        try:
+            try:
+                async for item in self._step_provider_streaming(header=header, reset=self._need_reset):
+                    if isinstance(item, TurnResult):
+                        res = item
+                    else:
+                        streamed_any = True
+                        yield item
+            except ProviderTransientError as exc:
+                self.session.append_log(
+                    f"transient provider error ({exc}); retrying without discarding transcript edit"
+                )
+                if streamed_any:
+                    yield StreamResetEvent(reason=str(exc))
+                    streamed_any = False
+                self._need_reset = True
+                res = None
+                async for item in self._step_provider_streaming(header=header, reset=True):
+                    if isinstance(item, TurnResult):
+                        res = item
+                    else:
+                        streamed_any = True
+                        yield item
+            if res is None:
+                raise ProviderTransientError("provider stream ended without a TurnResult")
+            self._need_reset = False
+            self.session.transcript.mark_accepted()
+            yield res
+        except ProviderError as exc:
+            if (
+                not isinstance(exc, ProviderTransientError)
+                and self.session.transcript.edited_pending
+                and self.session.transcript.rollback_to_last_good()
+            ):
+                if streamed_any:
+                    yield StreamResetEvent(reason=str(exc))
+                note = (
+                    f"[btr] model call failed after transcript.json edit ({exc}); "
+                    "restored last accepted transcript."
+                )
+                self.session.transcript.append_harness_note(note)
+                self.session.transcript.save()
+                self.session.record_event(
+                    EventType.HARNESS_NOTE,
+                    role="harness",
+                    content=note,
+                    payload={"rollback": True},
+                )
+                yield TranscriptRollbackEvent(error=str(exc))
+                self._need_reset = True
+                res = None
+                async for item in self._step_provider_streaming(header=header, reset=True):
+                    if isinstance(item, TurnResult):
+                        res = item
+                    else:
+                        yield item
+                if res is None:
+                    raise ProviderTransientError("provider stream ended without a TurnResult") from exc
+                self._need_reset = False
+                self.session.transcript.mark_accepted()
+                yield res
+            else:
+                raise
+
+    async def _execute_tool_calls(
+        self,
+        tool_calls: Sequence[ToolCall],
+        *,
+        turn_num: int,
+        shell_env: dict[str, str],
+        attachments_queue: Path,
+    ) -> AsyncIterator[ToolStartEvent | ToolEndEvent]:
+        """Run model tool calls sequentially, enforcing timeout bounds and collecting view attachments."""
+        for k, tc in enumerate(tool_calls, 1):
+            self.session.meta = replace(self.session.meta, tool_calls=self.session.meta.tool_calls + 1)
+            self.session.record_event(
+                EventType.TOOL_CALL,
+                role="assistant",
+                content=f"{tc.description}: {tc.command}",
+                payload=tc.to_dict(),
+            )
+            out_file = self.session.out_dir / f"t{turn_num:03d}_c{k}.txt"
+            yield ToolStartEvent(index=k, call=tc, output_path=str(out_file))
+
+            timeout_s = tc.timeout_s if tc.timeout_s is not None else self.session.config.shell_timeout_s
+            if timeout_s < 1 or timeout_s > 86400:
+                shown = f"shell: timeout_s must be between 1 and 86400, got {timeout_s}; command not run"
+                self.session.transcript.append_tool_result(
+                    tc.id, command=tc.command, exit_code=-1, output=shown
+                )
+                self.session.record_event(
+                    EventType.TOOL_RESULT,
+                    role="tool",
+                    content=shown,
+                    payload={"call_id": tc.id, "exit_code": -1},
+                )
+                yield ToolEndEvent(
+                    index=k,
+                    call=tc,
+                    exit_code=-1,
+                    duration_s=0.0,
+                    killed=False,
+                    output=shown,
+                )
+                continue
+
+            with contextlib.suppress(OSError):
+                attachments_queue.unlink(missing_ok=True)
+            sr = await self.shell.run(
+                tc.command,
+                cwd=self.session.workdir,
+                timeout_s=timeout_s,
+                out_file=out_file,
+                env=shell_env,
+                max_chars=self.session.config.tool_output_max_chars,
+            )
+            atts = self._consume_pending_attachments(attachments_queue)
+            self.session.transcript.append_tool_result(
+                tc.id,
+                command=tc.command,
+                exit_code=sr.exit_code,
+                output=sr.shown_output,
+                output_path=sr.output_path,
+                attachments=atts,
+            )
+            tool_payload: dict[str, object] = {
+                "call_id": tc.id,
+                "command": tc.command,
+                "exit_code": sr.exit_code,
+                "killed": sr.killed,
+                "duration_s": round(sr.duration_s, 3),
+                "full_chars": sr.full_chars,
+                "output_path": sr.output_path,
+            }
+            if atts:
+                tool_payload["attachments"] = [a.to_dict() for a in atts]
+            self.session.record_event(
+                EventType.TOOL_RESULT,
+                role="tool",
+                content=sr.full_text if sr.full_text else sr.shown_output,
+                payload=tool_payload,
+            )
+            yield ToolEndEvent(
+                index=k,
+                call=tc,
+                exit_code=sr.exit_code,
+                duration_s=sr.duration_s,
+                killed=sr.killed,
+                output=sr.shown_output,
+            )
+
+    def _finalize_turn(self, *, turn_num: int, res: TurnResult) -> TurnDoneEvent:
+        meter = self.session.status_line()
+        if self.session.config.status_line:
+            self.session.transcript.append_harness_note(meter)
+        self.session.transcript.save()
+        self.session.save_state()
+        self.session.append_log(
+            f"{meter} | {len(res.tool_calls)} tool(s) | {len(self.session.transcript.items)} items"
+        )
+        return TurnDoneEvent(
+            turn=turn_num,
+            meter=meter,
+            tool_calls=len(res.tool_calls),
+            usage=res.usage,
+        )
+
     async def run_turn(self, prompt: str) -> AsyncIterator[HarnessEvent]:
         """Submit *prompt* and yield typed `HarnessEvent`s until completion, stop condition, or error."""
         if (
@@ -349,16 +554,6 @@ class TurnEngine:
 
         final_status: SessionStatus | None = None
         active_t0 = time.monotonic()
-
-        def _flush_active_elapsed() -> None:
-            nonlocal active_t0
-            now = time.monotonic()
-            delta = max(0.0, now - active_t0)
-            active_t0 = now
-            self.session.meta = replace(
-                self.session.meta,
-                elapsed_s=round(self.session.meta.elapsed_s + delta, 3),
-            )
 
         try:
             between_ev = self._handle_edit(self.session.transcript.detect_and_load_edit("between_turns"))
@@ -383,7 +578,7 @@ class TurnEngine:
             while True:
                 if self.session.meta.turn - start_turn >= max_turns:
                     final_status = SessionStatus.STOPPED_MAX_TURNS
-                    _flush_active_elapsed()
+                    active_t0 = self._flush_active_elapsed(active_t0)
                     self.session.meta = replace(self.session.meta, status=final_status)
                     self.session.save_state()
                     yield self._make_finished("stopped_max_turns", f"max_turns={max_turns} reached")
@@ -394,22 +589,7 @@ class TurnEngine:
                     yield before_ev
 
                 await self._sync_model_state()
-
-                # Refresh shell_env per turn so tools created under $BTR_HOME/tools/ work immediately on the next turn.
-                attachments_queue = self.session.state_dir / "pending_attachments.jsonl"
-                shell_env = build_shell_env(
-                    home=self.session.home,
-                    memory_db=self.session.db_path,
-                    session_dir=self.session.session_dir,
-                    session_id=self.session.session_id,
-                    transcript_path=self.session.transcript.path,
-                    scrub_secrets=self.session.config.env_scrub_secrets,
-                )
-                shell_env["BTR_ATTACHMENTS_FILE"] = str(attachments_queue)
-                shell_env["BTR_PROVIDER_NAME"] = self.provider.name
-                shell_env["BTR_PROVIDER_MULTIMODAL"] = (
-                    "1" if bool(getattr(self.provider, "supports_vision", False)) else "0"
-                )
+                shell_env, attachments_queue = self._build_turn_shell_env()
 
                 turn_num = self.session.meta.turn + 1
                 self.session.meta = replace(self.session.meta, turn=turn_num)
@@ -417,69 +597,13 @@ class TurnEngine:
 
                 header = format_session_header(self.session, self.shell)
                 res: TurnResult | None = None
-                streamed_any = False
-                try:
-                    try:
-                        async for item in self._step_provider_streaming(header=header, reset=self._need_reset):
-                            if isinstance(item, TurnResult):
-                                res = item
-                            else:
-                                streamed_any = True
-                                yield item
-                    except ProviderTransientError as exc:
-                        self.session.append_log(
-                            f"transient provider error ({exc}); retrying without discarding transcript edit"
-                        )
-                        if streamed_any:
-                            yield StreamResetEvent(reason=str(exc))
-                            streamed_any = False
-                        self._need_reset = True
-                        res = None
-                        async for item in self._step_provider_streaming(header=header, reset=True):
-                            if isinstance(item, TurnResult):
-                                res = item
-                            else:
-                                streamed_any = True
-                                yield item
-                    if res is None:
-                        raise ProviderTransientError("provider stream ended without a TurnResult")
-                    self._need_reset = False
-                    self.session.transcript.mark_accepted()
-                except ProviderError as exc:
-                    if (
-                        not isinstance(exc, ProviderTransientError)
-                        and self.session.transcript.edited_pending
-                        and self.session.transcript.rollback_to_last_good()
-                    ):
-                        if streamed_any:
-                            yield StreamResetEvent(reason=str(exc))
-                            streamed_any = False
-                        note = (
-                            f"[btr] model call failed after transcript.json edit ({exc}); "
-                            "restored last accepted transcript."
-                        )
-                        self.session.transcript.append_harness_note(note)
-                        self.session.transcript.save()
-                        self.session.record_event(
-                            EventType.HARNESS_NOTE,
-                            role="harness",
-                            content=note,
-                            payload={"rollback": True},
-                        )
-                        yield TranscriptRollbackEvent(error=str(exc))
-                        self._need_reset = True
-                        res = None
-                        async for item in self._step_provider_streaming(header=header, reset=True):
-                            if isinstance(item, TurnResult):
-                                res = item
-                            else:
-                                yield item
-                        if res is None:
-                            raise ProviderTransientError("provider stream ended without a TurnResult") from exc
-                        self._need_reset = False
-                        self.session.transcript.mark_accepted()
+                async for item in self._invoke_provider_with_recovery(header=header):
+                    if isinstance(item, TurnResult):
+                        res = item
                     else:
-                        raise
+                        yield item
+                if res is None:
+                    raise ProviderTransientError("provider stream ended without a TurnResult")
 
                 self._record_usage(res)
 
@@ -519,103 +643,20 @@ class TurnEngine:
                 self.session.transcript.append_assistant(res.text, res.tool_calls if res.tool_calls else None)
                 self.provider.mark_synced(len(self.session.transcript.items))
 
-                for k, tc in enumerate(res.tool_calls, 1):
-                    self.session.meta = replace(self.session.meta, tool_calls=self.session.meta.tool_calls + 1)
-                    self.session.record_event(
-                        EventType.TOOL_CALL,
-                        role="assistant",
-                        content=f"{tc.description}: {tc.command}",
-                        payload=tc.to_dict(),
-                    )
-                    out_file = self.session.out_dir / f"t{turn_num:03d}_c{k}.txt"
-                    yield ToolStartEvent(index=k, call=tc, output_path=str(out_file))
-
-                    timeout_s = tc.timeout_s if tc.timeout_s is not None else self.session.config.shell_timeout_s
-                    if timeout_s < 1 or timeout_s > 86400:
-                        shown = f"shell: timeout_s must be between 1 and 86400, got {timeout_s}; command not run"
-                        self.session.transcript.append_tool_result(
-                            tc.id, command=tc.command, exit_code=-1, output=shown
-                        )
-                        self.session.record_event(
-                            EventType.TOOL_RESULT,
-                            role="tool",
-                            content=shown,
-                            payload={"call_id": tc.id, "exit_code": -1},
-                        )
-                        yield ToolEndEvent(
-                            index=k,
-                            call=tc,
-                            exit_code=-1,
-                            duration_s=0.0,
-                            killed=False,
-                            output=shown,
-                        )
-                        continue
-
-                    with contextlib.suppress(OSError):
-                        attachments_queue.unlink(missing_ok=True)
-                    sr = await self.shell.run(
-                        tc.command,
-                        cwd=self.session.workdir,
-                        timeout_s=timeout_s,
-                        out_file=out_file,
-                        env=shell_env,
-                        max_chars=self.session.config.tool_output_max_chars,
-                    )
-                    atts = self._consume_pending_attachments(attachments_queue)
-                    self.session.transcript.append_tool_result(
-                        tc.id,
-                        command=tc.command,
-                        exit_code=sr.exit_code,
-                        output=sr.shown_output,
-                        output_path=sr.output_path,
-                        attachments=atts,
-                    )
-                    tool_payload: dict[str, object] = {
-                        "call_id": tc.id,
-                        "command": tc.command,
-                        "exit_code": sr.exit_code,
-                        "killed": sr.killed,
-                        "duration_s": round(sr.duration_s, 3),
-                        "full_chars": sr.full_chars,
-                        "output_path": sr.output_path,
-                    }
-                    if atts:
-                        tool_payload["attachments"] = [a.to_dict() for a in atts]
-                    self.session.record_event(
-                        EventType.TOOL_RESULT,
-                        role="tool",
-                        content=sr.full_text if sr.full_text else sr.shown_output,
-                        payload=tool_payload,
-                    )
-                    yield ToolEndEvent(
-                        index=k,
-                        call=tc,
-                        exit_code=sr.exit_code,
-                        duration_s=sr.duration_s,
-                        killed=sr.killed,
-                        output=sr.shown_output,
-                    )
+                async for tool_ev in self._execute_tool_calls(
+                    res.tool_calls,
+                    turn_num=turn_num,
+                    shell_env=shell_env,
+                    attachments_queue=attachments_queue,
+                ):
+                    yield tool_ev
 
                 mid_ev = self._handle_edit(self.session.transcript.detect_and_load_edit("mid_turn"))
                 if mid_ev is not None:
                     yield mid_ev
 
-                _flush_active_elapsed()
-                meter = self.session.status_line()
-                if self.session.config.status_line:
-                    self.session.transcript.append_harness_note(meter)
-                self.session.transcript.save()
-                self.session.save_state()
-                self.session.append_log(
-                    f"{meter} | {len(res.tool_calls)} tool(s) | {len(self.session.transcript.items)} items"
-                )
-                yield TurnDoneEvent(
-                    turn=turn_num,
-                    meter=meter,
-                    tool_calls=len(res.tool_calls),
-                    usage=res.usage,
-                )
+                active_t0 = self._flush_active_elapsed(active_t0)
+                yield self._finalize_turn(turn_num=turn_num, res=res)
 
                 if not res.tool_calls:
                     final_status = SessionStatus.IDLE
@@ -645,7 +686,7 @@ class TurnEngine:
                 self.session.record_event(EventType.ERROR, role="harness", content=f"Unhandled error: {exc}")
             raise
         finally:
-            _flush_active_elapsed()
+            active_t0 = self._flush_active_elapsed(active_t0)
             if self.session.meta.status == SessionStatus.RUNNING or final_status is not None:
                 self.session.meta = replace(self.session.meta, status=final_status or SessionStatus.ERROR)
                 self.session.save_state()

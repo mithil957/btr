@@ -1,10 +1,13 @@
 """Incremental backfill importer from native GitHub Copilot CLI transcripts into memory.db."""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..memory import MemoryStore, normalize_utc_iso
 from ..types import EventRecord, EventType
@@ -51,25 +54,25 @@ def default_copilot_sources(copilot_home: Path | str | None = None) -> list[tupl
 
 
 def _parse_workspace_yaml(path: Path) -> dict[str, str]:
-    """Parse Copilot CLI's flat `workspace.yaml` without external YAML deps."""
+    """Parse Copilot CLI's `workspace.yaml` via `yaml.safe_load`."""
     if not path.is_file():
         return {}
-    meta: dict[str, str] = {}
     try:
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or ":" not in line:
-                continue
-            k, v = line.split(":", 1)
-            k = k.strip()
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            if k:
-                meta[k] = v
-    except OSError:
+        raw = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+        loaded = yaml.safe_load(raw)
+    except (OSError, yaml.YAMLError):
         return {}
-    return meta
+    if not isinstance(loaded, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in loaded.items():
+        if v is None:
+            continue
+        if isinstance(v, (_dt.datetime, _dt.date)):
+            out[str(k)] = v.isoformat()
+        else:
+            out[str(k)] = str(v)
+    return out
 
 
 def _extract_tool_result_text(data: dict[str, Any]) -> str:

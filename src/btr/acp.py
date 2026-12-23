@@ -1,7 +1,7 @@
-"""Zero-dependency Agent Client Protocol (ACP v1) JSON-RPC 2.0 `stdio` adapter (`btr acp`).
+"""Lightweight Agent Client Protocol (ACP v1) JSON-RPC 2.0 `stdio` adapter (`btr acp`).
 
 Bridges ACP-compliant editors (Zed, Neovim, JetBrains, Emacs) or custom TUIs/GUIs directly onto
-`btr`'s 3-ring Python core (`TurnEngine`, `SessionStore`, `session_ops`) using stdlib `asyncio` only.
+`btr`'s 3-ring Python core (`TurnEngine`, `SessionStore`, `session_ops`) over stdlib `asyncio`.
 """
 from __future__ import annotations
 
@@ -9,14 +9,14 @@ import argparse
 import asyncio
 import contextlib
 import json
-import shlex
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, assert_never
 
-from . import __version__, session_ops
-from .config import Config, ensure_home, load_config, write_bytes_atomic
+from . import __version__
+from .commands import SHARED_SLASH_COMMANDS, dispatch_slash_command
+from .config import Config, ensure_home, load_config
 from .events import (
     HarnessEvent,
     ModelCallEvent,
@@ -36,7 +36,7 @@ from .events import (
 from .protocols import ShellExecutor
 from .registry import ProviderFactory, create_provider, create_shell, registered_providers, registered_shells
 from .runtime import SessionRuntime
-from .session import InvalidSessionIdError, SessionBusy, SessionStore
+from .session import InvalidSessionIdError, Session, SessionBusy, SessionStore
 from .shell import ShellNotFoundError
 from .transcript import TranscriptValidationError
 from .types import AssistantItem, ProviderKind, ShellKind, UserItem
@@ -354,223 +354,58 @@ class AcpServer:
         await self._send_result(req_id, {})
         await self._advertise_commands(resolved_id)
 
+    def _resolve_open_branch_for_merge(self, branch_id: str) -> Session | None:
+        open_branch = self._find_open_runtime_by_session_id(branch_id)
+        if open_branch is None:
+            return None
+        if self._has_active_prompt_for_runtime(open_branch):
+            raise ValueError(f"branch session {branch_id} currently has a prompt in progress.")
+        if open_branch.session is None:
+            raise ValueError(f"branch {branch_id!r} has no new turns after fork point to merge")
+        return open_branch.session
+
     async def _handle_slash_command(
         self,
         session_id: str,
         runtime: SessionRuntime,
         text: str,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Handle `btr` slash commands (`/fork`, `/rewind`, `/rename`, `/model`, `/export`, `/context`)."""
+        """Handle `btr` slash commands (`/fork`, `/merge`, `/rewind`, `/rename`, `/model`, `/export`, `/context`)."""
         parts = text.split(maxsplit=1)
         cmd = parts[0]
         rest = parts[1].strip() if len(parts) > 1 else ""
+        if cmd not in SHARED_SLASH_COMMANDS:
+            return False, None
 
-        match cmd:
-            case "/context":
-                items_count = len(runtime.session.transcript.items) if runtime.session is not None else 0
-                meter = runtime.session.status_line() if runtime.session is not None else "[btr] (not started yet)"
-                related = runtime.related_sessions(limit=8)
-                children_ids = [str(r["session_id"]) for r in related["children"]]
-                sibling_ids = [str(r["session_id"]) for r in related["siblings"]]
-                extra = ""
-                if runtime.parent_id:
-                    extra += f"parent: {runtime.parent_id}\n"
-                if children_ids:
-                    extra += f"children: {', '.join(children_ids)} (inspect via `mem session <id>`)\n"
-                if sibling_ids:
-                    extra += f"siblings: {', '.join(sibling_ids)} (inspect via `mem session <id>`)\n"
-                reply = (
-                    f"session: {runtime.session_id}\n"
-                    f"title: {runtime.title or '(untitled)'}\n"
-                    f"{extra}"
-                    f"backend: {runtime.provider.name} ({runtime.shell.shell_name})\n"
-                    f"model: {runtime.model or f'({runtime.provider.name} default)'}\n"
-                    f"transcript: {runtime.transcript_path}\n"
-                    f"memory_db: {runtime.db_path}\n"
-                    f"items: {items_count}\n"
-                    f"meter: {meter}"
-                )
-                await self._send_text_chunk(session_id, reply)
-                return True, {"stopReason": "end_turn"}
+        res = dispatch_slash_command(
+            cmd,
+            rest,
+            runtime,
+            show_thinking=None,
+            sanitize=False,
+            resolve_open_branch=self._resolve_open_branch_for_merge,
+        )
+        if not res.handled:
+            return False, None
 
-            case "/rename":
-                if not rest:
-                    await self._send_text_chunk(session_id, "Usage: /rename <new title>")
-                    return True, {"stopReason": "end_turn"}
-                try:
-                    new_title = runtime.rename(rest)
-                    await self._send_text_chunk(session_id, f"Renamed session {runtime.session_id} -> {new_title!r}")
-                except ValueError as exc:
-                    await self._send_text_chunk(session_id, f"Error: {exc}")
-                return True, {"stopReason": "end_turn"}
+        if res.new_runtime is not None:
+            await runtime.aclose()
+            for stale_key in [k for k, v in self._sessions.items() if v is runtime]:
+                del self._sessions[stale_key]
+            self._sessions[session_id] = res.new_runtime
+            await self._send_text_chunk(
+                session_id,
+                f"{res.message} Subsequent prompts in this tab continue on the forked session.",
+                meta=res.update_meta,
+            )
+        elif res.message:
+            body = f"Error: {res.message}" if res.is_error else res.message
+            await self._send_text_chunk(session_id, body, meta=res.update_meta)
 
-            case "/model":
-                default_lbl = f"({runtime.provider.name} default)"
-                if not rest:
-                    await self._send_text_chunk(session_id, f"model: {runtime.model or default_lbl}")
-                else:
-                    new_m = runtime.set_model(rest)
-                    await self._send_text_chunk(session_id, f"Switched model to: {new_m or default_lbl}")
-                return True, {"stopReason": "end_turn"}
-
-            case "/rewind":
-                if runtime.session is None:
-                    await self._send_text_chunk(session_id, "(no user turns in transcript to rewind)")
-                    return True, {"stopReason": "end_turn"}
-                if not rest:
-                    turns = runtime.session.list_user_turns()
-                    if not turns:
-                        await self._send_text_chunk(session_id, "(no user turns in transcript to rewind)")
-                    else:
-                        listing = "\n".join(f"{n}. {prev[:80]}" for n, prev in turns)
-                        await self._send_text_chunk(session_id, f"Usage: /rewind <turn_number>\n\n{listing}")
-                    return True, {"stopReason": "end_turn"}
-                try:
-                    num = int(rest)
-                    rw = session_ops.rewind(runtime.session, num)
-                    await self._send_text_chunk(
-                        session_id,
-                        f"Rewound before prompt #{rw.turn_number} "
-                        f"(removed {rw.removed_items} items, {rw.remaining_items} remaining; history preserved in memory.db).",
-                    )
-                except ValueError as exc:
-                    await self._send_text_chunk(session_id, f"Error: {exc}")
-                return True, {"stopReason": "end_turn"}
-
-            case "/fork":
-                fork_title = rest or None
-                old_id = runtime.session_id
-                try:
-                    forked = runtime.spawn_fork(title=fork_title)
-                except (ValueError, OSError, ShellNotFoundError) as exc:
-                    await self._send_text_chunk(session_id, f"Error: {exc}")
-                    return True, {"stopReason": "end_turn"}
-                # Switch active ACP session slot onto the new forked handle and evict all stale refs to old runtime.
-                await runtime.aclose()
-                for stale_key in [k for k, v in self._sessions.items() if v is runtime]:
-                    del self._sessions[stale_key]
-                self._sessions[session_id] = forked
-                await self._send_text_chunk(
-                    session_id,
-                    f"Forked {old_id} -> {forked.session_id} (title: {forked.title!r}). "
-                    "Subsequent prompts in this tab continue on the forked session.",
-                    meta={"btr_forked_session_id": forked.session_id, "btr_parent_session_id": old_id},
-                )
-                return True, {"stopReason": "end_turn", "_meta": {"forkedSessionId": forked.session_id}}
-
-            case "/merge":
-                if runtime.session is None:
-                    await self._send_text_chunk(session_id, "(submit a prompt first before merging a branch)")
-                    return True, {"stopReason": "end_turn"}
-                try:
-                    m_tokens = shlex.split(rest) if rest else []
-                except ValueError as exc:
-                    await self._send_text_chunk(session_id, f"Error: invalid /merge arguments: {exc}")
-                    return True, {"stopReason": "end_turn"}
-                branch_query: str | None = None
-                merge_replay = False
-                merge_summary: str | None = None
-                mi = 0
-                while mi < len(m_tokens):
-                    tok = m_tokens[mi]
-                    if tok == "--replay":
-                        merge_replay = True
-                        mi += 1
-                    elif tok == "--summary" and mi + 1 < len(m_tokens):
-                        merge_summary = m_tokens[mi + 1]
-                        mi += 2
-                    elif tok.startswith("--summary="):
-                        merge_summary = tok.split("=", 1)[1]
-                        mi += 1
-                    elif not tok.startswith("-") and branch_query is None:
-                        branch_query = tok
-                        mi += 1
-                    else:
-                        await self._send_text_chunk(session_id, 'Usage: /merge <branch_id> [--replay] [--summary "..."]')
-                        return True, {"stopReason": "end_turn"}
-                if not branch_query:
-                    await self._send_text_chunk(session_id, 'Usage: /merge <branch_id> [--replay] [--summary "..."]')
-                    return True, {"stopReason": "end_turn"}
-                try:
-                    branch_id = runtime.store.resolve(branch_query)
-                    if branch_id == runtime.session_id:
-                        await self._send_text_chunk(session_id, "Error: cannot merge a session into itself.")
-                        return True, {"stopReason": "end_turn"}
-                    open_branch = self._find_open_runtime_by_session_id(branch_id)
-                    if open_branch is not None:
-                        if self._has_active_prompt_for_runtime(open_branch):
-                            await self._send_text_chunk(
-                                session_id,
-                                f"Error: branch session {branch_id} currently has a prompt in progress.",
-                            )
-                            return True, {"stopReason": "end_turn"}
-                        if open_branch.session is None:
-                            await self._send_text_chunk(
-                                session_id,
-                                f"Error: branch {branch_id!r} has no new turns after fork point to merge",
-                            )
-                            return True, {"stopReason": "end_turn"}
-                        merged = session_ops.merge(
-                            runtime.session,
-                            open_branch.session,
-                            mode="replay" if merge_replay else "squash",
-                            summary=merge_summary,
-                        )
-                    else:
-                        with runtime.store.open(branch_id) as branch_sess:
-                            merged = session_ops.merge(
-                                runtime.session,
-                                branch_sess,
-                                mode="replay" if merge_replay else "squash",
-                                summary=merge_summary,
-                            )
-                except (
-                    FileNotFoundError,
-                    InvalidSessionIdError,
-                    SessionBusy,
-                    TranscriptValidationError,
-                    ValueError,
-                    OSError,
-                ) as exc:
-                    await self._send_text_chunk(session_id, f"Error: {exc}")
-                    return True, {"stopReason": "end_turn"}
-                await self._send_text_chunk(
-                    session_id,
-                    f"Merged {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) from fork index {merged.fork_item_index}).",
-                )
-                return True, {"stopReason": "end_turn", "_meta": {"mergedBranchId": merged.branch_session_id, "mode": merged.mode}}
-
-            case "/export":
-                if runtime.session is None:
-                    await self._send_text_chunk(session_id, "(nothing to export yet — submit a prompt first)")
-                    return True, {"stopReason": "end_turn"}
-                try:
-                    tokens = shlex.split(rest) if rest else []
-                except ValueError as exc:
-                    await self._send_text_chunk(session_id, f"Error: invalid /export arguments: {exc}")
-                    return True, {"stopReason": "end_turn"}
-                include_tools = False
-                explicit_path: str | None = None
-                for tok in tokens:
-                    if tok == "--full":
-                        include_tools = True
-                    elif not tok.startswith("-") and explicit_path is None:
-                        explicit_path = tok
-                    else:
-                        await self._send_text_chunk(session_id, "Usage: /export [path.md] [--full]")
-                        return True, {"stopReason": "end_turn"}
-                dest = session_ops.resolve_export_path(runtime.session, explicit_path)
-                md = session_ops.export_markdown(runtime.session, include_tools=include_tools)
-                try:
-                    write_bytes_atomic(dest, md.encode("utf-8"))
-                except OSError as exc:
-                    await self._send_text_chunk(session_id, f"Error exporting to {dest}: {exc}")
-                    return True, {"stopReason": "end_turn"}
-                await self._send_text_chunk(session_id, f"Exported session to {dest}")
-                return True, {"stopReason": "end_turn", "_meta": {"exportPath": str(dest)}}
-
-            case _:
-                return False, None
+        result: dict[str, Any] = {"stopReason": "end_turn"}
+        if res.meta:
+            result["_meta"] = res.meta
+        return True, result
 
     async def _run_prompt_task(self, req_id: Any, session_id: str, prompt_text: str) -> None:
         runtime = self._sessions.get(session_id)

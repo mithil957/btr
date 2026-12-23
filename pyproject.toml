@@ -8,22 +8,24 @@ version = "0.3.0"
 description = "Minimal Bitter-Lesson agent harness with editable transcripts, CLI-native toolbox, and unified SQLite FTS5 memory."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "httpx>=0.28",
+    "PyYAML>=6.0",
+    "rich>=13.0",
+]
 
 [project.optional-dependencies]
-http = [
-    "httpx>=0.28",
-]
+http = []
 
 [project.scripts]
 btr = "btr.cli:main"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28",
     "pytest>=8.0",
     "ruff>=0.11",
     "ty>=1.0",
+    "types-PyYAML>=6.0",
 ]
 
 [tool.setuptools.packages.find]
