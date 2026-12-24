@@ -302,9 +302,10 @@ class Session:
         """Return `(sessions_count, events_count)` currently stored in `memory.db`."""
         return self.store.stats()
 
-    def active_dream_counts(self) -> tuple[int, int]:
-        """Return `(total_active, scoped_active)` non-run dreams for this session's workdir."""
-        return self.store.active_dream_counts(workdir=str(self.workdir))
+    def active_dream_counts(self, *, workdir: Path | str | None = None) -> tuple[int, int]:
+        """Return `(total_active, scoped_active)` non-run dreams for this session's (or origin's) workdir."""
+        target_wd = str(self.workdir) if workdir is None else str(workdir)
+        return self.store.active_dream_counts(workdir=target_wd)
 
     def related_sessions(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
         """Return child forks and sibling branches linked via `parent_id` in `memory.db`."""

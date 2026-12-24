@@ -373,6 +373,42 @@ class MergeCursor:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ForkBoundary:
+    """Virtual fork-point marker projected for providers so forked sessions reuse ancestor prompt caches."""
+
+    item_index: int
+    parent_id: str
+    session_id: str
+    workdir: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "item_index": self.item_index,
+            "parent_id": self.parent_id,
+            "session_id": self.session_id,
+        }
+        if self.workdir:
+            d["workdir"] = self.workdir
+        return d
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        raw_idx = data.get("item_index")
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+            raise ValueError("ForkBoundary requires non-negative integer item_index")
+        sid = str(data.get("session_id") or "").strip()
+        pid = str(data.get("parent_id") or "").strip()
+        if not sid or not pid:
+            raise ValueError("ForkBoundary requires non-empty parent_id and session_id")
+        return cls(
+            item_index=raw_idx,
+            parent_id=pid,
+            session_id=sid,
+            workdir=str(data.get("workdir") or ""),
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionMeta:
     """Persisted metadata stored in `<session_dir>/.state/meta.json`."""
 
@@ -383,6 +419,7 @@ class SessionMeta:
     fork_anchor_ids: tuple[str, ...] = ()
     cache_origin_session_id: str = ""
     cache_origin_workdir: str = ""
+    fork_boundaries: tuple[ForkBoundary, ...] = ()
     merged_branches: tuple[MergeCursor, ...] = ()
     title: str = ""
     provider: str = ""
@@ -433,6 +470,8 @@ class SessionMeta:
             d["cache_origin_session_id"] = self.cache_origin_session_id
         if self.cache_origin_workdir:
             d["cache_origin_workdir"] = self.cache_origin_workdir
+        if self.fork_boundaries:
+            d["fork_boundaries"] = [b.to_dict() for b in self.fork_boundaries]
         if self.merged_branches:
             d["merged_branches"] = [c.to_dict() for c in self.merged_branches]
         return d
@@ -467,6 +506,15 @@ class SessionMeta:
                         cursors.append(MergeCursor.from_dict(raw_c))
                     except ValueError:
                         continue
+        raw_bounds = data.get("fork_boundaries") or ()
+        boundaries: list[ForkBoundary] = []
+        if isinstance(raw_bounds, (list, tuple)):
+            for raw_b in raw_bounds:
+                if isinstance(raw_b, Mapping):
+                    try:
+                        boundaries.append(ForkBoundary.from_dict(raw_b))
+                    except ValueError:
+                        continue
         return cls(
             session_id=str(data.get("session_id") or ""),
             workdir=str(data.get("workdir") or ""),
@@ -475,6 +523,7 @@ class SessionMeta:
             fork_anchor_ids=anchors,
             cache_origin_session_id=str(data.get("cache_origin_session_id") or ""),
             cache_origin_workdir=str(data.get("cache_origin_workdir") or ""),
+            fork_boundaries=tuple(boundaries),
             merged_branches=tuple(cursors),
             title=str(data.get("title") or ""),
             provider=str(data.get("provider") or ""),

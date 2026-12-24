@@ -45,7 +45,7 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
 | Wave | Pillar | Goal | Status |
 |---|---|---|---|
 | **Wave 1** | Pillar 1 | Anchor-based fork/merge engine, `MergeCursor` incremental merge, strict replay validation + ID remap, `pruned` & cherry-pick & `dry_run` & `diff_branch` & `merge_many`, append-only cache-preserving merge | Done |
-| **Wave 2** | Pillar 2 | Prefix-Cache-Preserving Fork ("Zero-Cost Fork") across `Gemini`, `OpenAI-compat`, `Agy` + byte-identical prefix proofs & token-savings benchmark | Planned |
+| **Wave 2** | Pillar 2 | Prefix-Cache-Preserving Fork ("Zero-Cost Fork") across `Gemini`, `OpenAI-compat`, `Agy` + byte-identical prefix proofs & token-savings benchmark | Done |
 | **Wave 3** | Pillar 3a | `memory.db` DAG queries, `/tree`, `/diff`, upgraded `/merge` & `/context` (REPL + ACP), CLI `btr fork/merge/diff/tree` | Planned |
 | **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, composable agent workflow) | Planned |
 | **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Planned |
@@ -67,3 +67,23 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
     - Strict chronological 1:1 tool-call pairing validation (rejects pre-fork orphan tool results, duplicate tool results, and out-of-order results) + automatic `[btr] turn N | context ...` meter stripping (`strip_meters=True`).
     - Added **`mode="pruned"`** (keeps reasoning & tool calls verbatim while compacting bulky `ToolResultItem`s into memory/path pointers), **cherry-pick `items_spec`** (with automatic tool-call/result pair closure), **`dry_run=True`**, **`diff_branch()`**, and **`merge_many()`** (fan-in comparative synthesis).
 - **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **179 passed, 8 skipped** (8 new Wave 1 tests in `tests/test_fork_merge_lab.py`).
+
+
+### Wave 2 — Prefix-Cache-Preserving Fork ("Zero-Cost Fork")
+- **Design:**
+  - `src/btr/types.py`: Added `ForkBoundary(item_index, parent_id, session_id, workdir)` and `SessionMeta.fork_boundaries`.
+  - `src/btr/session_ops.py`: `fork(..., preserve_cache=True)` inherits `cache_origin_session_id`, `cache_origin_workdir`, and ancestor `fork_boundaries`, appending a boundary at `fork_item_index`; `rewind()` prunes invalidated boundaries.
+  - `src/btr/engine.py`:
+    - `format_session_header()` pins the top `[SESSION CONTEXT]` header (and `active_dream_counts(workdir=...)` and OpenAI/DeepSeek `prompt_cache_key`) to `cache_origin_session_id` while the inherited prefix remains intact.
+    - `project_provider_items()` virtually injects compact `[btr] forked from session ...` boundary `HarnessNote`s at the exact fork index(es) — keeping `transcript.json` clean on disk and preventing fork metadata from leaking into future `merge()` slices.
+    - Updated `TurnEngine` `provider.mark_synced(len(self._items_for_provider()))` so delta sync stays exact across virtual boundary items.
+    - Graceful fallback: if the forked session deletes/replaces item 0 (invalidating the inherited cache), `format_session_header()` automatically reverts to the child's own header.
+- **Empirical Simulation Results (8-file ~10k-token parent + noisy debug branch):**
+  - **Shared prefix overlap on Turn 1 of Fork:**
+    - `preserve_cache=True` (Zero-Cost Fork): **100.0%** on OpenAI (`40,988/40,989 B` + shared `prompt_cache_key`), **100.0%** on Agy (`35,440/35,440 B`), **100.0%** on Gemini (`systemInstruction`, `tools`, and `contents[:N]` identical). Grandchild `S0 -> B1 -> B2` matches **both** `S0` and `B1` byte-for-byte.
+    - `preserve_cache=False` (v0.4 baseline): **4.4%** on OpenAI (`1,788/40,989 B` + different `prompt_cache_key`), **0.1%** on Agy (`46/35,440 B`), **0%** on Gemini (`systemInstruction` differs on line 2).
+  - **Merge mode token budgets (4-item noisy branch):**
+    - `squash`: `~85 tok` (**98.7%** saved vs replay)
+    - `pruned`: `~302 tok` (**95.2%** saved vs replay — retains full reasoning & tool calls)
+    - `replay`: `~6,343 tok`
+- **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **182 passed, 8 skipped** (11 tests in `tests/test_fork_merge_lab.py`).

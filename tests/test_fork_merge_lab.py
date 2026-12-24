@@ -11,11 +11,15 @@ from typing import Any
 
 from btr import session_ops
 from btr.config import Config, ensure_home
-from btr.engine import TurnEngine
+from btr.engine import TurnEngine, format_session_header, project_provider_items
 from btr.memory import MemoryReader
+from btr.models import resolve_model_spec
 from btr.providers.base import Provider, TurnResult, Usage
+from btr.providers.gemini import build_gemini_request_body
+from btr.providers.openai_compat import build_openai_request_body
 from btr.session import SessionStore
 from btr.shell import PosixBashExecutor
+from btr.transcript import serialize_items
 from btr.types import (
     AssistantItem,
     Attachment,
@@ -441,6 +445,165 @@ class TestWave1ForkMergeHardening(unittest.TestCase):
 
         asyncio.run(_drive())
 
+
+
+class TestWave2PrefixCachePreservingFork(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = ensure_home(self.root / "home")
+        self.workdir = self.root / "work"
+        self.workdir.mkdir()
+        self.store = SessionStore(self.home)
+        self.shell = PosixBashExecutor()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _seed_parent_history(self, parent: Any, turns: int = 4) -> None:
+        for i in range(turns):
+            parent.transcript.append_user(f"Parent task step {i}: inspect module_{i}.py")
+            parent.transcript.append_assistant(
+                f"Checking module_{i}.py",
+                [ToolCall(id=f"c_p{i}", name="shell", command=f"cat module_{i}.py", description=f"Read {i}")],
+            )
+            parent.transcript.append_tool_result(
+                f"c_p{i}",
+                command=f"cat module_{i}.py",
+                exit_code=0,
+                output=f"def fn_{i}():\n" + ("    x = 1\n" * 60),
+            )
+            parent.transcript.append_assistant(f"Analyzed module_{i}.py successfully.")
+        parent.transcript.save(mark_good=True)
+
+    def test_zero_cost_fork_byte_identical_prefix_across_gemini_openai_and_agy(self) -> None:
+        openai_spec = resolve_model_spec("openai", "gpt-5.4")
+        with self.store.create(Config(workdir=str(self.workdir)), title="Large Context Session") as parent:
+            self._seed_parent_history(parent, turns=4)
+            parent_hdr = format_session_header(parent, self.shell)
+            parent_items = project_provider_items(parent, self.shell, parent.transcript.items)
+
+            parent_gem = build_gemini_request_body(parent_items, session_header=parent_hdr)
+            parent_oai = build_openai_request_body(parent_items, spec=openai_spec, session_header=parent_hdr)
+            parent_agy = parent_hdr.rstrip() + "\n\n" + serialize_items(parent_items)
+
+            # A/B: Cache-preserving fork (default) vs naive fork (preserve_cache=False)
+            with (
+                session_ops.fork(self.store, parent, title="Cached Fork", preserve_cache=True) as cached_fork,
+                session_ops.fork(self.store, parent, title="Naive Fork", preserve_cache=False) as naive_fork,
+            ):
+                for br in (cached_fork, naive_fork):
+                    br.transcript.append_user("Explore hypothesis A")
+                    br.transcript.save(mark_good=True)
+
+                # --- Cached Fork ---
+                cf_hdr = format_session_header(cached_fork, self.shell)
+                cf_items = project_provider_items(cached_fork, self.shell, cached_fork.transcript.items)
+                cf_gem = build_gemini_request_body(cf_items, session_header=cf_hdr)
+                cf_oai = build_openai_request_body(cf_items, spec=openai_spec, session_header=cf_hdr)
+                cf_agy = cf_hdr.rstrip() + "\n\n" + serialize_items(cf_items)
+
+                # 1. Gemini: identical systemInstruction, tools, AND full parent contents prefix!
+                self.assertEqual(cf_gem["systemInstruction"], parent_gem["systemInstruction"])
+                self.assertEqual(cf_gem["tools"], parent_gem["tools"])
+                self.assertEqual(cf_gem["contents"][: len(parent_gem["contents"])], parent_gem["contents"])
+
+                # 2. OpenAI-compat: identical system message, identical message prefix, AND shared prompt_cache_key!
+                self.assertEqual(cf_oai["messages"][: len(parent_oai["messages"])], parent_oai["messages"])
+                self.assertEqual(cf_oai["prompt_cache_key"], parent_oai["prompt_cache_key"])
+                self.assertEqual(cf_oai["prompt_cache_key"], parent.session_id)
+
+                # 3. Agy: exact byte-for-byte string prefix match!
+                self.assertTrue(cf_agy.startswith(parent_agy))
+                # Child's actual session_id & transcript_path ARE announced in the virtual boundary note!
+                self.assertIn(f"session_id: {cached_fork.session_id}", cf_agy)
+                self.assertIn(str(cached_fork.transcript.path), cf_agy)
+                # Transcript.json itself stays clean (no virtual fork note stored on disk!).
+                self.assertFalse(
+                    any(
+                        isinstance(it, HarnessNote) and "forked from session" in it.content
+                        for it in cached_fork.transcript.items
+                    )
+                )
+
+                # --- Naive Fork (preserve_cache=False) busts cache right at systemInstruction / byte 0 ---
+                nf_hdr = format_session_header(naive_fork, self.shell)
+                nf_items = project_provider_items(naive_fork, self.shell, naive_fork.transcript.items)
+                nf_gem = build_gemini_request_body(nf_items, session_header=nf_hdr)
+                nf_oai = build_openai_request_body(nf_items, spec=openai_spec, session_header=nf_hdr)
+                nf_agy = nf_hdr.rstrip() + "\n\n" + serialize_items(nf_items)
+
+                self.assertNotEqual(nf_gem["systemInstruction"], parent_gem["systemInstruction"])
+                self.assertNotEqual(nf_oai["messages"][0], parent_oai["messages"][0])
+                self.assertNotEqual(nf_oai["prompt_cache_key"], parent_oai["prompt_cache_key"])
+                self.assertFalse(nf_agy.startswith(parent_agy))
+
+    def test_grandchild_fork_preserves_full_parent_and_root_prefix(self) -> None:
+        openai_spec = resolve_model_spec("openai", "gpt-5.4")
+        with self.store.create(Config(workdir=str(self.workdir)), title="S0") as s0:
+            self._seed_parent_history(s0, turns=2)
+            with session_ops.fork(self.store, s0, title="B1") as b1:
+                b1.transcript.append_user("B1 exploration")
+                b1.transcript.append_assistant("B1 findings")
+                b1.transcript.save(mark_good=True)
+
+                b1_hdr = format_session_header(b1, self.shell)
+                b1_items = project_provider_items(b1, self.shell, b1.transcript.items)
+                b1_oai = build_openai_request_body(b1_items, spec=openai_spec, session_header=b1_hdr)
+                b1_agy = b1_hdr.rstrip() + "\n\n" + serialize_items(b1_items)
+
+                with session_ops.fork(self.store, b1, title="B2") as b2:
+                    b2.transcript.append_user("B2 deep dive")
+                    b2.transcript.save(mark_good=True)
+
+                    b2_hdr = format_session_header(b2, self.shell)
+                    b2_items = project_provider_items(b2, self.shell, b2.transcript.items)
+                    b2_oai = build_openai_request_body(b2_items, spec=openai_spec, session_header=b2_hdr)
+                    b2_agy = b2_hdr.rstrip() + "\n\n" + serialize_items(b2_items)
+
+                    # Grandchild B2 inherits BOTH S0 and B1 prefixes byte-for-byte!
+                    self.assertEqual(b2_hdr, b1_hdr)
+                    self.assertEqual(b2_oai["prompt_cache_key"], s0.session_id)
+                    self.assertEqual(b2_oai["messages"][: len(b1_oai["messages"])], b1_oai["messages"])
+                    self.assertTrue(b2_agy.startswith(b1_agy))
+                    self.assertIn(f"session_id: {b2.session_id}", b2_agy)
+
+    def test_turn_engine_mark_synced_exact_with_virtual_fork_boundary_and_edit_fallback(self) -> None:
+        async def _drive() -> None:
+            provider = _WarmTrackingProvider()
+            with self.store.create(Config(workdir=str(self.workdir)), title="Root") as parent:
+                parent.transcript.append_user("Root prompt")
+                parent.transcript.append_assistant("Root answer")
+                parent.transcript.save(mark_good=True)
+
+                with session_ops.fork(self.store, parent, title="Forked Worker") as child:
+                    engine = TurnEngine(session=child, provider=provider, shell=self.shell)
+
+                    # Turn 1 on fork: receives [Root prompt, Root answer, virtual_fork_note, Child turn 1]
+                    async for _ev in engine.run_turn("Child turn 1"):
+                        pass
+                    c1 = provider.step_calls[0]
+                    self.assertIn(f"session_id: {parent.session_id}", c1["session_header"])
+                    self.assertEqual(c1["item_count"], 4)  # 2 inherited + 1 virtual fork note + 1 user prompt
+                    self.assertEqual(provider.synced_len, 5)  # +1 assistant reply = 5 projected items
+
+                    # Turn 2 on fork: delta must be EXACTLY [turn1_meter, Child turn 2] = 2 items!
+                    async for _ev in engine.run_turn("Child turn 2"):
+                        pass
+                    c2 = provider.step_calls[1]
+                    self.assertFalse(c2["reset"])
+                    self.assertEqual(c2["delta_len"], 2)
+
+                    # If child deletes item 0 (destroying inherited prefix), header falls back cleanly to child's own ID!
+                    child.replace_transcript(list(child.transcript.items[1:]), reason="Dropped item 0")
+                    fallback_hdr = format_session_header(child, self.shell)
+                    self.assertIn(f"session_id: {child.session_id}", fallback_hdr)
+                    self.assertEqual(
+                        len(project_provider_items(child, self.shell, child.transcript.items)),
+                        len(child.transcript.items),
+                    )
+
+        asyncio.run(_drive())
 
 if __name__ == "__main__":
     unittest.main()

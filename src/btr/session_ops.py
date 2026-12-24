@@ -19,6 +19,7 @@ from .types import (
     AssistantItem,
     CustomItem,
     EventType,
+    ForkBoundary,
     HarnessNote,
     MergeCursor,
     ToolCall,
@@ -227,9 +228,17 @@ def rewind(session: Session, turn_number_1based: int) -> RewindResult:
     if session.meta.fork_item_index is not None and item_idx < session.meta.fork_item_index:
         meta_updates["fork_item_index"] = item_idx
         meta_updates["fork_anchor_ids"] = tuple(_item_anchor_token(it) for it in remaining)
+    if session.meta.fork_boundaries:
+        kept_bounds = tuple(b for b in session.meta.fork_boundaries if b.item_index <= item_idx)
+        if kept_bounds != session.meta.fork_boundaries:
+            meta_updates["fork_boundaries"] = kept_bounds
+        if not kept_bounds:
+            meta_updates["cache_origin_session_id"] = ""
+            meta_updates["cache_origin_workdir"] = ""
     if item_idx == 0 and (session.meta.cache_origin_session_id or session.meta.cache_origin_workdir):
         meta_updates["cache_origin_session_id"] = ""
         meta_updates["cache_origin_workdir"] = ""
+        meta_updates["fork_boundaries"] = ()
     if meta_updates:
         session.update_meta(**meta_updates)
 
@@ -277,9 +286,22 @@ def fork(
     fork_anchors = tuple(_item_anchor_token(it) for it in session.transcript.items)
     cache_origin_sid = ""
     cache_origin_wd = ""
+    fork_bounds: tuple[ForkBoundary, ...] = ()
     if preserve_cache and fork_item_index > 0:
         cache_origin_sid = session.meta.cache_origin_session_id or session.session_id
         cache_origin_wd = session.meta.cache_origin_workdir or str(session.workdir)
+        inherited_bounds = tuple(
+            b for b in session.meta.fork_boundaries if b.item_index <= fork_item_index
+        )
+        fork_bounds = (
+            *inherited_bounds,
+            ForkBoundary(
+                item_index=fork_item_index,
+                parent_id=session.session_id,
+                session_id=forked.session_id,
+                workdir=str(forked.workdir),
+            ),
+        )
 
     forked.update_meta(
         model=session.meta.model,
@@ -287,6 +309,7 @@ def fork(
         fork_anchor_ids=fork_anchors,
         cache_origin_session_id=cache_origin_sid,
         cache_origin_workdir=cache_origin_wd,
+        fork_boundaries=fork_bounds,
         turn=session.meta.turn,
         model_calls=session.meta.model_calls,
         tool_calls=session.meta.tool_calls,

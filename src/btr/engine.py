@@ -27,43 +27,138 @@ from .events import (
 )
 from .protocols import Provider, ShellExecutor, StreamingProvider
 from .providers.base import ProviderError, ProviderTransientError
-from .session import Session
+from .session import Session, session_dir_for
 from .shell import build_shell_env
 from .transcript import EditEvent
 from .types import (
     ALLOWED_ATTACHMENT_MIME_TYPES,
+    AssistantItem,
     Attachment,
+    CustomItem,
     EventType,
+    ForkBoundary,
+    HarnessNote,
     SessionStatus,
     ToolCall,
     ToolResultItem,
     TranscriptItem,
     TurnResult,
+    UserItem,
 )
 
 __all__ = [
     "TurnEngine",
     "format_session_header",
+    "project_provider_items",
 ]
 
 
-def format_session_header(session: Session, shell: ShellExecutor) -> str:
-    """Format the `[SESSION CONTEXT]` header using shell-mapped host<->guest paths."""
+def _item_prefix_token(item: TranscriptItem) -> str:
+    if isinstance(item, UserItem):
+        return f"user:{item.id}"
+    if isinstance(item, AssistantItem):
+        return f"assistant:{item.id}"
+    if isinstance(item, ToolResultItem):
+        return f"tool:{item.id}"
+    if isinstance(item, HarnessNote):
+        return f"harness:{item.id}"
+    if isinstance(item, CustomItem):
+        return f"custom:{item.role}"
+    return ""
+
+
+def _active_cache_fork_boundaries(session: Session, items: Sequence[TranscriptItem]) -> tuple[ForkBoundary, ...]:
+    """Return active virtual `ForkBoundary` markers if *session*'s cached ancestor prefix is still intact."""
+    origin_sid = session.meta.cache_origin_session_id
+    boundaries = session.meta.fork_boundaries
+    if not origin_sid or origin_sid == session.session_id or not boundaries:
+        return ()
+    if not items:
+        return ()
+    # If the model deleted/replaced item 0 of the inherited prefix, ancestor KV-cache is already invalidated.
+    anchors = session.meta.fork_anchor_ids
+    if anchors and not anchors[0].startswith("custom:") and _item_prefix_token(items[0]) != anchors[0]:
+        return ()
+    valid = tuple(b for b in boundaries if 0 < b.item_index <= len(items))
+    return valid
+
+
+def _format_fork_boundary_note(session: Session, shell: ShellExecutor, boundary: ForkBoundary) -> HarnessNote:
+    target_session_dir = session_dir_for(session.home, boundary.session_id)
+    target_workdir = Path(boundary.workdir) if boundary.workdir else session.workdir
     paths = shell.context_paths(
-        workdir=session.workdir,
-        session_dir=session.session_dir,
+        workdir=target_workdir,
+        session_dir=target_session_dir,
         memory_db=session.db_path,
-        transcript_path=session.transcript.path,
+        transcript_path=target_session_dir / "transcript.json",
+    )
+    lines = [
+        f"[btr] forked from session {boundary.parent_id}; active session context is now:",
+        f"session_id: {boundary.session_id}",
+        f"workdir: {paths.workdir}",
+        f"transcript_path: {paths.transcript_path}",
+    ]
+    return HarnessNote(id=f"h_fork_{boundary.session_id[:16]}", content="\n".join(lines))
+
+
+def project_provider_items(
+    session: Session,
+    shell: ShellExecutor,
+    items: Sequence[TranscriptItem],
+) -> list[TranscriptItem]:
+    """Project virtual fork-boundary notes onto *items* so forked sessions share byte-identical ancestor prefixes."""
+    boundaries = _active_cache_fork_boundaries(session, items)
+    if not boundaries:
+        return list(items)
+    by_index: dict[int, list[ForkBoundary]] = {}
+    for b in boundaries:
+        by_index.setdefault(b.item_index, []).append(b)
+    projected: list[TranscriptItem] = []
+    for idx, it in enumerate(items):
+        if idx in by_index:
+            for b in by_index[idx]:
+                projected.append(_format_fork_boundary_note(session, shell, b))
+        projected.append(it)
+    if len(items) in by_index:
+        for b in by_index[len(items)]:
+            projected.append(_format_fork_boundary_note(session, shell, b))
+    return projected
+
+
+def format_session_header(session: Session, shell: ShellExecutor) -> str:
+    """Format the `[SESSION CONTEXT]` header using shell-mapped host<->guest paths.
+
+    For prefix-cache-preserving forks whose inherited ancestor prefix is still intact, the top
+    header stays pinned to the root ancestor (`cache_origin_session_id`) while `project_provider_items()`
+    announces the active child `session_id` / `transcript_path` / `workdir` at the fork boundary.
+    """
+    active_bounds = _active_cache_fork_boundaries(session, session.transcript.items)
+    if active_bounds:
+        header_sid = session.meta.cache_origin_session_id
+        header_workdir = Path(session.meta.cache_origin_workdir) if session.meta.cache_origin_workdir else session.workdir
+        header_session_dir = session_dir_for(session.home, header_sid)
+        header_transcript = header_session_dir / "transcript.json"
+    else:
+        header_sid = session.session_id
+        header_workdir = session.workdir
+        header_session_dir = session.session_dir
+        header_transcript = session.transcript.path
+
+    paths = shell.context_paths(
+        workdir=header_workdir,
+        session_dir=header_session_dir,
+        memory_db=session.db_path,
+        transcript_path=header_transcript,
     )
     lines = [
         "[SESSION CONTEXT]",
-        f"session_id: {session.session_id}",
+        f"session_id: {header_sid}",
         f"workdir: {paths.workdir}",
         f"shell: {shell.shell_name}",
         f"transcript_path: {paths.transcript_path}",
         f"memory_db: {paths.memory_db}",
     ]
-    total_dreams, scoped_dreams = session.active_dream_counts()
+    total_dreams, scoped_dreams = session.active_dream_counts(workdir=header_workdir)
     if total_dreams > 0:
         if scoped_dreams > 0:
             lines.append(f"dreams: {total_dreams} active ({scoped_dreams} scoped to workdir)")
@@ -286,23 +381,25 @@ class TurnEngine:
 
     def _items_for_provider(self) -> list[TranscriptItem]:
         allowed_roots = self._allowed_attachment_roots()
+        base_items: list[TranscriptItem]
         if allowed_roots is None:
-            return self.session.transcript.items
-        sanitized: list[TranscriptItem] = []
-        for item in self.session.transcript.items:
-            if isinstance(item, ToolResultItem) and item.attachments:
-                safe_atts = tuple(
-                    v
-                    for att in item.attachments
-                    if (v := self._validate_host_attachment(att, allowed_roots=allowed_roots)) is not None
-                )
-                if safe_atts != item.attachments:
-                    sanitized.append(replace(item, attachments=safe_atts))
+            base_items = list(self.session.transcript.items)
+        else:
+            base_items = []
+            for item in self.session.transcript.items:
+                if isinstance(item, ToolResultItem) and item.attachments:
+                    safe_atts = tuple(
+                        v
+                        for att in item.attachments
+                        if (v := self._validate_host_attachment(att, allowed_roots=allowed_roots)) is not None
+                    )
+                    if safe_atts != item.attachments:
+                        base_items.append(replace(item, attachments=safe_atts))
+                    else:
+                        base_items.append(item)
                 else:
-                    sanitized.append(item)
-            else:
-                sanitized.append(item)
-        return sanitized
+                    base_items.append(item)
+        return project_provider_items(self.session, self.shell, base_items)
 
     async def _step_provider_streaming(
         self,
@@ -656,7 +753,7 @@ class TurnEngine:
                         yield ProgressEvent(text=res.text)
 
                 self.session.transcript.append_assistant(res.text, res.tool_calls if res.tool_calls else None)
-                self.provider.mark_synced(len(self.session.transcript.items))
+                self.provider.mark_synced(len(self._items_for_provider()))
 
                 async for tool_ev in self._execute_tool_calls(
                     res.tool_calls,
