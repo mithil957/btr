@@ -50,6 +50,7 @@ __all__ = [
     "TurnEngine",
     "format_session_header",
     "project_provider_items",
+    "provider_shell_name_for_session",
 ]
 
 
@@ -138,6 +139,21 @@ def project_provider_items(
         for b in by_index[len(items)]:
             projected.append(_format_fork_boundary_note(session, shell, b))
     return projected
+
+
+def provider_shell_name_for_session(session: Session, shell: ShellExecutor) -> str:
+    """Return the shell name to embed in provider system prompts & tool schemas.
+
+    For prefix-cache-preserving forks whose inherited ancestor prefix is still intact (e.g. a
+    `--readonly` scout forked from a normal `bash -c` parent), pinning the provider's system-prompt
+    and tool-schema shell description to `cache_origin_shell` prevents KV-cache invalidation before
+    `items[fork_idx]`. The actual child shell & read-only sandbox notice are projected at the fork
+    boundary by `project_provider_items()`.
+    """
+    active_bounds = _active_cache_fork_boundaries(session, session.transcript.items)
+    if active_bounds and session.meta.cache_origin_shell:
+        return session.meta.cache_origin_shell
+    return shell.shell_name
 
 
 def format_session_header(session: Session, shell: ShellExecutor) -> str:

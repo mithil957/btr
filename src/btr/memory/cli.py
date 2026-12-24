@@ -1,7 +1,8 @@
-"""Read-only `mem` CLI entry point (`mem describe | search | dream | session | query`)."""
+"""Read-only `mem` CLI entry point (`mem describe | search | dream | session | tree | query`)."""
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from .format import (
     format_table,
     format_tsv,
 )
+from .lineage import format_session_tree
 from .reader import DEFAULT_QUERY_TIMEOUT_S, MemoryReader
 
 
@@ -159,6 +161,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sess.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
     p_sess.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_sess.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
+
+    p_tree = sub.add_parser("tree", help="Show fork/merge session lineage DAG read-only")
+    p_tree.add_argument(
+        "session_id",
+        nargs="?",
+        default=None,
+        help="Optional session ID, prefix, or suffix (default: $BTR_SESSION_ID if set, else recent forest)",
+    )
+    p_tree.add_argument("--all", action="store_true", help="Show full recent session forest instead of focusing $BTR_SESSION_ID")
+    p_tree.add_argument("--source", default="btr", help="Session source filter (default: btr)")
+    p_tree.add_argument("--limit", type=_positive_int, default=200, help="Maximum sessions to include (default: 200)")
+    p_tree.add_argument("--json", action="store_true", help="Emit compact JSON output")
+    p_tree.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
+    p_tree.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
+    p_tree.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
     return p
 
 
@@ -253,6 +270,25 @@ def main(argv: list[str] | None = None) -> int:
                         print(dumps_json(res, pretty=args.pretty))
                     else:
                         print(format_session(res))
+                case "tree":
+                    raw_focus: str | None = None
+                    if not args.all:
+                        raw_focus = args.session_id or (os.environ.get("BTR_SESSION_ID") or "").strip() or None
+                    focus_id: str | None = None
+                    if raw_focus:
+                        if args.session_id:
+                            focus_id = reader.resolve_session_id(raw_focus, source=args.source)
+                        else:
+                            try:
+                                focus_id = reader.resolve_session_id(raw_focus, source=args.source)
+                            except ValueError:
+                                focus_id = None
+                    tree = reader.session_tree(focus_id, source=args.source, limit=args.limit)
+                    if args.json or args.pretty:
+                        print(dumps_json(tree, pretty=args.pretty))
+                    else:
+                        current_sid = focus_id or (os.environ.get("BTR_SESSION_ID") or "").strip() or None
+                        print(format_session_tree(tree, current_session_id=current_sid, sanitize=True))
         return 0
     except FileNotFoundError as exc:
         print(f"mem: {exc}", file=sys.stderr)

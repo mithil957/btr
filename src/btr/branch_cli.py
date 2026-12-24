@@ -14,7 +14,7 @@ from typing import Any
 
 from . import session_ops
 from .commands import format_branch_diff, format_merge_message
-from .config import ensure_home, memory_db_path
+from .config import btr_home, ensure_home, memory_db_path
 from .events import HarnessEvent, ModelCallEvent, ToolEndEvent, ToolStartEvent
 from .fanout import (
     FanoutStrategy,
@@ -182,6 +182,12 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
         help="After --run succeeds, auto-merge branch back into parent (default mode: squash)",
     )
     p.add_argument("--merge-summary", default=None, help="Optional explicit summary note when used with --merge")
+    p.add_argument("--verify", default=None, help="Shell verification command to run in branch workdir after --run completes")
+    p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify command (default: 120)")
+    p.add_argument("--git-apply", action="store_true", help="With --merge and --worktree, apply branch git diff to parent")
+    p.add_argument("--git-merge", action="store_true", help="With --merge and --worktree, git-merge branch commits into parent")
+    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge, remove the branch worktree after merging")
+    p.add_argument("--delete-branch", action="store_true", help="With --cleanup-worktree, also delete the branch's git ref")
     p.add_argument("--quiet", action="store_true", help="Suppress stderr progress diagnostics in --run mode")
     p.add_argument("--json", action="store_true", help="Emit JSON result envelope on stdout")
     p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
@@ -193,10 +199,20 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
     if args.readonly and args.run_prompt is None:
         print("btr fork: --readonly requires --run / -p", file=sys.stderr)
         return 1
+    if args.verify and args.run_prompt is None:
+        print("btr fork: --verify requires --run / -p", file=sys.stderr)
+        return 1
+    if args.git_apply and args.git_merge:
+        print("btr fork: --git-apply and --git-merge are mutually exclusive", file=sys.stderr)
+        return 1
+    fork_git_action: GitIntegrateAction | None = "apply" if args.git_apply else ("merge" if args.git_merge else None)
+    if (fork_git_action or args.cleanup_worktree) and args.merge is None:
+        print("btr fork: --git-apply / --git-merge / --cleanup-worktree require --merge", file=sys.stderr)
+        return 1
     use_worktree = bool(args.worktree or args.worktree_branch or args.worktree_path or args.copy_dirty)
 
     try:
-        home = ensure_home(args.home)
+        home = ensure_home(Path(args.home) if args.home else None)
         store = SessionStore(home)
         parent_id = _resolve_source_session_id(store, args.session_id)
 
@@ -261,6 +277,8 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
             sandbox=args.sandbox,
             allow_network=args.allow_network,
             timeout_s=args.timeout,
+            verify_cmd=args.verify,
+            verify_timeout_s=args.verify_timeout,
         )
         on_ev = None if args.quiet else _make_progress_printer("[fork] ")
         result = asyncio.run(
@@ -282,6 +300,10 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                     [result.session_id],
                     merge_mode=args.merge,
                     summary=args.merge_summary,
+                    git_action=fork_git_action,
+                    cleanup_worktree=args.cleanup_worktree,
+                    force_cleanup=bool(fork_git_action == "apply"),
+                    delete_branch=args.delete_branch,
                 )
             else:
                 merge_skipped = f"branch finished with status={result.status!r}"
@@ -321,6 +343,10 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                 flags.append("ro")
             if result.git_branch:
                 flags.append(f"wt:{result.git_branch}")
+            if result.verify_passed is True:
+                flags.append(f"verify=ok {result.verify_duration_s:.1f}s")
+            elif result.verify_passed is False:
+                flags.append(f"verify=exit {result.verify_exit}")
             print(
                 f"[fork {result.session_id}] status={result.status} turns={result.turns} "
                 f"tools={result.tool_calls} dur={result.duration_s:.1f}s ({', '.join(flags)})",
@@ -443,6 +469,17 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
         help="Auto-merge succeeded branches (or race winner) back into parent (default mode: squash)",
     )
     p.add_argument("--merge-summary", default=None, help="Optional top-level summary note for --merge")
+    p.add_argument(
+        "--verify",
+        default=None,
+        help="Shell verification command run in each branch workdir (in --race, only exit-0 branches win!)",
+    )
+    p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify command (default: 120)")
+    p.add_argument("--git-apply", action="store_true", help="With --merge and --worktree, apply winning branch git diff to parent")
+    p.add_argument("--git-merge", action="store_true", help="With --merge and --worktree, git-merge winning branch commits into parent")
+    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge, remove merged branch worktree after integrating")
+    p.add_argument("--cleanup-losers", action="store_true", help="Remove worktrees of failed/non-winning branches after fanout")
+    p.add_argument("--delete-branch", action="store_true", help="With --cleanup-worktree / --cleanup-losers, also delete git branch refs")
     p.add_argument("--quiet", action="store_true", help="Suppress per-branch progress diagnostics on stderr")
     p.add_argument("--json", action="store_true", help="Emit JSON fan-out envelope on stdout")
     p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
@@ -514,8 +551,22 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
                         bool(entry["allow_network"]) if "allow_network" in entry else args.allow_network
                     ),
                     timeout_s=entry.get("timeout_s") if entry.get("timeout_s") is not None else args.timeout,
+                    verify_cmd=entry.get("verify_cmd") if entry.get("verify_cmd") is not None else args.verify,
+                    verify_timeout_s=(
+                        float(entry["verify_timeout_s"])
+                        if entry.get("verify_timeout_s") is not None
+                        else args.verify_timeout
+                    ),
                 )
             )
+
+        if args.git_apply and args.git_merge:
+            raise ValueError("--git-apply and --git-merge are mutually exclusive")
+        fo_git_action: GitIntegrateAction | None = (
+            "apply" if args.git_apply else ("merge" if args.git_merge else None)
+        )
+        if (fo_git_action or args.cleanup_worktree) and args.merge is None:
+            raise ValueError("--git-apply / --git-merge / --cleanup-worktree require --merge")
 
         home = ensure_home(args.home)
         store = SessionStore(home)
@@ -542,6 +593,11 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
                 max_depth=args.max_depth,
                 merge_mode=args.merge,
                 merge_summary=args.merge_summary,
+                git_action=fo_git_action,
+                cleanup_worktree=args.cleanup_worktree,
+                cleanup_losers=args.cleanup_losers,
+                force_cleanup=bool(fo_git_action == "apply"),
+                delete_branch=args.delete_branch,
                 on_branch_event=None if args.quiet else _on_branch_event,
             )
         )
@@ -575,6 +631,8 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
             payload["merge"] = _serialize_merge_outcome(fanout_res.parent_id, fanout_res.merge_result)
         if fanout_res.merge_skipped_reason:
             payload["merge_skipped_reason"] = fanout_res.merge_skipped_reason
+        if fanout_res.cleaned_worktrees:
+            payload["cleaned_worktrees"] = list(fanout_res.cleaned_worktrees)
         print(_dump_json(payload))
     else:
         print(format_fanout_summary(fanout_res))
@@ -606,8 +664,8 @@ def cmd_diff(argv: list[str], *, default_home: str | None = None) -> int:
     args = p.parse_args(argv)
 
     try:
-        home = ensure_home(args.home)
-        store = SessionStore(home)
+        home = btr_home(Path(args.home) if args.home else None)
+        store = SessionStore(home, readonly=True)
         patch_text = ""
         if args.second is not None:
             if args.target is not None:
@@ -850,7 +908,7 @@ def cmd_tree(argv: list[str], *, default_home: str | None = None) -> int:
         return 1
 
     try:
-        home = ensure_home(args.home)
+        home = btr_home(Path(args.home) if args.home else None)
         db_path = memory_db_path(home)
         if not db_path.is_file():
             if args.json:
@@ -872,7 +930,7 @@ def cmd_tree(argv: list[str], *, default_home: str | None = None) -> int:
 
         focus_id: str | None = None
         if args.session_id:
-            store = SessionStore(home)
+            store = SessionStore(home, readonly=True)
             try:
                 focus_id = store.resolve(args.session_id)
             except FileNotFoundError:
@@ -978,8 +1036,9 @@ def cmd_worktree(argv: list[str], *, default_home: str | None = None) -> int:
 
     try:
         raw_home = getattr(args, "home", None) or default_home
-        home = ensure_home(Path(raw_home) if raw_home else None)
-        store = SessionStore(home)
+        is_ro = args.action == "list"
+        home = btr_home(Path(raw_home) if raw_home else None) if is_ro else ensure_home(Path(raw_home) if raw_home else None)
+        store = SessionStore(home, readonly=is_ro)
 
         if args.action == "list":
             entries = _collect_worktree_entries(home, store)

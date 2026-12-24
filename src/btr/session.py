@@ -208,12 +208,13 @@ class Session:
         config: Config,
         meta: SessionMeta,
         transcript: TranscriptManager,
-        store: MemoryStore,
+        store: MemoryStore | None,
         stack: contextlib.ExitStack,
         resumed: bool = False,
         recovered_from_crash: bool = False,
         memory_source: str = "btr",
         readonly: bool = False,
+        db_path: Path | None = None,
     ) -> None:
         self.home = home
         self.session_id = session_id
@@ -225,6 +226,7 @@ class Session:
         self.meta = meta
         self.transcript = transcript
         self.store = store
+        self._db_path = db_path if db_path is not None else (store.db_path if store is not None else memory_db_path(home))
         self._stack = stack
         self.resumed = resumed
         self.recovered_from_crash = recovered_from_crash
@@ -238,7 +240,7 @@ class Session:
 
     @property
     def db_path(self) -> Path:
-        return self.store.db_path
+        return self._db_path
 
     def _require_writable(self, op: str) -> None:
         if self.readonly:
@@ -253,6 +255,8 @@ class Session:
     def sync_memory_session(self) -> None:
         """Upsert this session's current metadata row into `memory.db`."""
         self._require_writable("sync_memory_session")
+        if self.store is None:
+            raise RuntimeError(f"cannot perform sync_memory_session without writable MemoryStore ({self.session_id!r})")
         merged_summary = {
             c.branch_session_id: {
                 "mode": c.mode,
@@ -313,6 +317,8 @@ class Session:
     ) -> int:
         """Append a live session event with atomic SQLite `seq` allocation (never drops events)."""
         self._require_writable("record_event")
+        if self.store is None:
+            raise RuntimeError(f"cannot perform record_event without writable MemoryStore ({self.session_id!r})")
         seq, _ = self.store.append_live_event(
             self.session_id,
             source=self.memory_source,
@@ -325,29 +331,84 @@ class Session:
 
     def memory_stats(self) -> tuple[int, int]:
         """Return `(sessions_count, events_count)` currently stored in `memory.db`."""
-        return self.store.stats()
+        if self.store is not None:
+            return self.store.stats()
+        if not self._db_path.is_file():
+            return (0, 0)
+        try:
+            with MemoryReader(self._db_path) as reader:
+                return reader.stats()
+        except (FileNotFoundError, sqlite3.Error):
+            return (0, 0)
 
     def active_dream_counts(self, *, workdir: Path | str | None = None) -> tuple[int, int]:
         """Return `(total_active, scoped_active)` non-run dreams for this session's (or origin's) workdir."""
         target_wd = str(self.workdir) if workdir is None else str(workdir)
-        return self.store.active_dream_counts(workdir=target_wd)
+        if self.store is not None:
+            return self.store.active_dream_counts(workdir=target_wd)
+        if not self._db_path.is_file():
+            return (0, 0)
+        try:
+            with MemoryReader(self._db_path) as reader:
+                return reader.active_dream_counts(workdir=target_wd)
+        except (FileNotFoundError, sqlite3.Error):
+            return (0, 0)
 
     def related_sessions(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
         """Return child forks and sibling branches linked via `parent_id` in `memory.db`."""
-        return self.store.list_related_sessions(
-            self.session_id,
-            parent_id=self.meta.parent_id,
-            source=self.memory_source,
-            limit=limit,
-        )
+        if self.store is not None:
+            return self.store.list_related_sessions(
+                self.session_id,
+                parent_id=self.meta.parent_id,
+                source=self.memory_source,
+                limit=limit,
+            )
+        if not self._db_path.is_file():
+            return {"children": [], "siblings": []}
+        try:
+            with MemoryReader(self._db_path) as reader:
+                return reader.list_related_sessions(
+                    self.session_id,
+                    parent_id=self.meta.parent_id,
+                    source=self.memory_source,
+                    limit=limit,
+                )
+        except (FileNotFoundError, sqlite3.Error):
+            return {"children": [], "siblings": []}
 
     def session_tree(self, *, limit: int = 200) -> dict[str, Any]:
         """Return the full fork/merge lineage tree containing this session."""
-        return self.store.session_tree(
-            self.session_id,
-            source=self.memory_source,
-            limit=limit,
-        )
+        if self.store is not None:
+            return self.store.session_tree(
+                self.session_id,
+                source=self.memory_source,
+                limit=limit,
+            )
+        if not self._db_path.is_file():
+            return {
+                "focus_session_id": self.session_id,
+                "roots": [],
+                "nodes": {},
+                "children": {},
+                "total_nodes": 0,
+                "truncated": False,
+            }
+        try:
+            with MemoryReader(self._db_path) as reader:
+                return reader.session_tree(
+                    self.session_id,
+                    source=self.memory_source,
+                    limit=limit,
+                )
+        except (FileNotFoundError, sqlite3.Error):
+            return {
+                "focus_session_id": self.session_id,
+                "roots": [],
+                "nodes": {},
+                "children": {},
+                "total_nodes": 0,
+                "truncated": False,
+            }
 
     def append_log(self, message: str) -> None:
         """Append a timestamped diagnostic line to `<session_dir>/log/harness.log`."""
@@ -416,8 +477,16 @@ class Session:
 class SessionStore:
     """Ring 2 storage & lookup manager for `<home>/sessions/` (imports zero providers/shells)."""
 
-    def __init__(self, home: Path | str | None = None, *, store: MemoryStore | None = None) -> None:
-        self.home = ensure_home(Path(home) if home is not None else None)
+    def __init__(
+        self,
+        home: Path | str | None = None,
+        *,
+        store: MemoryStore | None = None,
+        readonly: bool = False,
+    ) -> None:
+        raw_home = Path(home) if home is not None else None
+        self.readonly = readonly
+        self.home = btr_home(raw_home) if readonly else ensure_home(raw_home)
         self.sessions_dir = self.home / "sessions"
         self.db_path = memory_db_path(self.home)
         self._shared_store = store
@@ -591,6 +660,8 @@ class SessionStore:
         memory_source: str = "btr",
     ) -> Session:
         """Create, lock, initialize, and persist a brand-new `Session`."""
+        if self.readonly:
+            raise RuntimeError("cannot create session on a read-only SessionStore")
         sid = validate_session_id(session_id) if session_id is not None else new_session_id()
         sdir = session_dir_for(self.home, sid)
         cfg = config if config is not None else load_config(self.home)
@@ -659,6 +730,8 @@ class SessionStore:
         config_overrides: dict[str, Any] | None = None,
     ) -> Session:
         """Acquire the whole-session lock BEFORE any disk/DB mutation, load state, and recover crashed runs."""
+        if self.readonly:
+            raise RuntimeError("cannot open writable session on a read-only SessionStore")
         sid = validate_session_id(session_id)
         sdir = session_dir_for(self.home, sid)
         if not sdir.is_dir():
@@ -796,8 +869,7 @@ class SessionStore:
             transcript = TranscriptManager(sdir)
             resumed = transcript.load_existing() or bool(loaded_meta)
 
-            store = self._shared_store if self._shared_store is not None else stack.enter_context(MemoryStore(self.db_path))
-
+            # Keep open_readonly() strictly read-only: never open a writable MemoryStore (safe inside OS sandboxes).
             return Session(
                 home=self.home,
                 session_id=sid,
@@ -805,9 +877,10 @@ class SessionStore:
                 config=cfg,
                 meta=meta,
                 transcript=transcript,
-                store=store,
+                store=self._shared_store,
                 stack=stack.pop_all(),
                 resumed=resumed,
                 recovered_from_crash=False,
                 readonly=True,
+                db_path=self.db_path,
             )

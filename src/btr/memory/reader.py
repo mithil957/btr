@@ -867,6 +867,42 @@ class MemoryReader:
             "siblings": [dict(r) for r in sibling_rows],
         }
 
+    def resolve_session_id(self, query: str, *, source: str | None = "btr") -> str:
+        """Resolve an exact session ID, unambiguous prefix, or unambiguous suffix read-only."""
+        clean = query.strip()
+        if not clean:
+            raise ValueError("session_id cannot be empty")
+        params: list[Any] = [clean]
+        src_clause = ""
+        if source:
+            src_clause = " AND source = ?"
+            params.append(source)
+
+        rows = self._execute(
+            f"SELECT session_id, source FROM sessions WHERE session_id = ?{src_clause} ORDER BY updated_at DESC",
+            params,
+        )
+        if not rows:
+            esc = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            for pattern in (f"{esc}%", f"%{esc}"):
+                like_params: list[Any] = [pattern]
+                if source:
+                    like_params.append(source)
+                rows = self._execute(
+                    f"SELECT session_id, source FROM sessions WHERE session_id LIKE ? ESCAPE '\\'{src_clause} "
+                    "ORDER BY updated_at DESC LIMIT 10",
+                    like_params,
+                )
+                if rows:
+                    break
+        if not rows:
+            src_note = f" in source {source!r}" if source else ""
+            raise ValueError(f"session {query!r} not found{src_note}")
+        unique_ids = list(dict.fromkeys(str(r["session_id"]) for r in rows))
+        if len(unique_ids) > 1:
+            raise ValueError(f"ambiguous session {query!r}; matches: {', '.join(unique_ids[:5])}")
+        return unique_ids[0]
+
     def session_tree(
         self,
         session_id: str | None = None,

@@ -16,9 +16,9 @@ from .readonly_shell import ReadOnlyShellExecutor
 from .registry import ProviderFactory, create_provider
 from .runtime import SessionRuntime
 from .session import Session, SessionBusy, SessionStore
-from .shell import current_fork_depth, resolve_max_fork_depth
+from .shell import build_shell_env, current_fork_depth, resolve_max_fork_depth
 from .types import ProviderKind
-from .worktree import inspect_git_branch
+from .worktree import GitIntegrateAction, WorktreeError, inspect_git_branch, remove_git_worktree
 
 __all__ = [
     "FanoutResult",
@@ -61,6 +61,8 @@ class ForkRunSpec:
     sandbox: str = "auto"
     allow_network: bool = False
     timeout_s: float | None = None
+    verify_cmd: str | None = None
+    verify_timeout_s: float = 120.0
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -90,6 +92,10 @@ class ForkRunResult:
     git_commits: int = 0
     git_dirty_files: int = 0
     git_files_changed: int = 0
+    verify_exit: int | None = None
+    verify_passed: bool | None = None
+    verify_output: str = ""
+    verify_duration_s: float = 0.0
     error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -120,6 +126,12 @@ class ForkRunResult:
             d["git_commits"] = self.git_commits
             d["git_dirty_files"] = self.git_dirty_files
             d["git_files_changed"] = self.git_files_changed
+        if self.verify_passed is not None or self.verify_exit is not None:
+            d["verify_passed"] = self.verify_passed
+            d["verify_exit"] = self.verify_exit
+            d["verify_duration_s"] = round(self.verify_duration_s, 3)
+            if self.verify_output:
+                d["verify_output"] = self.verify_output
         return d
 
 
@@ -135,6 +147,7 @@ class FanoutResult:
     merged_mode: str = ""
     merge_result: session_ops.MergeResult | session_ops.MultiMergeResult | None = None
     merge_skipped_reason: str = ""
+    cleaned_worktrees: tuple[str, ...] = ()
 
 
 def check_fork_depth(
@@ -326,13 +339,47 @@ async def run_fork_headless(
                 git_commits = gd.commits_ahead
                 git_dirty = gd.dirty_files
                 git_files = len(gd.files_changed)
+
+        final_status = finished.status
+        final_error = "" if finished.status == "done" else (finished.response if finished.status == "error" else "")
+        verify_exit: int | None = None
+        verify_passed: bool | None = None
+        verify_output = ""
+        verify_dur = 0.0
+        if finished.status == "done" and spec.verify_cmd and spec.verify_cmd.strip():
+            v_timeout = max(1, int(spec.verify_timeout_s))
+            v_env = build_shell_env(
+                home=sess.home,
+                memory_db=sess.db_path,
+                session_dir=sess.session_dir,
+                session_id=sess.session_id,
+                transcript_path=sess.transcript.path,
+                parent_session_id=sess.meta.parent_id or None,
+                extra_env=child_env,
+            )
+            vres = await runtime.shell.run(
+                spec.verify_cmd,
+                cwd=sess.workdir,
+                timeout_s=v_timeout,
+                out_file=sess.out_dir / "verify.txt",
+                env=v_env,
+                max_chars=4000,
+            )
+            verify_exit = vres.exit_code
+            verify_passed = vres.exit_code == 0
+            verify_dur = vres.duration_s
+            verify_output = vres.shown_output.strip()[:2000]
+            if not verify_passed:
+                final_status = "verify_failed"
+                final_error = f"verification command exited {verify_exit}"
+
         return ForkRunResult(
             index=index,
             session_id=sid,
             parent_id=pid,
             title=sess.meta.title or title,
             prompt=spec.prompt,
-            status=finished.status,
+            status=final_status,
             response=finished.response,
             turns=finished.turns,
             tool_calls=finished.tool_calls,
@@ -350,7 +397,11 @@ async def run_fork_headless(
             git_commits=git_commits,
             git_dirty_files=git_dirty,
             git_files_changed=git_files,
-            error="" if finished.status == "done" else (finished.response if finished.status == "error" else ""),
+            verify_exit=verify_exit,
+            verify_passed=verify_passed,
+            verify_output=verify_output,
+            verify_duration_s=verify_dur,
+            error=final_error,
         )
     except TimeoutError:
         runtime.cancel()
@@ -392,9 +443,20 @@ def auto_merge_branches(
     *,
     merge_mode: session_ops.MergeMode,
     summary: str | None = None,
+    git_action: GitIntegrateAction | None = None,
+    cleanup_worktree: bool = False,
+    force_cleanup: bool = False,
+    delete_branch: bool = False,
 ) -> tuple[session_ops.MergeResult | session_ops.MultiMergeResult | None, str]:
     if not branch_ids:
         return None, "no succeeded branches to merge"
+    eff_git_action: GitIntegrateAction = git_action or "none"
+    if eff_git_action != "none" and len(branch_ids) > 1:
+        return (
+            None,
+            f"cannot auto-{eff_git_action} git changes from {len(branch_ids)} passing branches; "
+            "inspect with `btr diff` and merge one explicitly",
+        )
     try:
         with contextlib.ExitStack() as stack:
             target = stack.enter_context(store.open(parent_id))
@@ -405,6 +467,10 @@ def auto_merge_branches(
                     branches[0],
                     mode=merge_mode,
                     summary=summary,
+                    git_action=eff_git_action,
+                    cleanup_worktree=cleanup_worktree,
+                    force_cleanup=force_cleanup,
+                    delete_branch=delete_branch,
                 )
             else:
                 res = session_ops.merge_many(
@@ -414,7 +480,7 @@ def auto_merge_branches(
                     summary=summary,
                 )
             return res, ""
-    except (SessionBusy, ValueError, FileNotFoundError, OSError) as exc:
+    except (SessionBusy, WorktreeError, ValueError, FileNotFoundError, OSError) as exc:
         return None, str(exc)
 
 
@@ -429,6 +495,11 @@ async def fanout_forks(
     max_depth: int | None = None,
     merge_mode: session_ops.MergeMode | None = None,
     merge_summary: str | None = None,
+    git_action: GitIntegrateAction | None = None,
+    cleanup_worktree: bool = False,
+    cleanup_losers: bool = False,
+    force_cleanup: bool = False,
+    delete_branch: bool = False,
     provider_factory: ProviderFactory | None = None,
     shell_factory: ShellFactory | None = None,
     on_branch_event: Callable[[int, str, HarnessEvent], None] | None = None,
@@ -449,6 +520,7 @@ async def fanout_forks(
     sem = asyncio.Semaphore(concurrency)
     active_runtimes: dict[int, SessionRuntime] = {}
     branch_sids: dict[int, str] = {}
+    branch_wts: dict[int, tuple[str, str]] = {}
     results_map: dict[int, ForkRunResult] = {}
 
     async def _run_one(idx: int, spec: ForkRunSpec) -> ForkRunResult:
@@ -456,6 +528,8 @@ async def fanout_forks(
             def _on_rt(rt: SessionRuntime) -> None:
                 active_runtimes[idx] = rt
                 branch_sids[idx] = rt.session_id
+                if rt.session is not None and (rt.session.meta.worktree_path or rt.session.meta.git_branch):
+                    branch_wts[idx] = (rt.session.meta.worktree_path, rt.session.meta.git_branch)
 
             ev_cb: Callable[[HarnessEvent], None] | None = None
             if on_branch_event is not None:
@@ -480,6 +554,7 @@ async def fanout_forks(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                wt_p, wt_b = branch_wts.get(idx, ("", ""))
                 return ForkRunResult(
                     index=idx,
                     session_id=branch_sids.get(idx, ""),
@@ -493,6 +568,8 @@ async def fanout_forks(
                     depth=next_depth,
                     model=spec.model or "",
                     provider=spec.provider or "",
+                    worktree_path=wt_p,
+                    git_branch=wt_b,
                     error=str(exc),
                 )
             finally:
@@ -534,6 +611,7 @@ async def fanout_forks(
                     res = t.result()
                 except asyncio.CancelledError:
                     spec = specs[idx]
+                    wt_p, wt_b = branch_wts.get(idx, ("", ""))
                     res = ForkRunResult(
                         index=idx,
                         session_id=branch_sids.get(idx, ""),
@@ -544,6 +622,8 @@ async def fanout_forks(
                         cache_shared=spec.preserve_cache,
                         readonly=spec.readonly,
                         depth=next_depth,
+                        worktree_path=wt_p,
+                        git_branch=wt_b,
                     )
                 except Exception as exc:
                     spec = specs[idx]
@@ -560,7 +640,7 @@ async def fanout_forks(
                         error=str(exc),
                     )
                 results_map[idx] = res
-                if not won and res.status == "done" and res.response.strip():
+                if not won and res.status == "done" and (res.response.strip() or res.verify_passed is True):
                     winner_sid = res.session_id
                     won = True
 
@@ -576,6 +656,7 @@ async def fanout_forks(
                     idx = tasks[pt]
                     if idx not in results_map:
                         spec = specs[idx]
+                        wt_p, wt_b = branch_wts.get(idx, ("", ""))
                         results_map[idx] = ForkRunResult(
                             index=idx,
                             session_id=branch_sids.get(idx, ""),
@@ -586,6 +667,8 @@ async def fanout_forks(
                             cache_shared=spec.preserve_cache,
                             readonly=spec.readonly,
                             depth=next_depth,
+                            worktree_path=wt_p,
+                            git_branch=wt_b,
                             error=f"cancelled after winner {winner_sid}",
                         )
                 break
@@ -594,6 +677,7 @@ async def fanout_forks(
 
     merge_res: session_ops.MergeResult | session_ops.MultiMergeResult | None = None
     merge_skipped = ""
+    merged_ids: set[str] = set()
     if merge_mode is not None:
         if strategy == "race":
             to_merge = [winner_sid] if winner_sid else []
@@ -605,7 +689,37 @@ async def fanout_forks(
             to_merge,
             merge_mode=merge_mode,
             summary=merge_summary,
+            git_action=git_action,
+            cleanup_worktree=cleanup_worktree,
+            force_cleanup=force_cleanup,
+            delete_branch=delete_branch,
         )
+        if merge_res is not None:
+            if isinstance(merge_res, session_ops.MultiMergeResult):
+                merged_ids = {m.branch_session_id for m in merge_res.merged}
+            else:
+                merged_ids = {merge_res.branch_session_id}
+
+    cleaned_wt: list[str] = []
+    if cleanup_losers:
+        for r in ordered:
+            if not r.worktree_path or not r.session_id:
+                continue
+            is_loser = (
+                (strategy == "race" and bool(winner_sid) and r.session_id != winner_sid)
+                or (strategy == "all" and r.status != "done")
+            )
+            if not is_loser or r.session_id in merged_ids:
+                continue
+            with contextlib.suppress(WorktreeError, OSError):
+                remove_git_worktree(
+                    r.worktree_path,
+                    git_branch=r.git_branch,
+                    force=True,
+                    delete_branch=delete_branch,
+                    home=store.home,
+                )
+                cleaned_wt.append(r.session_id)
 
     return FanoutResult(
         parent_id=resolved_parent,
@@ -616,6 +730,7 @@ async def fanout_forks(
         merged_mode=merge_mode or "",
         merge_result=merge_res,
         merge_skipped_reason=merge_skipped,
+        cleaned_worktrees=tuple(cleaned_wt),
     )
 
 
@@ -641,6 +756,10 @@ def format_fanout_summary(result: FanoutResult) -> str:
             if r.git_files_changed or r.git_commits:
                 wt_tag += f" ({r.git_commits}c/{r.git_files_changed}f)"
             flags.append(wt_tag)
+        if r.verify_passed is True:
+            flags.append(f"verify=ok {r.verify_duration_s:.1f}s")
+        elif r.verify_passed is False:
+            flags.append(f"verify=exit {r.verify_exit}")
         if r.model:
             flags.append(r.model)
         flag_str = f" [{', '.join(flags)}]" if flags else ""
@@ -673,4 +792,6 @@ def format_fanout_summary(result: FanoutResult) -> str:
             )
     elif result.merge_skipped_reason:
         lines.append(f"Auto-merge skipped: {result.merge_skipped_reason}")
+    if result.cleaned_worktrees:
+        lines.append(f"Cleaned up {len(result.cleaned_worktrees)} loser worktree(s): {', '.join(result.cleaned_worktrees)}")
     return "\n".join(lines)

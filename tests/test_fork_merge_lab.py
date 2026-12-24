@@ -6,8 +6,10 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
@@ -21,9 +23,9 @@ from btr.models import resolve_model_spec
 from btr.providers.base import Provider, TurnResult, Usage
 from btr.providers.gemini import build_gemini_request_body
 from btr.providers.openai_compat import build_openai_request_body
-from btr.session import SessionStore
+from btr.session import Session, SessionStore
 from btr.shell import PosixBashExecutor
-from btr.transcript import serialize_items
+from btr.transcript import TranscriptManager, serialize_items
 from btr.types import (
     AssistantItem,
     Attachment,
@@ -1838,3 +1840,626 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
+    """Wave 6: End-to-end readonly KV-cache fix, Seatbelt sandbox CLI, verified race, and DAG fuzzer."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "btr_home"
+        self.workdir = self.root / "repo"
+        self.workdir.mkdir()
+        self.store = SessionStore(self.home)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _init_git_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "lab@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "BTR Lab"], cwd=repo, check=True)
+        (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (repo / "test_calc.py").write_text(
+            "from calc import add\nassert add(2, 3) == 5, f'got {add(2, 3)}'\nprint('OK')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial buggy calc"], cwd=repo, check=True)
+
+    def test_wave6_readonly_fork_end_to_end_runtime_provider_cache_bytes(self) -> None:
+        """Wave 6 Bug Fix #1: Real SessionRuntime.from_session + ReadOnlyShellExecutor keeps 100% byte-identical system prompt, tools, and prefix."""
+        from btr.engine import format_session_header, project_provider_items, provider_shell_name_for_session
+        from btr.models import ModelSpec
+        from btr.providers.gemini import build_gemini_request_body
+        from btr.providers.openai_compat import build_openai_request_body
+        from btr.readonly_shell import ReadOnlyShellExecutor
+        from btr.runtime import SessionRuntime
+        from btr.shell import PosixBashExecutor
+
+        captured_shells: list[str] = []
+
+        class _ShellCapturingProvider(Provider):
+            name = "capture"
+
+            def __init__(self, shell_name: str) -> None:
+                super().__init__()
+                self.shell_name = shell_name
+                captured_shells.append(shell_name)
+
+            async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
+                return TurnResult(text="ok", tool_calls=[], usage=Usage())
+
+            def mark_synced(self, n: int) -> None:
+                pass
+
+            def invalidate(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        def _cap_factory(*, home: Path, config: Config, shell_name: str) -> object:
+            return _ShellCapturingProvider(shell_name)
+
+        parent_shell = PosixBashExecutor()
+        with self.store.create(
+            Config(workdir=str(self.workdir)),
+            title="ParentROCache",
+            provider="openai",
+            shell=parent_shell.shell_name,
+        ) as parent:
+            parent.transcript.append_user("Analyze module architecture")
+            parent.transcript.append_assistant(
+                "Inspecting files.",
+                tool_calls=(ToolCall(id="c_p1", name="shell", command="ls -la", description="list files"),),
+            )
+            parent.transcript.append_tool_result("c_p1", command="ls -la", exit_code=0, output="calc.py\ntest_calc.py\n" + "x" * 2000)
+            parent.transcript.append_assistant("Architecture mapped.")
+            parent.transcript.save(mark_good=True)
+
+            parent_header = format_session_header(parent, parent_shell)
+            parent_items = project_provider_items(parent, parent_shell, parent.transcript.items)
+            spec = ModelSpec(id="gpt-5-mini", provider="openai", api="openai-completions", base_url="https://api.example.com")
+            parent_openai = build_openai_request_body(
+                parent_items,
+                spec=spec,
+                session_header=parent_header,
+                shell_name=parent_shell.shell_name,
+            )
+            parent_gemini = build_gemini_request_body(
+                parent_items,
+                session_header=parent_header,
+                shell_name=parent_shell.shell_name,
+            )
+
+            ro_fork = session_ops.fork(self.store, parent, title="ROScout", preserve_cache=True)
+            fresh_fork = session_ops.fork(self.store, parent, title="FreshRO", preserve_cache=False)
+
+        # Build a real ReadOnlyShellExecutor (or platform-agnostic readonly shell stub if sandbox binary unavailable)
+        class _ReadOnlyStubShell(PosixBashExecutor):
+            is_readonly = True
+
+            @property
+            def shell_name(self) -> str:
+                return "readonly-seatbelt bash -c"
+
+        ro_shell: Any
+        try:
+            ro_shell = ReadOnlyShellExecutor(home=self.home, session_dir=ro_fork.session_dir, sandbox="auto")
+            ro_shell.validate()
+        except Exception:
+            ro_shell = _ReadOnlyStubShell()
+
+        # 1. Cache-preserving readonly fork through SessionRuntime.from_session
+        rt_ro = SessionRuntime.from_session(
+            store=self.store,
+            session=ro_fork,
+            shell=ro_shell,
+            provider_factory=_cap_factory,
+            resumed=False,
+        )
+        try:
+            # Provider received parent's origin shell_name, NOT readonly-seatbelt!
+            self.assertEqual(captured_shells[-1], parent_shell.shell_name)
+            self.assertEqual(provider_shell_name_for_session(ro_fork, ro_shell), parent_shell.shell_name)
+            # While session.meta.shell records the real active readonly shell!
+            self.assertEqual(ro_fork.meta.shell, ro_shell.shell_name)
+
+            ro_fork.transcript.append_user("Audit security edge cases read-only")
+            child_header = format_session_header(ro_fork, ro_shell)
+            child_items = project_provider_items(ro_fork, ro_shell, ro_fork.transcript.items)
+            child_openai = build_openai_request_body(
+                child_items,
+                spec=spec,
+                session_header=child_header,
+                shell_name=captured_shells[-1],
+            )
+            child_gemini = build_gemini_request_body(
+                child_items,
+                session_header=child_header,
+                shell_name=captured_shells[-1],
+            )
+
+            # 100% byte-identical system prompt, tools declaration, cache key, and inherited messages!
+            self.assertEqual(child_openai["tools"], parent_openai["tools"])
+            self.assertEqual(child_openai["prompt_cache_key"], parent_openai["prompt_cache_key"])
+            self.assertEqual(child_openai["messages"][: len(parent_openai["messages"])], parent_openai["messages"])
+            self.assertEqual(child_gemini["systemInstruction"], parent_gemini["systemInstruction"])
+            self.assertEqual(child_gemini["tools"], parent_gemini["tools"])
+            self.assertEqual(child_gemini["contents"][: len(parent_gemini["contents"])], parent_gemini["contents"])
+
+            # Yet the projected virtual ForkBoundary note clearly informs the model of its readonly sandbox!
+            boundary_notes = [it for it in child_items if isinstance(it, HarnessNote) and "forked from session" in it.content]
+            self.assertEqual(len(boundary_notes), 1)
+            self.assertIn(ro_shell.shell_name, boundary_notes[0].content)
+            self.assertIn("sandbox: read-only", boundary_notes[0].content)
+        finally:
+            asyncio.run(rt_ro.aclose())
+
+        # 2. Fresh (--no-cache) readonly fork passes its real readonly shell_name straight to the provider
+        rt_fresh = SessionRuntime.from_session(
+            store=self.store,
+            session=fresh_fork,
+            shell=ro_shell,
+            provider_factory=_cap_factory,
+            resumed=False,
+        )
+        try:
+            self.assertEqual(captured_shells[-1], ro_shell.shell_name)
+        finally:
+            asyncio.run(rt_fresh.aclose())
+
+    def test_wave6_mem_tree_and_readonly_sandbox_cli_execution(self) -> None:
+        """Wave 6 Bug Fix #2 & Feature #3: `mem tree` + zero-write `btr diff|tree|worktree list` inside real Seatbelt sandbox."""
+        from btr.memory.cli import main as mem_main
+        from btr.readonly_shell import ReadOnlySandboxUnavailableError, ReadOnlyShellExecutor
+
+        repo = self.root / "ro_sandbox_repo"
+        self._init_git_repo(repo)
+
+        with self.store.create(Config(workdir=str(repo)), title="SandboxRoot") as root_sess:
+            root_id = root_sess.session_id
+            root_sess.transcript.append_user("Initial question")
+            root_sess.transcript.append_assistant("Initial answer")
+            root_sess.transcript.save(mark_good=True)
+
+            with session_ops.fork(self.store, root_sess, title="MergedBranch") as br_a:
+                br_a_id = br_a.session_id
+                br_a.transcript.append_user("Check edge case A")
+                br_a.transcript.append_assistant("Edge case A confirmed.")
+                br_a.transcript.save(mark_good=True)
+                session_ops.merge(root_sess, br_a, mode="squash")
+
+            with session_ops.fork(self.store, root_sess, title="WorktreeBranch", worktree=True) as br_b:
+                br_b_id = br_b.session_id
+                br_b.transcript.append_user("Prototype fix in worktree")
+                br_b.transcript.append_assistant("Fix drafted.")
+                br_b.transcript.save(mark_good=True)
+                with session_ops.fork(self.store, br_b, title="GrandchildBranch") as gc:
+                    gc_id = gc.session_id
+                    gc.transcript.append_user("Sub-analysis")
+                    gc.transcript.append_assistant("Sub-analysis done.")
+                    gc.transcript.save(mark_good=True)
+
+        # 1. `mem tree` with explicit prefix, JSON, and $BTR_SESSION_ID default focusing
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = mem_main(["--home", str(self.home), "tree", br_b_id[-6:]])
+        self.assertEqual(rc, 0, err.getvalue())
+        tree_txt = out.getvalue()
+        self.assertIn(root_id, tree_txt)
+        self.assertIn(br_a_id, tree_txt)
+        self.assertIn(br_b_id, tree_txt)
+        self.assertIn(gc_id, tree_txt)
+        self.assertIn("merged", tree_txt)
+        self.assertIn("wt:", tree_txt)
+
+        out_json = io.StringIO()
+        old_env_sid = os.environ.get("BTR_SESSION_ID")
+        try:
+            os.environ["BTR_SESSION_ID"] = gc_id
+            with contextlib.redirect_stdout(out_json):
+                rc_j = mem_main(["--home", str(self.home), "tree", "--json"])
+        finally:
+            if old_env_sid is None:
+                os.environ.pop("BTR_SESSION_ID", None)
+            else:
+                os.environ["BTR_SESSION_ID"] = old_env_sid
+        self.assertEqual(rc_j, 0)
+        parsed = json.loads(out_json.getvalue())
+        self.assertEqual(parsed["focus_session_id"], gc_id)
+        self.assertIn(root_id, parsed["nodes"])
+        self.assertIn(br_b_id, parsed["nodes"])
+
+        # 2. Read-only SessionStore forbids writes and allows open_readonly without touching memory.db
+        ro_store = SessionStore(self.home, readonly=True)
+        with self.assertRaises(RuntimeError):
+            ro_store.create(Config(workdir=str(repo)))
+        with self.assertRaises(RuntimeError):
+            ro_store.open(root_id)
+        with ro_store.open_readonly(br_b_id) as ro_snap:
+            self.assertIsNone(ro_snap.store)
+            self.assertGreaterEqual(ro_snap.memory_stats()[0], 4)
+            self.assertEqual(ro_snap.session_tree()["focus_session_id"], br_b_id)
+
+        # 3. Execute real `btr diff`, `btr tree`, `btr worktree list`, and `mem tree` INSIDE live OS Seatbelt/bwrap sandbox!
+        sandbox_sdir = self.home / "sessions" / "sandbox_probe"
+        sandbox_sdir.mkdir(parents=True, exist_ok=True)
+        try:
+            ro_exec = ReadOnlyShellExecutor(home=self.home, session_dir=sandbox_sdir, sandbox="auto")
+            ro_exec.validate()
+        except ReadOnlySandboxUnavailableError:
+            self.skipTest("OS read-only sandbox unavailable on this host")
+
+        py_exe = sys.executable
+        env = dict(os.environ)
+        env["BTR_HOME"] = str(self.home)
+        env["BTR_SESSION_ID"] = gc_id
+        for label, cmd in [
+            ("mem-tree", f"{py_exe!r} -m btr.memory --home {str(self.home)!r} tree"),
+            ("btr-tree", f"{py_exe!r} -m btr --home {str(self.home)!r} tree {br_b_id!r}"),
+            ("btr-diff", f"{py_exe!r} -m btr --home {str(self.home)!r} diff {br_b_id!r}"),
+            ("btr-wt-list", f"{py_exe!r} -m btr --home {str(self.home)!r} worktree list"),
+        ]:
+            res = asyncio.run(
+                ro_exec.run(
+                    cmd,
+                    cwd=repo,
+                    timeout_s=30,
+                    out_file=sandbox_sdir / f"{label}.txt",
+                    env=env,
+                )
+            )
+            self.assertEqual(res.exit_code, 0, f"{label} failed inside OS read-only sandbox: {res.shown_output}")
+
+    def test_wave6_verified_speculative_race_worktree_auto_merge_and_loser_cleanup(self) -> None:
+        """Wave 6 Feature #4: `--race --worktree --verify` rejects fast failing branch, lets verified branch win, cancels slow sibling, applies git diff, and cleans up losers."""
+        from btr.fanout import ForkRunSpec, fanout_forks, format_fanout_summary
+
+        repo = self.root / "verify_race_repo"
+        self._init_git_repo(repo)
+
+        with self.store.create(Config(workdir=str(repo)), title="VerifyRaceParent") as parent:
+            parent_id = parent.session_id
+            parent.transcript.append_user("Fix calc.py so test_calc.py passes")
+            parent.transcript.append_assistant("Spawning speculative verified branches.")
+            parent.transcript.save(mark_good=True)
+
+        class _RaceCandidateProvider(Provider):
+            name = "mock-race"
+
+            def __init__(self, role: str) -> None:
+                super().__init__()
+                self._role = role
+                self._step = 0
+
+            async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
+                self._step += 1
+                if self._role == "fast_bad":
+                    if self._step == 1:
+                        await asyncio.sleep(0.02)
+                        return TurnResult(
+                            text="Trying multiplication",
+                            tool_calls=[
+                                ToolCall(
+                                    id="c_bad",
+                                    name="shell",
+                                    command="printf 'def add(a, b):\n    return a * b\n' > calc.py",
+                                    description="write buggy patch",
+                                )
+                            ],
+                            usage=Usage(input_tokens=300, cached_tokens=270, output_tokens=30),
+                        )
+                    return TurnResult(
+                        text="Fast candidate finished (multiplication).",
+                        tool_calls=[],
+                        usage=Usage(input_tokens=320, cached_tokens=290, output_tokens=20),
+                    )
+                if self._role == "medium_good":
+                    if self._step == 1:
+                        await asyncio.sleep(0.25)
+                        return TurnResult(
+                            text="Fixing subtraction to addition",
+                            tool_calls=[
+                                ToolCall(
+                                    id="c_good",
+                                    name="shell",
+                                    command="printf 'def add(a, b):\n    return a + b\n' > calc.py",
+                                    description="write correct fix",
+                                )
+                            ],
+                            usage=Usage(input_tokens=300, cached_tokens=270, output_tokens=30),
+                        )
+                    return TurnResult(
+                        text="Fixed add(a, b) to return a + b.",
+                        tool_calls=[],
+                        usage=Usage(input_tokens=320, cached_tokens=290, output_tokens=20),
+                    )
+                # slow sibling — should be cancelled promptly once medium_good passes verification!
+                await asyncio.sleep(5.0)
+                return TurnResult(text="Too slow.", tool_calls=[], usage=Usage())
+
+            def mark_synced(self, n: int) -> None:
+                pass
+
+            def invalidate(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        roles = iter(["fast_bad", "medium_good", "slow_sibling"])
+
+        def _factory(*, home: Path, config: Config, shell_name: str) -> object:
+            return _RaceCandidateProvider(next(roles))
+
+        verify_cmd = f"{sys.executable!r} test_calc.py"
+        specs = [
+            ForkRunSpec(prompt="Attempt 1", title="FastBad", worktree=True, verify_cmd=verify_cmd),
+            ForkRunSpec(prompt="Attempt 2", title="MediumGood", worktree=True, verify_cmd=verify_cmd),
+            ForkRunSpec(prompt="Attempt 3", title="SlowSibling", worktree=True, verify_cmd=verify_cmd),
+        ]
+
+        t0 = time.monotonic()
+        res = asyncio.run(
+            fanout_forks(
+                self.store,
+                parent_id,
+                specs,
+                strategy="race",
+                concurrency=3,
+                merge_mode="squash",
+                git_action="apply",
+                cleanup_worktree=True,
+                cleanup_losers=True,
+                force_cleanup=True,
+                delete_branch=True,
+                provider_factory=_factory,
+            )
+        )
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 3.5, f"slow sibling should have been cancelled quickly, took {elapsed:.2f}s")
+        self.assertEqual(res.results[0].status, "verify_failed")
+        self.assertIs(res.results[0].verify_passed, False)
+        self.assertNotEqual(res.results[0].verify_exit, 0)
+        self.assertIn("Fast candidate finished", res.results[0].response)
+
+        self.assertEqual(res.results[1].status, "done")
+        self.assertIs(res.results[1].verify_passed, True)
+        self.assertEqual(res.results[1].verify_exit, 0)
+        self.assertEqual(res.winner_session_id, res.results[1].session_id)
+
+        self.assertEqual(res.results[2].status, "cancelled")
+
+        # Winning code fix was atomically applied into the main parent repo AND passes test_calc.py!
+        self.assertIn("return a + b", (repo / "calc.py").read_text(encoding="utf-8"))
+        chk = subprocess.run([sys.executable, "test_calc.py"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # Winning context was squashed into parent session!
+        self.assertIsNotNone(res.merge_result)
+        with self.store.open_readonly(parent_id) as p_snap:
+            merged_notes = [it.content for it in p_snap.transcript.items if isinstance(it, HarnessNote)]
+            self.assertTrue(any("Fixed add(a, b) to return a + b" in n for n in merged_notes))
+
+        # Both winner AND loser worktrees were cleaned up (only main repo worktree remains)!
+        wt_list = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True, text=True)
+        wt_entries = [ln for ln in wt_list.stdout.splitlines() if ln.startswith("worktree ")]
+        self.assertEqual(len(wt_entries), 1, f"leaked worktrees: {wt_entries}")
+        self.assertGreaterEqual(len(res.cleaned_worktrees), 1)
+
+        summary_txt = format_fanout_summary(res)
+        self.assertIn("WINNER", summary_txt)
+        self.assertIn("verify=ok", summary_txt)
+        self.assertIn("verify=exit", summary_txt)
+        self.assertIn("Cleaned up", summary_txt)
+
+        # Also check multi-winner safety guard for auto_merge_branches(git_action="apply")
+        from btr.fanout import auto_merge_branches
+
+        mres, reason = auto_merge_branches(
+            self.store,
+            parent_id,
+            [res.results[0].session_id, res.results[1].session_id],
+            merge_mode="squash",
+            git_action="apply",
+        )
+        self.assertIsNone(mres)
+        self.assertIn("cannot auto-apply git changes from 2 passing branches", reason)
+
+    def test_wave6_property_based_randomized_dag_fuzzer(self) -> None:
+        """Wave 6 Feature #5: Randomized property-based state-machine fuzzer verifying 6 structural invariants across 120+ DAG transitions."""
+        import random
+
+        from btr.engine import format_session_header, project_provider_items
+        from btr.shell import PosixBashExecutor
+
+        shell = PosixBashExecutor()
+
+        def _assert_session_invariants(sess: Session, step_label: str) -> None:
+            items = sess.transcript.items
+            # 1. Zero open/unpaired tool calls, zero orphan tool results, zero duplicate call_ids!
+            self.assertEqual(sess.transcript.open_tool_calls(), [], f"{step_label}: open tool calls in {sess.session_id}")
+            seen_item_ids: set[str] = set()
+            seen_call_ids: set[str] = set()
+            answered_call_ids: set[str] = set()
+            pending_calls: set[str] = set()
+            for it in items:
+                item_id = getattr(it, "id", "")
+                if item_id:
+                    self.assertNotIn(item_id, seen_item_ids, f"{step_label}: duplicate item id {item_id}")
+                    seen_item_ids.add(item_id)
+                if isinstance(it, AssistantItem):
+                    for tc in it.tool_calls:
+                        self.assertNotIn(tc.id, seen_call_ids, f"{step_label}: duplicate call_id {tc.id}")
+                        seen_call_ids.add(tc.id)
+                        pending_calls.add(tc.id)
+                elif isinstance(it, ToolResultItem):
+                    self.assertIn(it.call_id, pending_calls, f"{step_label}: orphan/out-of-order tool result {it.call_id}")
+                    self.assertNotIn(it.call_id, answered_call_ids, f"{step_label}: duplicate tool result {it.call_id}")
+                    pending_calls.remove(it.call_id)
+                    answered_call_ids.add(it.call_id)
+            self.assertEqual(pending_calls, set(), f"{step_label}: unanswered tool calls {pending_calls}")
+
+            # 2. Disk persistence round-trip matches in-memory transcript
+            reloaded = TranscriptManager(sess.session_dir)
+            reloaded.load_existing()
+            self.assertEqual(len(reloaded.items), len(items), f"{step_label}: disk/memory length mismatch")
+
+            # 3. Prefix-cache projection never crashes and honors cache_origin_session_id when item 0 matches anchor
+            hdr = format_session_header(sess, shell)
+            proj = project_provider_items(sess, shell, items)
+            self.assertGreaterEqual(len(proj), len(items))
+            if (
+                sess.meta.cache_origin_session_id
+                and sess.meta.fork_boundaries
+                and items
+                and sess.meta.fork_anchor_ids
+                and any(0 < b.item_index <= len(items) for b in sess.meta.fork_boundaries)
+            ):
+                first = items[0]
+                first_tok = (
+                    f"user:{first.id}"
+                    if isinstance(first, UserItem)
+                    else f"assistant:{first.id}"
+                    if isinstance(first, AssistantItem)
+                    else f"tool:{first.id}"
+                    if isinstance(first, ToolResultItem)
+                    else f"harness:{first.id}"
+                    if isinstance(first, HarnessNote)
+                    else f"custom:{first.role}"
+                )
+                if first_tok == sess.meta.fork_anchor_ids[0]:
+                    self.assertIn(f"session_id: {sess.meta.cache_origin_session_id}", hdr)
+
+        for seed in (7, 42, 1337, 2026, 9001):
+            rng = random.Random(seed)
+            fuzz_home = self.root / f"fuzz_home_{seed}"
+            fuzz_store = SessionStore(fuzz_home)
+            session_ids: list[str] = []
+            parent_of: dict[str, str] = {}
+
+            with fuzz_store.create(Config(workdir=str(self.workdir)), title=f"Root-{seed}", shell=shell.shell_name) as root_s:
+                root_s.transcript.append_user(f"Seed {seed} kickoff")
+                root_s.transcript.append_assistant(f"Kickoff response {seed}")
+                root_s.transcript.save(mark_good=True)
+                session_ids.append(root_s.session_id)
+                _assert_session_invariants(root_s, f"seed={seed}:init")
+
+            for step in range(50):
+                op = rng.choices(
+                    [
+                        "add_turn",
+                        "add_tool_turn",
+                        "fork",
+                        "prune_prefix",
+                        "rewind",
+                        "merge",
+                    ],
+                    weights=[22, 20, 18, 8, 8, 24],
+                    k=1,
+                )[0]
+                label = f"seed={seed}:step={step}:op={op}"
+
+                if op == "add_turn":
+                    sid = rng.choice(session_ids)
+                    with fuzz_store.open(sid) as s:
+                        s.transcript.append_user(f"Prompt {seed}-{step}")
+                        s.transcript.append_assistant(f"Answer {seed}-{step} from {sid}")
+                        s.transcript.save(mark_good=True)
+                        _assert_session_invariants(s, label)
+
+                elif op == "add_tool_turn":
+                    sid = rng.choice(session_ids)
+                    with fuzz_store.open(sid) as s:
+                        cid = f"c_{seed}_{step}_{rng.randint(100, 999)}"
+                        s.transcript.append_user(f"Run tool {step}")
+                        s.transcript.append_assistant(
+                            f"Running tool {step}",
+                            tool_calls=(ToolCall(id=cid, name="shell", command=f"echo {step}", description="echo"),),
+                        )
+                        s.transcript.append_tool_result(cid, command=f"echo {step}", exit_code=0, output=f"out-{step} " + "z" * 300)
+                        s.transcript.append_assistant(f"Observed out-{step}")
+                        s.transcript.save(mark_good=True)
+                        _assert_session_invariants(s, label)
+
+                elif op == "fork" and len(session_ids) < 10:
+                    pid = rng.choice(session_ids)
+                    preserve = rng.choice([True, True, False])
+                    with fuzz_store.open_readonly(pid) as p_snap, session_ops.fork(
+                        fuzz_store,
+                        p_snap,
+                        title=f"Fork-{step}",
+                        preserve_cache=preserve,
+                    ) as child:
+                        session_ids.append(child.session_id)
+                        parent_of[child.session_id] = pid
+                        _assert_session_invariants(child, label)
+
+                elif op == "prune_prefix":
+                    sid = rng.choice(session_ids)
+                    with fuzz_store.open(sid) as s:
+                        # Safely drop the first complete turn if > 4 items exist
+                        turns = s.transcript.user_turn_indices()
+                        if len(turns) >= 3:
+                            cut = turns[1][0]
+                            remaining = s.transcript.items[cut:]
+                            if remaining and not any(isinstance(x, ToolResultItem) for x in remaining[:1]):
+                                s.replace_transcript(remaining, reason=f"fuzz prune prefix {step}")
+                        _assert_session_invariants(s, label)
+
+                elif op == "rewind":
+                    sid = rng.choice(session_ids)
+                    with fuzz_store.open(sid) as s:
+                        turns = s.transcript.user_turn_indices()
+                        if len(turns) >= 2:
+                            target_turn = rng.randint(1, len(turns) - 1)
+                            session_ops.rewind(s, target_turn)
+                        _assert_session_invariants(s, label)
+
+                elif op == "merge" and len(session_ids) >= 2:
+                    # Pick any (target, branch) pair (prefer ancestor/parent targets, also test siblings!)
+                    br_id = rng.choice(session_ids[1:])
+                    tgt_candidates = [sid for sid in session_ids if sid != br_id]
+                    if br_id in parent_of and rng.random() < 0.7:
+                        tgt_id = parent_of[br_id]
+                    else:
+                        tgt_id = rng.choice(tgt_candidates)
+                    mode = rng.choice(["squash", "pruned", "replay"])
+                    with fuzz_store.open(tgt_id) as tgt, fuzz_store.open_readonly(br_id) as br:
+                        diff = session_ops.diff_branch(tgt, br)
+                        before_len = len(tgt.transcript.items)
+                        if diff.pending_items == 0:
+                            with self.assertRaises(ValueError, msg=f"{label}: expected up-to-date ValueError"):
+                                session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                            self.assertEqual(len(tgt.transcript.items), before_len, label)
+                        elif mode in ("pruned", "replay") and not diff.replay_valid:
+                            with self.assertRaises(ValueError, msg=f"{label}: expected replay validation ValueError"):
+                                session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                            self.assertEqual(len(tgt.transcript.items), before_len, label)
+                        else:
+                            dry = session_ops.merge(tgt, br, mode=mode, dry_run=True)  # type: ignore[arg-type]
+                            self.assertTrue(dry.dry_run, label)
+                            self.assertEqual(len(tgt.transcript.items), before_len, f"{label}: dry_run mutated target")
+                            res = session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                            self.assertEqual(res.merged_items, dry.merged_items, label)
+                            # Immediate second merge MUST be rejected as already merged (cursor idempotency)!
+                            with self.assertRaises(ValueError, msg=f"{label}: second merge was not blocked by cursor!"):
+                                session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                        _assert_session_invariants(tgt, label)
+
+            # End-of-seed DAG check: lineage tree must be acyclic and contain every session!
+            with fuzz_store.open_readonly(session_ids[0]) as r_snap:
+                tree = r_snap.session_tree(limit=100)
+                self.assertEqual(len(tree["nodes"]), len(session_ids), f"seed={seed}: missing nodes in lineage tree")

@@ -653,7 +653,7 @@ def _run_tree_command(runtime: SessionRuntime, rest: str, *, sanitize: bool) -> 
             raise ValueError(f"{_TREE_USAGE} (unknown argument {tok!r})")
 
     if show_all:
-        if runtime.session is not None:
+        if runtime.session is not None and runtime.session.store is not None:
             tree = runtime.session.store.session_tree(None, source=runtime.session.memory_source, limit=limit)
         else:
             from .memory.reader import MemoryReader

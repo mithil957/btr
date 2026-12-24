@@ -8,7 +8,7 @@ from typing import Any
 
 from . import session_ops
 from .config import Config, load_config
-from .engine import TurnEngine
+from .engine import TurnEngine, provider_shell_name_for_session
 from .events import HarnessEvent
 from .protocols import Provider, ShellExecutor
 from .registry import ProviderFactory, create_provider, create_shell, resolve_provider_name
@@ -72,16 +72,18 @@ class SessionRuntime:
         shell: ShellExecutor,
         provider_factory: ProviderFactory | None,
         provider: Provider | None,
+        shell_name: str | None = None,
     ) -> tuple[Provider, Config]:
         if provider is not None:
             return provider, config
+        effective_shell_name = shell_name if shell_name else shell.shell_name
         if provider_factory is not None:
-            return provider_factory(home=home, config=config, shell_name=shell.shell_name), config
+            return provider_factory(home=home, config=config, shell_name=effective_shell_name), config
         resolved_name = resolve_provider_name(config.provider.value)
         updated_cfg = config
         with contextlib.suppress(ValueError):
             updated_cfg = config.with_overrides(provider=ProviderKind(resolved_name))
-        built = create_provider(resolved_name, home=home, config=updated_cfg, shell_name=shell.shell_name)
+        built = create_provider(resolved_name, home=home, config=updated_cfg, shell_name=effective_shell_name)
         return built, updated_cfg
 
     @classmethod
@@ -139,12 +141,14 @@ class SessionRuntime:
         try:
             resolved_shell = shell if shell is not None else create_shell(session.config.shell.value, validate=True)
             resolved_shell.validate()
+            prompt_shell_name = provider_shell_name_for_session(session, resolved_shell)
             built_provider, final_cfg = cls._build_provider(
                 home=store.home,
                 config=session.config,
                 shell=resolved_shell,
                 provider_factory=provider_factory,
                 provider=provider,
+                shell_name=prompt_shell_name,
             )
             if final_cfg != session.config:
                 session.update_config(provider=final_cfg.provider)
