@@ -380,6 +380,7 @@ class ForkBoundary:
     parent_id: str
     session_id: str
     workdir: str = ""
+    shell: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -389,6 +390,8 @@ class ForkBoundary:
         }
         if self.workdir:
             d["workdir"] = self.workdir
+        if self.shell:
+            d["shell"] = self.shell
         return d
 
     @classmethod
@@ -405,6 +408,7 @@ class ForkBoundary:
             parent_id=pid,
             session_id=sid,
             workdir=str(data.get("workdir") or ""),
+            shell=str(data.get("shell") or ""),
         )
 
 
@@ -419,6 +423,7 @@ class SessionMeta:
     fork_anchor_ids: tuple[str, ...] = ()
     cache_origin_session_id: str = ""
     cache_origin_workdir: str = ""
+    cache_origin_shell: str = ""
     fork_boundaries: tuple[ForkBoundary, ...] = ()
     merged_branches: tuple[MergeCursor, ...] = ()
     title: str = ""
@@ -470,6 +475,8 @@ class SessionMeta:
             d["cache_origin_session_id"] = self.cache_origin_session_id
         if self.cache_origin_workdir:
             d["cache_origin_workdir"] = self.cache_origin_workdir
+        if self.cache_origin_shell:
+            d["cache_origin_shell"] = self.cache_origin_shell
         if self.fork_boundaries:
             d["fork_boundaries"] = [b.to_dict() for b in self.fork_boundaries]
         if self.merged_branches:
@@ -523,6 +530,7 @@ class SessionMeta:
             fork_anchor_ids=anchors,
             cache_origin_session_id=str(data.get("cache_origin_session_id") or ""),
             cache_origin_workdir=str(data.get("cache_origin_workdir") or ""),
+            cache_origin_shell=str(data.get("cache_origin_shell") or ""),
             fork_boundaries=tuple(boundaries),
             merged_branches=tuple(cursors),
             title=str(data.get("title") or ""),

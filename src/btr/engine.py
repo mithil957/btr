@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -96,8 +96,16 @@ def _format_fork_boundary_note(session: Session, shell: ShellExecutor, boundary:
         f"[btr] forked from session {boundary.parent_id}; active session context is now:",
         f"session_id: {boundary.session_id}",
         f"workdir: {paths.workdir}",
-        f"transcript_path: {paths.transcript_path}",
     ]
+    origin_shell = session.meta.cache_origin_shell or shell.shell_name
+    boundary_shell = boundary.shell
+    if not boundary_shell and boundary.session_id == session.session_id and shell.shell_name != origin_shell:
+        boundary_shell = shell.shell_name
+    if boundary_shell:
+        lines.append(f"shell: {boundary_shell}")
+    lines.append(f"transcript_path: {paths.transcript_path}")
+    if boundary.session_id == session.session_id and bool(getattr(shell, "is_readonly", False)):
+        lines.append("sandbox: read-only (writes restricted to this branch's session/scratch directory)")
     return HarnessNote(id=f"h_fork_{boundary.session_id[:16]}", content="\n".join(lines))
 
 
@@ -136,11 +144,13 @@ def format_session_header(session: Session, shell: ShellExecutor) -> str:
     if active_bounds:
         header_sid = session.meta.cache_origin_session_id
         header_workdir = Path(session.meta.cache_origin_workdir) if session.meta.cache_origin_workdir else session.workdir
+        header_shell = session.meta.cache_origin_shell or shell.shell_name
         header_session_dir = session_dir_for(session.home, header_sid)
         header_transcript = header_session_dir / "transcript.json"
     else:
         header_sid = session.session_id
         header_workdir = session.workdir
+        header_shell = shell.shell_name
         header_session_dir = session.session_dir
         header_transcript = session.transcript.path
 
@@ -154,7 +164,7 @@ def format_session_header(session: Session, shell: ShellExecutor) -> str:
         "[SESSION CONTEXT]",
         f"session_id: {header_sid}",
         f"workdir: {paths.workdir}",
-        f"shell: {shell.shell_name}",
+        f"shell: {header_shell}",
         f"transcript_path: {paths.transcript_path}",
         f"memory_db: {paths.memory_db}",
     ]
@@ -182,10 +192,12 @@ class TurnEngine:
         session: Session,
         provider: Provider,
         shell: ShellExecutor,
+        extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self.session = session
         self.provider = provider
         self.shell = shell
+        self._extra_env: dict[str, str] = dict(extra_env) if extra_env else {}
         self._need_reset = True
         self._has_called_provider = False
         self._model_synced = False
@@ -467,7 +479,9 @@ class TurnEngine:
             session_dir=self.session.session_dir,
             session_id=self.session.session_id,
             transcript_path=self.session.transcript.path,
+            parent_session_id=self.session.meta.parent_id,
             scrub_secrets=self.session.config.env_scrub_secrets,
+            extra_env=self._extra_env,
         )
         shell_env["BTR_ATTACHMENTS_FILE"] = str(attachments_queue)
         shell_env["BTR_PROVIDER_NAME"] = self.provider.name

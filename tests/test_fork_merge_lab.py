@@ -5,6 +5,8 @@ import asyncio
 import contextlib
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from collections.abc import Sequence
@@ -890,6 +892,534 @@ class TestWave3DagSlashAndCli(unittest.TestCase):
         self.assertIn(child_id, tree_txt)
         self.assertIn("✓ merged (replay)", tree_txt)
 
+
+
+class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
+    """Wave 4 tests: ReadOnlyShellExecutor, cache-preserving --readonly forks, BTR_DEPTH guard, fanout/race, CLI."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "btr_home"
+        self.workdir = self.root / "repo"
+        self.workdir.mkdir(parents=True)
+        (self.workdir / "README.md").write_text("hello from repo\n", encoding="utf-8")
+        self.store = SessionStore(self.home)
+        self.cfg = Config(workdir=str(self.workdir), provider=ProviderKind.GEMINI, shell=ShellKind.AUTO)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _create_seed_parent(self) -> str:
+        with self.store.create(
+            self.cfg,
+            title="Root",
+            provider="gemini",
+            shell="bash -c",
+        ) as parent:
+            parent.transcript.append_user("Analyze repository architecture")
+            parent.transcript.append_assistant("Loaded README.md and mapped core modules.")
+            parent.transcript.save(mark_good=True)
+            parent.sync_memory_session()
+            return parent.session_id
+
+    def test_readonly_sandbox_blocks_workdir_writes_and_allows_scratch(self) -> None:
+        from btr.readonly_shell import (
+            ReadOnlySandboxUnavailableError,
+            ReadOnlyShellExecutor,
+            resolve_readonly_sandbox_backend,
+        )
+
+        # Fail-closed resolution checks across platforms.
+        self.assertEqual(resolve_readonly_sandbox_backend("unsafe-none", platform="win32"), "unsafe-none")
+        with self.assertRaises(ReadOnlySandboxUnavailableError):
+            resolve_readonly_sandbox_backend("auto", platform="win32", which_fn=lambda _: None)
+        with self.assertRaises(ReadOnlySandboxUnavailableError):
+            resolve_readonly_sandbox_backend("bwrap", platform="darwin", which_fn=lambda _: "/usr/bin/bwrap")
+        with self.assertRaises(ValueError):
+            resolve_readonly_sandbox_backend("invalid-mode")
+
+        # Real OS sandbox enforcement check when running on macOS seatbelt or Linux bwrap.
+        try:
+            backend = resolve_readonly_sandbox_backend("auto")
+        except ReadOnlySandboxUnavailableError:
+            self.skipTest("no native OS sandbox (seatbelt/bwrap) on this host")
+
+        sess_dir = self.home / "sessions" / "ro-test-sess"
+        sess_dir.mkdir(parents=True)
+        ro_shell = ReadOnlyShellExecutor(home=self.home, session_dir=sess_dir, sandbox="auto")
+        ro_shell.validate()
+        self.assertEqual(ro_shell.backend, backend)
+        self.assertTrue(ro_shell.is_readonly)
+
+        async def _exercise() -> tuple[Any, Any, Any]:
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "MY_API_KEY": "should-be-scrubbed",
+                "NORMAL_VAR": "kept",
+            }
+            read_res = await ro_shell.run(
+                "cat README.md && echo RO=$BTR_READONLY KEY=${MY_API_KEY:-scrubbed} NORM=$NORMAL_VAR",
+                cwd=self.workdir,
+                timeout_s=15,
+                out_file=sess_dir / "log" / "r1.txt",
+                env=base_env,
+            )
+            write_repo_res = await ro_shell.run(
+                "touch illegal_write.txt",
+                cwd=self.workdir,
+                timeout_s=15,
+                out_file=sess_dir / "log" / "r2.txt",
+                env=base_env,
+            )
+            write_scratch_res = await ro_shell.run(
+                'echo ok > "$BTR_SCRATCH_DIR/scratch.txt" && cat "$BTR_SCRATCH_DIR/scratch.txt"',
+                cwd=self.workdir,
+                timeout_s=15,
+                out_file=sess_dir / "log" / "r3.txt",
+                env=base_env,
+            )
+            return read_res, write_repo_res, write_scratch_res
+
+        read_res, write_repo_res, write_scratch_res = asyncio.run(_exercise())
+        self.assertEqual(read_res.exit_code, 0, read_res.shown_output)
+        self.assertIn("hello from repo", read_res.shown_output)
+        self.assertIn("RO=1 KEY=scrubbed NORM=kept", read_res.shown_output)
+
+        self.assertNotEqual(write_repo_res.exit_code, 0, f"sandbox unexpectedly allowed repo write: {write_repo_res}")
+        self.assertFalse((self.workdir / "illegal_write.txt").exists())
+
+        self.assertEqual(write_scratch_res.exit_code, 0, write_scratch_res.shown_output)
+        self.assertIn("ok", write_scratch_res.shown_output)
+
+    def test_readonly_fork_preserves_byte_identical_prefix_and_propagates_depth_env(self) -> None:
+        from btr.engine import format_session_header
+        from btr.fanout import ForkRunSpec, RecursionDepthError, run_fork_headless
+        from btr.readonly_shell import ReadOnlyShellExecutor
+        from btr.shell import PosixBashExecutor
+
+        parent_id = self._create_seed_parent()
+        with self.store.open_readonly(parent_id) as p_sess:
+            parent_header = format_session_header(p_sess, PosixBashExecutor())
+
+        captured_headers: list[str] = []
+        captured_items: list[list[Any]] = []
+        captured_tool_out: list[str] = []
+
+        class _InspectProvider:
+            name = "mock-inspect"
+            model: str | None = "mock-m"
+
+            def __init__(self) -> None:
+                self._step = 0
+
+            def set_model(self, model: str | None) -> None:
+                self.model = model
+
+            def mark_synced(self, item_count: int) -> None:
+                pass
+
+            async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
+                captured_headers.append(session_header)
+                captured_items.append(list(items))
+                self._step += 1
+                if self._step == 1:
+                    return TurnResult(
+                        text="Checking env vars",
+                        tool_calls=[
+                            ToolCall(
+                                id="c_env",
+                                name="shell",
+                                command='echo "DEPTH=$BTR_DEPTH MAX=$BTR_MAX_DEPTH PARENT=$BTR_PARENT_SESSION_ID RO=$BTR_READONLY"',
+                                description="Inspect branch env",
+                            )
+                        ],
+                        usage=Usage(input_tokens=100, cached_tokens=90, output_tokens=15),
+                        model=self.model or "",
+                    )
+                for it in items:
+                    if isinstance(it, ToolResultItem) and it.call_id == "c_env":
+                        captured_tool_out.append(it.output)
+                return TurnResult(
+                    text="Env verified.",
+                    tool_calls=[],
+                    usage=Usage(input_tokens=120, cached_tokens=100, output_tokens=10),
+                    model=self.model or "",
+                )
+
+            def cancel(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        # Recursion depth guard must reject depth >= max_depth before creating any fork.
+        with self.assertRaises(RecursionDepthError):
+            asyncio.run(
+                run_fork_headless(
+                    self.store,
+                    parent_id,
+                    ForkRunSpec(prompt="Should be blocked"),
+                    current_depth=2,
+                    max_depth=2,
+                    provider=_InspectProvider(),
+                )
+            )
+        self.assertEqual(len(list((self.home / "sessions").iterdir())), 1)
+
+        # Run a real headless readonly fork (unsafe-none if host lacks seatbelt/bwrap, else native).
+        spec = ForkRunSpec(
+            prompt="Check env inside readonly fork",
+            title="RO Scout",
+            readonly=True,
+            sandbox="auto" if sys.platform == "darwin" else "unsafe-none",
+        )
+        res = asyncio.run(
+            run_fork_headless(
+                self.store,
+                parent_id,
+                spec,
+                current_depth=0,
+                max_depth=3,
+                provider=_InspectProvider(),
+            )
+        )
+        self.assertEqual(res.status, "done", res.error)
+        self.assertTrue(res.cache_shared)
+        self.assertTrue(res.readonly)
+        self.assertEqual(res.depth, 1)
+        self.assertEqual(res.response, "Env verified.")
+        self.assertEqual(res.cached_tokens, 190)
+
+        # CRITICAL INVARIANT: top [SESSION CONTEXT] header is 100% byte-identical to parent despite readonly shell!
+        self.assertEqual(captured_headers[0], parent_header)
+        # Meanwhile, the virtual ForkBoundary projected at index 2 announces the child session + readonly shell!
+        boundary_note = captured_items[0][2]
+        self.assertIsInstance(boundary_note, HarnessNote)
+        self.assertIn(f"session_id: {res.session_id}", boundary_note.content)
+        self.assertIn("shell: readonly-", boundary_note.content)
+        self.assertIn("sandbox: read-only", boundary_note.content)
+
+        # Env vars propagated per-runtime without touching global os.environ!
+        self.assertTrue(captured_tool_out)
+        self.assertIn(f"DEPTH=1 MAX=3 PARENT={parent_id} RO=1", captured_tool_out[0])
+        self.assertNotIn("BTR_DEPTH", os.environ)
+        _ = ReadOnlyShellExecutor  # silence unused import check
+
+    def test_fanout_all_partial_failure_busy_parent_and_auto_merge(self) -> None:
+        from btr.fanout import ForkRunSpec, fanout_forks, format_fanout_summary
+        from btr.shell import PosixBashExecutor
+
+        parent_id = self._create_seed_parent()
+
+        class _TaggedProvider:
+            name = "mock-fanout"
+
+            def __init__(self, model: str | None) -> None:
+                self.model = model
+
+            def set_model(self, model: str | None) -> None:
+                self.model = model
+
+            def mark_synced(self, item_count: int) -> None:
+                pass
+
+            async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
+                last_user = next(it.content for it in reversed(items) if isinstance(it, UserItem))
+                await asyncio.sleep(0.02)
+                if "FAIL" in last_user:
+                    raise RuntimeError("synthetic branch boom")
+                return TurnResult(
+                    text=f"Answer for [{last_user}] via {self.model or 'default'}",
+                    tool_calls=[],
+                    usage=Usage(input_tokens=50, cached_tokens=40, output_tokens=12),
+                    model=self.model or "default",
+                )
+
+            def cancel(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        def _pf(*, home: Path, config: Config, shell_name: str) -> Any:
+            return _TaggedProvider(config.model)
+
+        specs = [
+            ForkRunSpec(prompt="Investigate hypothesis A", title="Hyp A", model="model-a"),
+            ForkRunSpec(prompt="Investigate FAIL branch", title="Hyp Fail", model="model-b"),
+            ForkRunSpec(prompt="Investigate hypothesis C", title="Hyp C", model="model-c"),
+        ]
+
+        # 1. While parent is locked (simulating an active parent agent self-fanning out!), fanout succeeds
+        # lock-free and skips auto-merge gracefully instead of losing branch results!
+        with self.store.open(parent_id):
+            busy_res = asyncio.run(
+                fanout_forks(
+                    self.store,
+                    parent_id,
+                    specs,
+                    strategy="all",
+                    concurrency=2,
+                    merge_mode="squash",
+                    provider_factory=_pf,
+                    shell_factory=lambda _s, _sp: PosixBashExecutor(),
+                )
+            )
+        self.assertEqual([r.status for r in busy_res.results], ["done", "error", "done"])
+        self.assertIsNone(busy_res.merge_result)
+        self.assertIn("already open", busy_res.merge_skipped_reason.lower())
+
+        # 2. When parent is idle, fanout auto-merges ONLY the 2 succeeded branches via merge_many!
+        idle_res = asyncio.run(
+            fanout_forks(
+                self.store,
+                parent_id,
+                specs,
+                strategy="all",
+                concurrency=2,
+                merge_mode="pruned",
+                merge_summary="Fan-out synthesis",
+                provider_factory=_pf,
+                shell_factory=lambda _s, _sp: PosixBashExecutor(),
+            )
+        )
+        self.assertEqual([r.status for r in idle_res.results], ["done", "error", "done"])
+        self.assertIsInstance(idle_res.merge_result, session_ops.MultiMergeResult)
+        assert isinstance(idle_res.merge_result, session_ops.MultiMergeResult)
+        self.assertEqual(len(idle_res.merge_result.merged), 2)
+        summary_txt = format_fanout_summary(idle_res)
+        self.assertIn("2/3 succeeded", summary_txt)
+        self.assertIn("Auto-merged 2 branch(es)", summary_txt)
+
+    def test_fanout_speculative_race_cancels_siblings_and_releases_locks(self) -> None:
+        from btr.fanout import ForkRunSpec, fanout_forks
+        from btr.shell import PosixBashExecutor
+
+        parent_id = self._create_seed_parent()
+        cancelled_flags: list[str] = []
+
+        class _RaceProvider:
+            name = "mock-race"
+
+            def __init__(self, model: str | None) -> None:
+                self.model = model
+
+            def set_model(self, model: str | None) -> None:
+                self.model = model
+
+            def mark_synced(self, item_count: int) -> None:
+                pass
+
+            async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
+                last_user = next(it.content for it in reversed(items) if isinstance(it, UserItem))
+                if "FAST_FAIL" in last_user:
+                    await asyncio.sleep(0.01)
+                    raise RuntimeError("fast failure should NOT stop the race")
+                if "WINNER" in last_user:
+                    await asyncio.sleep(0.06)
+                    return TurnResult(
+                        text="Winning solution from branch #2!",
+                        tool_calls=[],
+                        usage=Usage(input_tokens=60, cached_tokens=50, output_tokens=20),
+                        model="fast-model",
+                    )
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    cancelled_flags.append(last_user)
+                    raise
+                return TurnResult(text="too late", tool_calls=[])
+
+            def cancel(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        specs = [
+            ForkRunSpec(prompt="FAST_FAIL hypothesis", title="FailFast"),
+            ForkRunSpec(prompt="WINNER hypothesis", title="FastWinner"),
+            ForkRunSpec(prompt="SLOW_LOSER hypothesis", title="SlowLoser"),
+        ]
+        race_res = asyncio.run(
+            fanout_forks(
+                self.store,
+                parent_id,
+                specs,
+                strategy="race",
+                concurrency=3,
+                merge_mode="squash",
+                provider_factory=lambda *, home, config, shell_name: _RaceProvider(config.model),
+                shell_factory=lambda _s, _sp: PosixBashExecutor(),
+            )
+        )
+        self.assertLess(race_res.duration_s, 3.0)
+        self.assertEqual(race_res.results[0].status, "error")
+        self.assertEqual(race_res.results[1].status, "done")
+        self.assertEqual(race_res.results[2].status, "cancelled")
+        self.assertEqual(race_res.winner_session_id, race_res.results[1].session_id)
+        self.assertTrue(cancelled_flags, "slow sibling provider should have received cancellation")
+
+        # Only the winner was merged into parent!
+        self.assertIsInstance(race_res.merge_result, session_ops.MergeResult)
+        assert isinstance(race_res.merge_result, session_ops.MergeResult)
+        self.assertEqual(race_res.merge_result.branch_session_id, race_res.winner_session_id)
+
+        # Cancelled sibling's session lock must be cleanly released (zero lock leaks!).
+        slow_sid = race_res.results[2].session_id
+        if slow_sid:
+            with self.store.open(slow_sid) as reopened:
+                self.assertEqual(reopened.session_id, slow_sid)
+
+    def test_cli_fork_run_and_fanout_end_to_end(self) -> None:
+        import io
+        from unittest import mock
+
+        from btr.cli import main as btr_main
+        from btr.fanout import FanoutResult, ForkRunResult
+
+        parent_id = self._create_seed_parent()
+
+        # 1. Test `btr fork --run "..." --merge --json` CLI wiring.
+        fake_child_res = ForkRunResult(
+            index=0,
+            session_id="20261223-200000-fake01",
+            parent_id=parent_id,
+            title="CLI Run",
+            prompt="Check auth",
+            status="done",
+            response="Auth looks clean.",
+            turns=1,
+            tool_calls=0,
+            input_tokens=40,
+            cached_tokens=35,
+            output_tokens=10,
+            duration_s=0.1,
+            cache_shared=True,
+            readonly=True,
+            depth=1,
+            model="test-model",
+            provider="mock",
+        )
+
+        async def _fake_run_fork(store: SessionStore, pid: str, spec: Any, **kwargs: Any) -> ForkRunResult:
+            self.assertEqual(pid, parent_id)
+            self.assertEqual(spec.prompt, "Check auth")
+            self.assertTrue(spec.readonly)
+            self.assertEqual(spec.model, "test-model")
+            return fake_child_res
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch("btr.branch_cli.run_fork_headless", side_effect=_fake_run_fork),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = btr_main(
+                [
+                    "--home",
+                    str(self.home),
+                    "fork",
+                    parent_id,
+                    "--run",
+                    "Check auth",
+                    "--readonly",
+                    "--model",
+                    "test-model",
+                    "--json",
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(rc, 0, err.getvalue())
+        fork_payload = json.loads(out.getvalue())
+        self.assertEqual(fork_payload["session_id"], fake_child_res.session_id)
+        self.assertEqual(fork_payload["response"], "Auth looks clean.")
+        self.assertTrue(fork_payload["readonly"])
+
+        # 2. Test `btr fanout` with `--models m1,m2 --race --prompts-file --json` spec parsing + dispatch.
+        prompts_file = self.root / "prompts.json"
+        prompts_file.write_text(
+            json.dumps([{"prompt": "Solve bug", "title": "Spec A"}]),
+            encoding="utf-8",
+        )
+        captured_specs: list[Any] = []
+        captured_strategy: list[str] = []
+
+        async def _fake_fanout(store: SessionStore, pid: str, specs: Any, **kwargs: Any) -> FanoutResult:
+            captured_specs.extend(specs)
+            captured_strategy.append(kwargs["strategy"])
+            return FanoutResult(
+                parent_id=pid,
+                strategy=kwargs["strategy"],
+                winner_session_id="20261223-200001-win001",
+                duration_s=0.2,
+                results=(
+                    ForkRunResult(
+                        index=0,
+                        session_id="20261223-200001-win001",
+                        parent_id=pid,
+                        title=specs[0].title or "b1",
+                        prompt=specs[0].prompt,
+                        status="done",
+                        response="Winner from m1",
+                        model=specs[0].model or "",
+                        cache_shared=True,
+                    ),
+                    ForkRunResult(
+                        index=1,
+                        session_id="20261223-200001-los002",
+                        parent_id=pid,
+                        title=specs[1].title or "b2",
+                        prompt=specs[1].prompt,
+                        status="cancelled",
+                        model=specs[1].model or "",
+                        cache_shared=True,
+                    ),
+                ),
+            )
+
+        out2 = io.StringIO()
+        err2 = io.StringIO()
+        with (
+            mock.patch("btr.branch_cli.fanout_forks", side_effect=_fake_fanout),
+            contextlib.redirect_stdout(out2),
+            contextlib.redirect_stderr(err2),
+        ):
+            rc2 = btr_main(
+                [
+                    "--home",
+                    str(self.home),
+                    "fanout",
+                    parent_id,
+                    "--prompts-file",
+                    str(prompts_file),
+                    "--models",
+                    "m1,m2",
+                    "--race",
+                    "--readonly",
+                    "--json",
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(rc2, 0, err2.getvalue())
+        self.assertEqual(captured_strategy, ["race"])
+        self.assertEqual([s.model for s in captured_specs], ["m1", "m2"])
+        self.assertTrue(all(s.readonly for s in captured_specs))
+        fanout_payload = json.loads(out2.getvalue())
+        self.assertEqual(fanout_payload["strategy"], "race")
+        self.assertEqual(fanout_payload["winner_session_id"], "20261223-200001-win001")
+        self.assertEqual(len(fanout_payload["results"]), 2)
 
 if __name__ == "__main__":
     unittest.main()

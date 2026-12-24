@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,7 @@ class SessionRuntime:
         injected_provider: bool = False,
         pending_title: str = "",
         resumed: bool = False,
+        extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self.store = store
         self.home = store.home
@@ -50,9 +51,12 @@ class SessionRuntime:
         self.provider_factory = provider_factory
         self._injected_provider = injected_provider
         self.resumed = resumed
+        self._extra_env: dict[str, str] = dict(extra_env) if extra_env else {}
         self._session: Session | None = session
         self._engine: TurnEngine | None = (
-            TurnEngine(session=session, provider=provider, shell=shell) if session is not None else None
+            TurnEngine(session=session, provider=provider, shell=shell, extra_env=self._extra_env)
+            if session is not None
+            else None
         )
         self._stack = contextlib.AsyncExitStack()
         self._closed = False
@@ -129,6 +133,7 @@ class SessionRuntime:
         provider_factory: ProviderFactory | None = None,
         provider: Provider | None = None,
         resumed: bool | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> SessionRuntime:
         """Bind an already-locked Ring 2 `Session` to a validated shell, provider, and `TurnEngine`."""
         try:
@@ -156,6 +161,7 @@ class SessionRuntime:
                 provider_factory=provider_factory,
                 injected_provider=(provider is not None and provider_factory is None),
                 resumed=session.resumed if resumed is None else resumed,
+                extra_env=extra_env,
             )
         except BaseException:
             session.close()
@@ -268,7 +274,12 @@ class SessionRuntime:
             )
             self._stack.callback(sess.close)
             self._session = sess
-            self._engine = TurnEngine(session=sess, provider=self.provider, shell=self.shell)
+            self._engine = TurnEngine(
+                session=sess,
+                provider=self.provider,
+                shell=self.shell,
+                extra_env=self._extra_env,
+            )
         return self._session
 
     async def run_turn(self, prompt: str) -> AsyncIterator[HarnessEvent]:

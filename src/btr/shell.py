@@ -12,12 +12,14 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from .toolbox import tool_bin_dirs
 from .types import ShellContextPaths, ShellResult
 
 __all__ = [
+    "DEFAULT_MAX_FORK_DEPTH",
     "DEFAULT_SECRET_PATTERNS",
     "MAX_READ_BYTES",
     "PosixBashExecutor",
@@ -25,15 +27,18 @@ __all__ = [
     "ShellExecutor",
     "ShellNotFoundError",
     "build_shell_env",
+    "current_fork_depth",
     "default_shell_executor",
     "failed_launch_result",
     "finalize_shell_output",
     "kill_process_tree_async",
+    "resolve_max_fork_depth",
     "truncate_middle",
     "wait_proc_with_timeout",
 ]
 
 DEFAULT_SECRET_PATTERNS = ("*KEY*", "*SECRET*", "*TOKEN*")
+DEFAULT_MAX_FORK_DEPTH = 3
 MAX_READ_BYTES = 4_000_000
 _PWSH_MAX_ENCODED_CHARS = 12_000
 
@@ -68,6 +73,40 @@ def truncate_middle(text: str, limit: int, full_path: str | None = None) -> str:
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
 
 
+def current_fork_depth(env: Mapping[str, str] | None = None) -> int:
+    """Return the current non-negative `BTR_DEPTH` nesting level (default `0`)."""
+    src = os.environ if env is None else env
+    raw = (src.get("BTR_DEPTH") or "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def resolve_max_fork_depth(
+    override: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve the active maximum nested fork depth from override, `$BTR_MAX_DEPTH`, or default."""
+    if override is not None:
+        if override < 0:
+            raise ValueError(f"max_depth must be >= 0, got {override}")
+        return override
+    src = os.environ if env is None else env
+    raw = (src.get("BTR_MAX_DEPTH") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_FORK_DEPTH
+
+
 def build_shell_env(
     *,
     home: Path,
@@ -75,8 +114,12 @@ def build_shell_env(
     session_dir: Path,
     session_id: str | None = None,
     transcript_path: Path | None = None,
+    parent_session_id: str | None = None,
+    fork_depth: int | None = None,
+    max_fork_depth: int | None = None,
     scrub_secrets: bool = False,
     extra_bin_dirs: list[Path] | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ)
     if scrub_secrets:
@@ -99,6 +142,17 @@ def build_shell_env(
     env["BTR_SESSION_DIR"] = str(session_dir)
     env["BTR_SESSION_ID"] = session_id if session_id is not None else session_dir.name
     env["BTR_TRANSCRIPT"] = str(transcript_path if transcript_path is not None else session_dir / "transcript.json")
+    if parent_session_id is not None:
+        if parent_session_id:
+            env["BTR_PARENT_SESSION_ID"] = parent_session_id
+        else:
+            env.pop("BTR_PARENT_SESSION_ID", None)
+    effective_depth = current_fork_depth(env) if fork_depth is None else max(0, int(fork_depth))
+    env["BTR_DEPTH"] = str(effective_depth)
+    if max_fork_depth is not None:
+        env["BTR_MAX_DEPTH"] = str(max(0, int(max_fork_depth)))
+    if extra_env:
+        env.update(extra_env)
     return env
 
 

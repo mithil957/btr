@@ -47,7 +47,7 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
 | **Wave 1** | Pillar 1 | Anchor-based fork/merge engine, `MergeCursor` incremental merge, strict replay validation + ID remap, `pruned` & cherry-pick & `dry_run` & `diff_branch` & `merge_many`, append-only cache-preserving merge | Done |
 | **Wave 2** | Pillar 2 | Prefix-Cache-Preserving Fork ("Zero-Cost Fork") across `Gemini`, `OpenAI-compat`, `Agy` + byte-identical prefix proofs & token-savings benchmark | Done |
 | **Wave 3** | Pillar 3a | `memory.db` DAG queries, `/tree`, `/diff`, upgraded `/merge` & `/context` (REPL + ACP), CLI `btr fork/merge/diff/tree` | Done |
-| **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, composable agent workflow) | Planned |
+| **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, speculative `--race` cancellation) | Done |
 | **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Planned |
 | **Wave 6–7** | Validation | Stress tests, edge-case fuzzing, realistic workflow benchmarks, Bitter-Lesson triage (keep vs cut for `v0.5`) | Planned |
 | **Wave 8** | Final | Full `ruff` + `ty` + `pytest` verification and final synthesis report | Planned |
@@ -104,3 +104,20 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
     - Upgraded `/fork` with `--no-cache` and `/context` with `cache_root:` and `merged:` telemetry.
   - `src/btr/branch_cli.py` & `src/btr/cli.py`: Added first-class `btr fork`, `btr diff`, `btr merge`, and `btr tree` CLI subcommands (all with `--json` output for scripting and agent self-composition).
 - **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **185 passed, 8 skipped** (14 tests in `tests/test_fork_merge_lab.py`).
+
+
+### Wave 4 — Headless Fork-and-Run, OS Read-Only Sandbox, Recursion Guard, & Speculative Parallel Fan-Out
+- **Design & Key Discovery:**
+  - **Cache-preserving `--readonly` forks (`cache_origin_shell` pinning):** A subtle cache-bust hazard surfaced during Wave 4 design: changing `shell_name` from `bash -c` to `readonly-seatbelt bash -c` on a forked scout would alter line 4 of `[SESSION CONTEXT]` and invalidate 100% of the ancestor KV prefix cache! Pinning `SessionMeta.cache_origin_shell` in `format_session_header()` while announcing `shell:` + `sandbox: read-only` inside the projected virtual `ForkBoundary` note achieves **both** 100% byte-identical prompt prefix sharing **and** full agent self-awareness of the read-only sandbox.
+  - **Concurrency-safe per-runtime env propagation:** `TurnEngine` and `SessionRuntime` now accept per-instance `extra_env` (never mutating process-global `os.environ`), injecting `BTR_DEPTH`, `BTR_MAX_DEPTH`, and `BTR_PARENT_SESSION_ID` cleanly across concurrent `asyncio.gather` branches.
+- **Changes:**
+  - `src/btr/readonly_shell.py`: New fail-closed `ReadOnlyShellExecutor` reusing `dream_shell.py` OS sandbox primitives (`seatbelt` on macOS, `bwrap` on Linux). Denies writes everywhere outside `<session_dir>` and `<session_dir>/.ro_scratch`, blocks credential paths (`~/.ssh`, `~/.aws`, `~/.btr/auth.json`), scrubs secret env vars, and blocks outbound network by default (`--allow-network` optional).
+  - `src/btr/fanout.py`:
+    - `check_fork_depth()` + `RecursionDepthError` enforcing `BTR_DEPTH < BTR_MAX_DEPTH` (default `3`) before spawning any child branch.
+    - `run_fork_headless()` for lock-free self-forking (`store.open_readonly(parent_id)` -> `session_ops.fork()` -> `SessionRuntime.from_session()`) with per-branch overrides (`model`, `provider`, `reasoning_effort`, `max_turns`, `readonly`, `timeout_s`).
+    - `fanout_forks()` supporting bounded concurrency (`asyncio.Semaphore`), partial failure isolation, **`strategy="all"`** (parallel map-reduce), and **`strategy="race"`** (speculative race: immediately cancels slower siblings on first `status="done"` result, deterministically awaits `runtime.aclose()` to release locks & kill subprocess trees, while ignoring fast failures so other branches can still win!), plus optional `auto_merge_branches()` (`squash` / `pruned` / `replay`, gracefully skipping if parent is locked by an active agent).
+  - `src/btr/branch_cli.py` & `src/btr/cli.py`:
+    - Upgraded `btr fork` with `--run/-p`, `--readonly`, `--sandbox`, `--allow-network`, `--provider`, `--model`, `--reasoning-effort`, `--max-turns`, `--timeout`, `--max-depth`, `--merge [squash|pruned|replay]`, `--merge-summary`, and `--json`.
+    - Added `btr fanout` subcommand (`-p` repeatable, `--prompts-file` JSON/text, `--models m1,m2`, `--titles`, `--concurrency`, `--race`, `--readonly`, `--merge`, `--json`).
+    - Upgraded `btr merge` to open branch sessions via `store.open_readonly()` so merging never contends on branch locks.
+- **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **190 passed, 8 skipped** (19 tests in `tests/test_fork_merge_lab.py`, including live macOS Seatbelt OS read-only enforcement, byte-identical `--readonly` cache prefix verification, `BTR_DEPTH` guard, busy-parent graceful merge skip, and speculative `--race` sibling cancellation & lock cleanup).

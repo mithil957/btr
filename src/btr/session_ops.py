@@ -270,6 +270,7 @@ def fork(
     *,
     preserve_cache: bool = True,
     workdir: Path | str | None = None,
+    shell_name: str | None = None,
 ) -> Session:
     """Clone *session*'s current transcript and config into a new independent locked `Session`."""
     base_title = session.meta.title or session.session_id
@@ -279,13 +280,14 @@ def fork(
     if workdir is not None:
         fork_cfg = fork_cfg.with_overrides(workdir=str(Path(workdir).expanduser().resolve()))
 
+    effective_shell = shell_name if shell_name is not None else session.meta.shell
     forked = store.create(
         fork_cfg,
         initial_items=session.transcript.items,
         parent_id=session.session_id,
         title=fork_title,
         provider=session.meta.provider,
-        shell=session.meta.shell,
+        shell=effective_shell,
     )
     # If the source session was snapshotted mid-tool-call (e.g. an active agent self-forking via shell),
     # close any open tool calls ONLY in the newly created child copy so its transcript is API-valid
@@ -300,13 +302,16 @@ def fork(
     fork_anchors = tuple(_item_anchor_token(it) for it in forked.transcript.items)
     cache_origin_sid = ""
     cache_origin_wd = ""
+    cache_origin_shell = ""
     fork_bounds: tuple[ForkBoundary, ...] = ()
     if preserve_cache and fork_item_index > 0:
         cache_origin_sid = session.meta.cache_origin_session_id or session.session_id
         cache_origin_wd = session.meta.cache_origin_workdir or str(session.workdir)
+        cache_origin_shell = session.meta.cache_origin_shell or session.meta.shell
         inherited_bounds = tuple(
             b for b in session.meta.fork_boundaries if b.item_index <= fork_item_index
         )
+        boundary_shell = effective_shell if (effective_shell and effective_shell != cache_origin_shell) else ""
         fork_bounds = (
             *inherited_bounds,
             ForkBoundary(
@@ -314,6 +319,7 @@ def fork(
                 parent_id=session.session_id,
                 session_id=forked.session_id,
                 workdir=str(forked.workdir),
+                shell=boundary_shell,
             ),
         )
 
@@ -323,6 +329,7 @@ def fork(
         fork_anchor_ids=fork_anchors,
         cache_origin_session_id=cache_origin_sid,
         cache_origin_workdir=cache_origin_wd,
+        cache_origin_shell=cache_origin_shell,
         fork_boundaries=fork_bounds,
         turn=session.meta.turn,
         model_calls=session.meta.model_calls,

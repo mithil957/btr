@@ -19,7 +19,7 @@ from typing import Any
 
 from . import __version__
 from .acp import main as acp_main
-from .branch_cli import cmd_diff, cmd_fork, cmd_merge, cmd_tree
+from .branch_cli import cmd_diff, cmd_fanout, cmd_fork, cmd_merge, cmd_tree
 from .commands import SHARED_SLASH_COMMANDS, dispatch_slash_command
 from .config import ensure_home, load_config, memory_db_path
 from .ctx import main as ctx_main
@@ -605,7 +605,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr fork`, `btr diff`, `btr merge`, `btr tree`, `btr acp`, `btr dream`, `btr import`, `btr mem`, `btr ctx`, `btr view`, `btr toolbox`, `btr sessions`."
+            "Subcommands: `btr fork`, `btr fanout`, `btr diff`, `btr merge`, `btr tree`, `btr acp`, `btr dream`, `btr import`, `btr mem`, `btr ctx`, `btr view`, `btr toolbox`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -644,7 +644,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"acp", "dream", "mem", "ctx", "view", "toolbox", "import", "sessions", "fork", "diff", "merge", "tree"})
+_SUBCOMMANDS = frozenset({"acp", "dream", "mem", "ctx", "view", "toolbox", "import", "sessions", "fork", "fanout", "diff", "merge", "tree"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
@@ -732,6 +732,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _cmd_sessions(sub_argv, default_home=pre_home)
             case "fork":
                 return cmd_fork(sub_argv, default_home=pre_home)
+            case "fanout":
+                return cmd_fanout(sub_argv, default_home=pre_home)
             case "diff":
                 return cmd_diff(sub_argv, default_home=pre_home)
             case "merge":
