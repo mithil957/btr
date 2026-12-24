@@ -51,7 +51,7 @@ class TestToolbox(unittest.TestCase):
     def test_discovers_builtin_and_user_tools(self) -> None:
         tools = discover_tools(home=self.home)
         names = {t.name for t in tools}
-        self.assertTrue({"mem", "toolbox", "hello_tool"}.issubset(names))
+        self.assertTrue({"mem", "toolbox", "ctx", "view", "btr", "hello_tool"}.issubset(names))
 
     def test_builtin_shims_use_btr_python_with_pinned_fallback(self) -> None:
         shims = ensure_builtin_shims(home=self.home)

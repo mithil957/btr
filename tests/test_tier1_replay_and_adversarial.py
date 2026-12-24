@@ -259,7 +259,7 @@ class TestTier1AdversarialAndFuzzing(unittest.TestCase):
                 store.open("lock-gate")
 
             # 5. Built-in TOOL.md files are packaged via importlib.resources (wheel-safe).
-            for tool_name in ("mem", "toolbox"):
+            for tool_name in ("mem", "toolbox", "ctx", "view", "btr"):
                 doc = importlib.resources.files("btr").joinpath("builtin_tools").joinpath(tool_name).joinpath("TOOL.md")
                 self.assertIn(tool_name, doc.read_text(encoding="utf-8"))
 

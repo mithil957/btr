@@ -22,6 +22,9 @@ tags: [memory, sqlite, fts5, search, history, dreams]
 - `mem session <session_id> [--source <src>] [--tail N] [--user-only] [--limit 200] [--max-chars 0] [--json] [--pretty]`
   Read a session's chronological timeline cleanly without hand-writing SQL. Supports exact session IDs or unambiguous prefixes.
 
+- `mem tree [session_id] [--all] [--limit 200] [--json] [--pretty]`
+  Show the fork/merge session lineage DAG read-only (auto-focuses `$BTR_SESSION_ID`; supports exact IDs or unambiguous prefixes/suffixes).
+
 - `mem query "<SELECT ...>" [--limit 200] [--format json|jsonl|tsv|table|pretty] [--timeout 10]`
   Execute arbitrary read-only SQL queries (including `WITH RECURSIVE` graph traversals and `json_each` / `json_extract`) against `dreams`, `dreams_fts`, `sessions`, `events`, and `events_fts`. Defaults to compact single-line JSON (`--format json`); use `jsonl` or `tsv` for ultra-compact tables, or `pretty` for indented JSON.
 

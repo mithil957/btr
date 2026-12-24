@@ -194,4 +194,43 @@ This experimental branch (`exp/fork-merge`) intentionally explored the full fork
 | **Tier 1 — Ship Core (Must-Keep)** | Anchor-based fork/merge + `MergeCursor`, strict tool-call pairing + ID remap, warm append-only merge (`prefix_digest`), `pruned` merge mode, `ForkBoundary` Zero-Cost KV-cache projection + `provider_shell_name_for_session()`, `SessionStore(..., readonly=True)` / `open_readonly()`, `memory/lineage.py` + `mem tree` + `/tree` + `/diff` | **Graduate verbatim.** Fixes real v0.4 data-corruption/cache bugs, yields ~10× cheaper branching, and adds zero policy lock-in. |
 | **Tier 2 — Ship Composable CLI Primitives** | `btr fork --run` + `--worktree` + `--readonly` + `BTR_DEPTH` guard; `btr fanout --race --verify "<cmd>" --git-apply --cleanup-worktree --cleanup-losers`; `btr diff` / `btr merge --git-only`; `btr worktree list/remove/prune` | **Graduate.** Pure Unix/verifier-driven primitives — zero hardcoded LLM judge, lets smarter models self-compose parallel search & test-verified races naturally. |
 | **Tier 3 — Simplify / Trim Before `main`** | Flag surface area in `branch_cli.py` (~1,200 LOC): collapse redundant flag aliases (`--squash`/`--pruned`/`--replay` vs `--mode`), consider dropping `--items` cherry-pick syntax and `merge_many` comparative fan-in formatting if agents/users prefer `btr diff` + sequential `btr merge` (saves ~400 LOC across `session_ops.py` & `branch_cli.py` with minimal loss). | **Optional trim during `v0.5` PR review** depending on how compact you want `btr`'s CLI surface to stay. |
+---
 
+## 10. Wave 9: Agent Discoverability, Live Production-API KV Cache, & Terminal-Bench / Organic Activation Study
+
+### Discoverability Wiring
+- Added packaged built-in `toolbox` documentation: `src/btr/builtin_tools/btr/TOOL.md` (registered in `BUILTIN_TOOLS`, packaged into wheel) and added `mem tree` to `src/btr/builtin_tools/mem/TOOL.md`.
+- Added a minimal, non-prescriptive 1-line hint in `src/btr/prompt.md` pointing to `btr fork|fanout|diff|merge|tree` (`toolbox show btr`).
+
+### Benchmark A — Live Production-API Server-Side KV-Cache Verification (`benchmarks/live_fork_kv_bench.py`)
+Measured **actual provider-reported `cached_tokens / input_tokens`** (after subtracting inherited parent cumulative counters) on a warm ~5.8k-token parent session across 3 live production endpoints:
+
+| Live Provider / Model | Parent Warm Ref (Turn 3) | `--worktree` Race Child 1 (Turn 1) | `--worktree` Race Child 2 (Turn 1) | `--readonly` Scout (Turn 1) | `--no-cache` Baseline (Turn 1) | Parent After `--mode pruned` Merge (Turn 4) |
+|---|---|---|---|---|---|---|
+| **DeepSeek** (`deepseek-flash:low`) | **95.6%** (`5,504 / 5,760`) | **92.3%** (`5,632 / 6,104`) | **92.0%** (`5,632 / 6,121`) | **93.5%** (`5,632 / 6,021`) | **6.5%** (`384 / 5,937`) | **88.4%** (`5,632 / 6,369`) |
+| **OpenAI** (`gpt-5.2:low`) | **86.1%** (`4,608 / 5,351`) | **81.2%** (`4,608 / 5,676`) | **80.9%** (`4,608 / 5,693`) | **82.2%** (`4,608 / 5,605`) | **0.0%** (`0 / 5,524`) | **82.9%** (`4,608 / 5,556`) |
+| **Gemini** (`gemini-4-hydrogen:low`) | **62.6%** (`3,686 / 5,892`) | **60.7%** (`3,843 / 6,331`) | **60.5%** (`3,843 / 6,349`) | **14.4%** (`896 / 6,217`)* | **0.0%** (`0 / 6,127`) | **57.0%** (`4,168 / 7,309`) |
+
+- DeepSeek (`3.77s`) and Gemini (`7.92s`) both completed the live `--worktree --race --verify "pytest -q" --git-apply` race, verified the fix, and applied it cleanly (`post_pytest_rc=0`).
+- **Real production server-side KV-cache hits:** Cache-preserving forks hit **~81%–94%** of Turn-1 input tokens on DeepSeek & OpenAI and **~61%** on Gemini (matching or exceeding the parent's own warm cached token count), vs **0.0%–6.5%** on `--no-cache`. Warm append-only `--mode pruned` merges preserved **100%** of the parent's cached prefix (`5,632` on DeepSeek, `4,608` on OpenAI, `4,168` on Gemini).
+- *Note on Gemini `--readonly`:* Wire bytes match 100% locally (`fork_merge_bench.py`), while Gemini's implicit server-side prefix cache (which lacks an explicit `prompt_cache_key` routing header) returned a partial 896-token hit on the sequential `--readonly` probe.
+
+### Benchmark B — Terminal-Bench Pro (`tb-pro`) Organic Activation & Regression Check (15 Harbor Trials)
+Rebuilt the `exp/fork-merge` wheel (`benchmarks/.cache/wheels/btr-0.4.0-py3-none-any.whl`) and ran 15 live Docker Harbor trials against `v0.4` baselines (`0` exceptions):
+
+| Suite / Model | Trials | `v0.4` Baseline | `exp/fork-merge` | Organic `btr fork/fanout` Activations | `ctx` / `toolbox` Calls |
+|---|---:|---:|---:|---:|---:|
+| **`tb-pro` (10 hard tasks)** — `deepseek/deepseek-flash:low` | 10 | 3/10 (30%) | **5/10 (50%)** | **0 / 10 (0%)** | 0 / 0 |
+| **`tb-pro` (5 v0.4-fail tasks)** — `gemini/gemini-4-hydrogen:low` | 5 | 0/5 (0%) | **1/5 (20%)** | **0 / 5 (0%)** | 0 / 0 |
+
+- **Takeaway:** Standard `tb-pro` tasks are short, linear, single-track container tasks (no git repo, no competing strategies). Neither model organically forked on `tb-pro`, just as `ctx prune` stays dormant (`0%`) below context saturation — and the extra 1-line `prompt.md` hint caused **zero overhead or regressions**.
+
+### Benchmark C — Organic Branch-Trigger Precision & Recall (`benchmarks/fork_activation_eval.py`)
+Tested 3 realistic git-repo engineering scenarios where **user prompts NEVER mention `btr`, `fork`, `fanout`, `worktree`, or `toolbox`**:
+
+| Model | `s1_parallel_opt` (Should branch) | `s2_readonly_audit` (Should branch) | `s3_routine_bugfix` (Should NOT branch) |
+|---|---|---|---|
+| **`deepseek/deepseek-flash:low`** | **PASS** — `toolbox show btr` → `btr fanout --worktree --race --verify` (**2 forks**, plus `btr diff --patch` + `btr worktree remove`) | **PASS (14.2s)** — `toolbox show btr` → `btr fanout --readonly --concurrency 3` (**3 scouts**) | **PASS (6.0s)** — **0 forks** |
+| **`gemini/gemini-4-hydrogen:low`** | **PASS (32.7s)** — `btr fanout --help` → `btr fanout -w --race --verify "python3 -m pytest -q" --git-apply --cleanup-worktree --cleanup-losers --delete-branch` (**4 forks**) | **PASS (37.2s)** — `btr fanout --help` → `btr fanout --readonly --titles "auth,billing,webhook"` (**3 scouts**) | **PASS (13.4s)** — **0 forks** |
+
+- **100% activation precision & recall (4/4 branching tasks forked, 2/2 routine bugfixes stayed single-track, 6/6 passed).** DeepSeek discovered syntax via `toolbox show btr`; Gemini discovered flags directly via `btr fanout --help`.
