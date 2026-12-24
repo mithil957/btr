@@ -1,0 +1,69 @@
+# `btr` Fork & Merge Experimental Lab (`exp/fork-merge`)
+
+> Experimental branch exploring Git-grade **Fork + Merge** workflows for minimal Bitter-Lesson coding agents.
+> Baseline: `btr v0.4.0` (`8c8e89a`, 171 tests passing).
+
+---
+
+## 1. Forensic Audit of Baseline (`v0.4.0`) Fork & Merge
+
+Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.py`, `providers/{gemini,openai_compat,agy}.py`, and `memory/{store,reader}.py` uncovered **5 concrete bugs & structural gaps**:
+
+1. **Bug 1 — Index-only fork slicing silently drops post-fork items when a branch prunes/deletes earlier items (`session_ops.py:185-192`).**
+   - `_resolve_fork_point()` checks `lcp = _common_prefix_len(target, branch)` and falls back to `branch.meta.fork_item_index` whenever `lcp == 0`.
+   - If a branch deletes items `0..2` before its fork point (e.g. via transcript editing), `lcp == 0` triggers the fallback to the stale integer `fork_item_index`, silently dropping post-fork turns!
+   - Grandchild merges (`S0 -> B1 -> B2`, merge `B2` into `S0`) fail completely if either endpoint edited item `0`.
+   - **Fix:** Anchor-based fork-point resolution (`SessionMeta.fork_anchor_ids`) + target item-ID membership LCA matching.
+
+2. **Bug 2 — No incremental merge cursor (duplicate merges & API-breaking duplicate `call_id`s).**
+   - Calling `merge(target, branch)` twice duplicates the entire divergence slice (and in `replay` mode injects duplicate `tool_call` IDs into `target`, breaking strict OpenAI/Gemini APIs).
+   - Continuing work on a branch after a first merge and merging again re-merges already-folded history instead of only new turns.
+   - **Fix:** Per-target `MergeCursor` bookmarks in `SessionMeta.merged_branches` supporting incremental re-merge, up-to-date detection, rewind fallback, and explicit `force=True` with safe ID remapping.
+
+3. **Bug 3 — Incomplete replay pairing validation (`session_ops.py:210-237`).**
+   - `_validate_replay_pairing()` allows a divergence `ToolResultItem` referencing an already-answered pre-fork `call_id` from `target` (creating an orphan tool result!).
+   - Does not reject duplicate `ToolResultItem`s for the same `call_id`, out-of-order `ToolResultItem` before its `AssistantItem`, or `call_id` collisions with `target`.
+   - Replays noisy branch `[btr] turn N | context ...` harness meter lines into `target`.
+   - **Fix:** Strict chronological 1:1 pairing validation inside `divergence`, collision-safe `item.id`/`call_id` remapping, and optional meter stripping (`strip_meters=True`).
+
+4. **Bug 4 — Both `/fork` and `/merge` unnecessarily bust prompt KV-caches!**
+   - **On `/fork`:** `format_session_header()` puts `session_id` and `transcript_path` at the very top of `systemInstruction` / `messages[0]` / byte 0 of `agy`, and `openai_compat.py` sets `prompt_cache_key = session_id`. Every fork immediately invalidates 100% of the shared prompt prefix cache (potentially 50k–200k tokens!).
+   - **On `/merge`:** `merge()` calls `target.replace_transcript(...)`, bumping `transcript.version += 1`. `TurnEngine._sync_before_turn()` sees the version bump, kills warm `AgyProvider` subprocesses (`await provider.close()`), sets `reset=True`, and clears `GeminiHttpProvider._thought_signatures` — even though merge is strictly **append-only**!
+   - **Fix:**
+     - **Append-only merge:** `TranscriptManager.append_items()` + `Session.append_transcript()` + prefix-digest verification in `TurnEngine._sync_before_turn()` (zero subprocess restart, warm delta streaming on `AgyProvider`, preserved `_thought_signatures` on `Gemini`).
+     - **Prefix-Cache-Preserving Fork ("Zero-Cost Fork"):** Preserve `cache_origin_session_id` & `cache_origin_workdir` in the prefix header + `prompt_cache_key`, and project a virtual fork-boundary `HarnessNote` announcing the new `session_id` / `transcript_path` / `workdir` at `items[fork_idx]` in `TurnEngine._items_for_provider()` without polluting `transcript.json` or future merge slices!
+
+5. **Gap 5 — Missing Git-like inspection, intermediate merge modes, headless fan-out, and code+context isolation.**
+   - Only binary `squash` vs `replay` (missing **`pruned`** replay, **cherry-pick** `--items`, **`--dry-run`**, **`diff_branch`**, **multi-branch fan-in**, and **DAG `/tree`**).
+   - No CLI subcommands (`btr fork`, `btr merge`, `btr diff`, `btr tree`) or headless parallel fork-and-run (`--run` / fan-out with `BTR_DEPTH` guard and optional read-only OS sandbox).
+   - Session forks share the same working tree on disk — parallel coding branches can clobber each other without optional **`git worktree` coupling**.
+
+---
+
+## 2. Experimental Pillars & Wave Plan
+
+| Wave | Pillar | Goal | Status |
+|---|---|---|---|
+| **Wave 1** | Pillar 1 | Anchor-based fork/merge engine, `MergeCursor` incremental merge, strict replay validation + ID remap, `pruned` & cherry-pick & `dry_run` & `diff_branch` & `merge_many`, append-only cache-preserving merge | Done |
+| **Wave 2** | Pillar 2 | Prefix-Cache-Preserving Fork ("Zero-Cost Fork") across `Gemini`, `OpenAI-compat`, `Agy` + byte-identical prefix proofs & token-savings benchmark | Planned |
+| **Wave 3** | Pillar 3a | `memory.db` DAG queries, `/tree`, `/diff`, upgraded `/merge` & `/context` (REPL + ACP), CLI `btr fork/merge/diff/tree` | Planned |
+| **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, composable agent workflow) | Planned |
+| **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Planned |
+| **Wave 6–7** | Validation | Stress tests, edge-case fuzzing, realistic workflow benchmarks, Bitter-Lesson triage (keep vs cut for `v0.5`) | Planned |
+| **Wave 8** | Final | Full `ruff` + `ty` + `pytest` verification and final synthesis report | Planned |
+
+---
+
+## 3. Experiment Log
+
+### Wave 1 — Bulletproof Anchor-Based Fork/Merge Engine & Append-Only Warm Merge
+- **Changes:**
+  - `src/btr/types.py`: Added `MergeCursor` dataclass and backward-compatible `SessionMeta` fields (`fork_anchor_ids`, `cache_origin_session_id`, `cache_origin_workdir`, `merged_branches`).
+  - `src/btr/transcript.py` & `src/btr/session.py`: Added `TranscriptManager.prefix_digest()`, `TranscriptManager.append_items()`, and `Session.append_transcript()` (append-only, leaves `transcript.version` untouched).
+  - `src/btr/engine.py`: Upgraded `TurnEngine._sync_before_turn()` to verify prefix stability (`version`, `synced_len`, `prefix_digest`) so append-only merges keep warm providers (`AgyProvider`) alive and stream delta-only without clearing `GeminiHttpProvider._thought_signatures`.
+  - `src/btr/session_ops.py`:
+    - Anchor-based `_resolve_fork_point()` resilient to branch prefix deletions, target pruning, rewinds, sibling merges, and multi-hop grandchild LCA merges.
+    - Incremental `MergeCursor` tracking (blocks duplicate merges, slices only newly added branch turns on subsequent merges, recovers cleanly after branch rewinds, supports explicit `force=True` with collision-safe `item.id`/`call_id` remapping).
+    - Strict chronological 1:1 tool-call pairing validation (rejects pre-fork orphan tool results, duplicate tool results, and out-of-order results) + automatic `[btr] turn N | context ...` meter stripping (`strip_meters=True`).
+    - Added **`mode="pruned"`** (keeps reasoning & tool calls verbatim while compacting bulky `ToolResultItem`s into memory/path pointers), **cherry-pick `items_spec`** (with automatic tool-call/result pair closure), **`dry_run=True`**, **`diff_branch()`**, and **`merge_many()`** (fan-in comparative synthesis).
+- **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **179 passed, 8 skipped** (8 new Wave 1 tests in `tests/test_fork_merge_lab.py`).

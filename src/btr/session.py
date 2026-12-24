@@ -257,6 +257,12 @@ class Session:
                 "provider": self.meta.provider,
                 "shell": self.meta.shell,
                 "provider_session_ids": list(self.meta.provider_session_ids),
+                **({"fork_item_index": self.meta.fork_item_index} if self.meta.fork_item_index is not None else {}),
+                **(
+                    {"cache_origin_session_id": self.meta.cache_origin_session_id}
+                    if self.meta.cache_origin_session_id
+                    else {}
+                ),
                 **({"is_dream": True} if self.memory_source == "btr-dream" else {}),
             },
         )
@@ -331,6 +337,19 @@ class Session:
     def list_user_turns(self) -> list[tuple[int, str]]:
         """Return 1-based `(turn_number, preview)` pairs for user prompts in `transcript.json`."""
         return [(i + 1, preview) for i, (_, preview) in enumerate(self.transcript.user_turn_indices())]
+
+    def append_transcript(
+        self,
+        items: Sequence[TranscriptItem],
+        *,
+        reason: str,
+        event_type: EventType | str = EventType.HARNESS_NOTE,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Append items at the tail without mutating prior prefix, promote `last_good`, and log an event."""
+        self.transcript.append_items(items)
+        self.record_event(event_type, role="harness", content=reason, payload=payload)
+        self.save_state()
 
     def replace_transcript(
         self,

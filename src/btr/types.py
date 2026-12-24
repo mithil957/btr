@@ -333,6 +333,46 @@ class EventRecord:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class MergeCursor:
+    """Incremental merge bookmark recording how far a branch has been folded into a target session."""
+
+    branch_session_id: str
+    mode: str
+    last_merged_item_id: str = ""
+    last_merged_index: int = 0
+    merged_items: int = 0
+    merged_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "branch_session_id": self.branch_session_id,
+            "mode": self.mode,
+            "last_merged_item_id": self.last_merged_item_id,
+            "last_merged_index": self.last_merged_index,
+            "merged_items": self.merged_items,
+            "merged_at": self.merged_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        branch_id = str(data.get("branch_session_id") or "").strip()
+        if not branch_id:
+            raise ValueError("MergeCursor requires a non-empty branch_session_id")
+        raw_idx = data.get("last_merged_index", 0)
+        idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0 else 0
+        raw_cnt = data.get("merged_items", 0)
+        cnt = raw_cnt if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0 else 0
+        return cls(
+            branch_session_id=branch_id,
+            mode=str(data.get("mode") or "squash"),
+            last_merged_item_id=str(data.get("last_merged_item_id") or ""),
+            last_merged_index=idx,
+            merged_items=cnt,
+            merged_at=str(data.get("merged_at") or ""),
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionMeta:
     """Persisted metadata stored in `<session_dir>/.state/meta.json`."""
 
@@ -340,6 +380,10 @@ class SessionMeta:
     workdir: str
     parent_id: str = ""
     fork_item_index: int | None = None
+    fork_anchor_ids: tuple[str, ...] = ()
+    cache_origin_session_id: str = ""
+    cache_origin_workdir: str = ""
+    merged_branches: tuple[MergeCursor, ...] = ()
     title: str = ""
     provider: str = ""
     shell: str = ""
@@ -383,6 +427,14 @@ class SessionMeta:
         }
         if self.fork_item_index is not None:
             d["fork_item_index"] = self.fork_item_index
+        if self.fork_anchor_ids:
+            d["fork_anchor_ids"] = list(self.fork_anchor_ids)
+        if self.cache_origin_session_id:
+            d["cache_origin_session_id"] = self.cache_origin_session_id
+        if self.cache_origin_workdir:
+            d["cache_origin_workdir"] = self.cache_origin_workdir
+        if self.merged_branches:
+            d["merged_branches"] = [c.to_dict() for c in self.merged_branches]
         return d
 
     @classmethod
@@ -400,11 +452,30 @@ class SessionMeta:
             if isinstance(raw_fork_idx, int) and not isinstance(raw_fork_idx, bool) and raw_fork_idx >= 0
             else None
         )
+        raw_anchors = data.get("fork_anchor_ids") or ()
+        anchors = (
+            tuple(str(x) for x in raw_anchors if isinstance(x, str) and x)
+            if isinstance(raw_anchors, (list, tuple))
+            else ()
+        )
+        raw_cursors = data.get("merged_branches") or ()
+        cursors: list[MergeCursor] = []
+        if isinstance(raw_cursors, (list, tuple)):
+            for raw_c in raw_cursors:
+                if isinstance(raw_c, Mapping):
+                    try:
+                        cursors.append(MergeCursor.from_dict(raw_c))
+                    except ValueError:
+                        continue
         return cls(
             session_id=str(data.get("session_id") or ""),
             workdir=str(data.get("workdir") or ""),
             parent_id=str(data.get("parent_id") or ""),
             fork_item_index=fork_idx,
+            fork_anchor_ids=anchors,
+            cache_origin_session_id=str(data.get("cache_origin_session_id") or ""),
+            cache_origin_workdir=str(data.get("cache_origin_workdir") or ""),
+            merged_branches=tuple(cursors),
             title=str(data.get("title") or ""),
             provider=str(data.get("provider") or ""),
             shell=str(data.get("shell") or ""),

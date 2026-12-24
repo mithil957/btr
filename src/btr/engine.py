@@ -95,16 +95,17 @@ class TurnEngine:
         self._has_called_provider = False
         self._model_synced = False
         self._synced_model: str | None = None
-        self._synced_transcript_state: tuple[int, str, int] | None = None
+        self._synced_transcript_state: tuple[int, int, str] | None = None
 
     def cancel(self) -> None:
         """Best-effort immediate cancellation of any active provider call or shell subprocess."""
         self.provider.cancel()
         self.shell.cancel()
 
-    def _transcript_fingerprint(self) -> tuple[int, str, int]:
+    def _transcript_fingerprint(self) -> tuple[int, int, str]:
         t = self.session.transcript
-        return (t.version, t.saved_sha, len(t.items))
+        n = len(t.items)
+        return (t.version, n, t.prefix_digest(n))
 
     async def _sync_model_state(self) -> None:
         cfg_model = self.session.config.model
@@ -123,12 +124,19 @@ class TurnEngine:
 
     async def _sync_before_turn(self) -> None:
         await self._sync_model_state()
-        cur_state = self._transcript_fingerprint()
-        if self._synced_transcript_state is not None and cur_state != self._synced_transcript_state:
-            if self._has_called_provider:
-                await self.provider.close()
-            self._need_reset = True
-            self._synced_transcript_state = cur_state
+        if self._synced_transcript_state is not None:
+            synced_ver, synced_len, synced_prefix_sha = self._synced_transcript_state
+            t = self.session.transcript
+            prefix_intact = (
+                t.version == synced_ver
+                and len(t.items) >= synced_len
+                and t.prefix_digest(synced_len) == synced_prefix_sha
+            )
+            if not prefix_intact:
+                if self._has_called_provider:
+                    await self.provider.close()
+                self._need_reset = True
+            self._synced_transcript_state = self._transcript_fingerprint()
 
     def _handle_edit(self, edit: EditEvent | None) -> HarnessEvent | None:
         if edit is None:

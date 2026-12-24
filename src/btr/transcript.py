@@ -331,6 +331,26 @@ class TranscriptManager:
         self.save(mark_good=True)
         return True
 
+    def prefix_digest(self, count: int) -> str:
+        """Return a deterministic SHA-256 digest of the first *count* items for prefix-stability checks."""
+        if count <= 0:
+            return sha256_bytes(b"[]")
+        payload = json.dumps(
+            [it.to_dict() for it in self.items[:count]],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return sha256_bytes(payload)
+
+    def append_items(self, items: Sequence[TranscriptItem]) -> None:
+        """Append items strictly at the tail without mutating prior prefix or bumping `version`."""
+        if not items:
+            return
+        self.items.extend(items)
+        self.edited_pending = False
+        self._pending_user = None
+        self.save(mark_good=True)
+
     def replace_items(self, items: Sequence[TranscriptItem]) -> None:
         """Replace all transcript items, advance `version`, and persist both active and `last_good`."""
         self.items = list(items)
