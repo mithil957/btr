@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -24,6 +26,8 @@ from btr.types import (
     AssistantItem,
     Attachment,
     HarnessNote,
+    ProviderKind,
+    ShellKind,
     ToolCall,
     ToolResultItem,
     TranscriptItem,
@@ -604,6 +608,288 @@ class TestWave2PrefixCachePreservingFork(unittest.TestCase):
                     )
 
         asyncio.run(_drive())
+
+class TestWave3DagSlashAndCli(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "btr_home"
+        self.workdir = self.tmp / "repo"
+        self.workdir.mkdir()
+        self.store = SessionStore(self.home)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _cfg(self) -> Config:
+        return Config(workdir=str(self.workdir), provider=ProviderKind.GEMINI, shell=ShellKind.BASH)
+
+    def _seed_parent(self, sid: str = "root-1", title: str = "Root Investigation") -> str:
+        with self.store.create(self._cfg(), session_id=sid, title=title) as s:
+            s.transcript.append_user("Investigate auth caching")
+            s.transcript.append_assistant("Read auth.py and found token store.")
+            s.transcript.save(mark_good=True)
+            s.sync_memory_session()
+        return sid
+
+    def test_session_tree_dag_merge_badges_and_cycle_safety(self) -> None:
+        from btr.memory import MemoryReader, build_session_tree, format_session_tree
+
+        root_id = self._seed_parent()
+        with self.store.open(root_id) as root:
+            with session_ops.fork(self.store, root, title="Try JWT") as b1:
+                b1_id = b1.session_id
+                b1.transcript.append_user("Test JWT")
+                b1.transcript.append_assistant("JWT works cleanly", tool_calls=(ToolCall(id="c_j", name="shell", command="pytest", description="run pytest"),))
+                b1.transcript.append_tool_result("c_j", command="pytest", exit_code=0, output="X" * 900)
+                b1.transcript.append_assistant("JWT verified")
+                b1.transcript.save(mark_good=True)
+                with session_ops.fork(self.store, b1, title="JWT Clock Skew") as g1:
+                    g1_id = g1.session_id
+                    g1.transcript.append_user("Check clock skew")
+                    g1.transcript.append_assistant("30s leeway handles drift")
+                    g1.transcript.save(mark_good=True)
+            with session_ops.fork(self.store, root, title="Try Cookies") as b2:
+                b2_id = b2.session_id
+                b2.transcript.append_user("Test Cookies")
+                b2.transcript.append_assistant("Cookies need CSRF")
+                b2.transcript.save(mark_good=True)
+
+            with self.store.open(b1_id) as b1:
+                session_ops.merge(root, b1, mode="pruned")
+
+            tree = root.session_tree()
+            rendered = format_session_tree(tree, current_session_id=root_id)
+
+        self.assertIn(root_id, rendered)
+        self.assertIn(b1_id, rendered)
+        self.assertIn(g1_id, rendered)
+        self.assertIn(b2_id, rendered)
+        self.assertIn("✓ merged (pruned)", rendered)
+        self.assertIn("(unmerged)", rendered)
+        self.assertIn("cache", rendered)
+
+        # Read-only MemoryReader returns the same tree starting from a leaf grandchild!
+        with MemoryReader(self.store.db_path) as reader:
+            leaf_tree = reader.session_tree(g1_id)
+        self.assertEqual(leaf_tree["roots"], [root_id])
+        self.assertEqual(leaf_tree["total_nodes"], 4)
+
+        # Cycle safety in build_session_tree & format_session_tree
+        cycle_rows = {
+            "a": {
+                "source": "btr", "session_id": "a", "cwd": "", "title": "A", "model": "",
+                "parent_id": "b", "started_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "meta_json": "{}",
+            },
+            "b": {
+                "source": "btr", "session_id": "b", "cwd": "", "title": "B", "model": "",
+                "parent_id": "a", "started_at": "2026-01-01T00:00:01Z", "updated_at": "2026-01-01T00:00:01Z", "meta_json": "{}",
+            },
+        }
+        def fake_fetch(sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+            if "session_id = ?" in sql:
+                row = cycle_rows.get(str(params[1]))
+                return [row] if row else []
+            if "parent_id = ?" in sql:
+                return [r for r in cycle_rows.values() if r["parent_id"] == params[1]]
+            return list(cycle_rows.values())
+
+        cyc_tree = build_session_tree(fake_fetch, session_id="a")
+        self.assertEqual(cyc_tree["total_nodes"], 2)
+        cyc_rendered = format_session_tree(cyc_tree, current_session_id="a")
+        self.assertIn("a", cyc_rendered)
+
+    def test_slash_commands_parsers_and_dispatch(self) -> None:
+        from btr.commands import (
+            dispatch_slash_command,
+            parse_diff_args,
+            parse_fork_args,
+            parse_merge_args,
+        )
+        from btr.runtime import SessionRuntime
+
+        # Parser unit checks
+        fa = parse_fork_args("My Branch's Name --no-cache")
+        self.assertEqual(fa.title, "My Branch's Name")
+        self.assertFalse(fa.preserve_cache)
+        with self.assertRaises(ValueError):
+            parse_fork_args("--bogus")
+
+        da = parse_diff_args("branch-x --force")
+        self.assertEqual(da.branch_query, "branch-x")
+        self.assertTrue(da.force)
+
+        ma = parse_merge_args("b1 --pruned --items 0:2 --dry-run --force")
+        self.assertEqual(ma.mode, "pruned")
+        self.assertFalse(ma.replay)
+        self.assertEqual(ma.items_spec, "0:2")
+        self.assertTrue(ma.dry_run)
+        self.assertTrue(ma.force)
+
+        ma_fan = parse_merge_args('b1 b2 --mode squash --summary "Compare"')
+        self.assertEqual(ma_fan.all_branch_queries, ("b1", "b2"))
+        self.assertEqual(ma_fan.summary, "Compare")
+
+        with self.assertRaises(ValueError):
+            parse_merge_args("b1 --replay --pruned")
+        with self.assertRaises(ValueError):
+            parse_merge_args("b1 b2 --items 0:1")
+
+        # End-to-end slash dispatch
+        root_id = self._seed_parent("slash-root", "Slash Root")
+        with self.store.open(root_id) as root:
+            with session_ops.fork(self.store, root, title="Exp A") as b1:
+                b1_id = b1.session_id
+                b1.transcript.append_user("Check A")
+                b1.transcript.append_assistant("Running A", tool_calls=(ToolCall(id="c_a", name="shell", command="echo A", description="echo A"),))
+                b1.transcript.append_tool_result("c_a", command="echo A", exit_code=0, output="A" * 1200)
+                b1.transcript.append_assistant("Result A: fast")
+                b1.transcript.save(mark_good=True)
+            with session_ops.fork(self.store, root, title="Exp B") as b2:
+                b2_id = b2.session_id
+                b2.transcript.append_user("Check B")
+                b2.transcript.append_assistant("Result B: compact")
+                b2.transcript.save(mark_good=True)
+
+        prov = _WarmTrackingProvider()
+        rt = SessionRuntime.open(store=self.store, session_id=root_id, provider=prov, provider_factory=lambda **_kw: _WarmTrackingProvider())
+        try:
+            diff_res = dispatch_slash_command("/diff", b1_id, rt)
+            self.assertFalse(diff_res.is_error, diff_res.message)
+            self.assertIn("Budgets:", diff_res.message)
+            self.assertIn("[0] user", diff_res.message)
+
+            dry_res = dispatch_slash_command("/merge", f"{b1_id} --pruned --dry-run", rt)
+            self.assertFalse(dry_res.is_error, dry_res.message)
+            self.assertIn("[dry-run] Would merge", dry_res.message)
+            assert rt.session is not None
+            self.assertEqual(len(rt.session.transcript.items), 2)  # untouched by dry-run
+
+            pruned_res = dispatch_slash_command("/merge", f"{b1_id} --pruned", rt)
+            self.assertFalse(pruned_res.is_error, pruned_res.message)
+            self.assertIn("pruned", pruned_res.message)
+
+            fan_res = dispatch_slash_command("/merge", f'{b1_id} {b2_id} --summary "Fan-in"', rt)
+            self.assertFalse(fan_res.is_error, fan_res.message)
+            self.assertIn("skipped", fan_res.message)  # b1 already up to date, b2 merged!
+            self.assertIn(b2_id, fan_res.message)
+
+            ctx_res = dispatch_slash_command("/context", "", rt)
+            self.assertIn("merged:", ctx_res.message)
+            self.assertIn(b1_id, ctx_res.message)
+
+            tree_res = dispatch_slash_command("/tree", "", rt)
+            self.assertIn("✓ merged (pruned)", tree_res.message)
+            self.assertIn("✓ merged (squash)", tree_res.message)
+
+            fk_cold = dispatch_slash_command("/fork", "Cold Child --no-cache", rt)
+            self.assertFalse(fk_cold.is_error, fk_cold.message)
+            self.assertIsNotNone(fk_cold.new_runtime)
+            assert fk_cold.new_runtime is not None and fk_cold.new_runtime.session is not None
+            self.assertEqual(fk_cold.new_runtime.session.meta.cache_origin_session_id, "")
+            self.assertEqual(fk_cold.new_runtime.title, "Cold Child")
+            asyncio.run(fk_cold.new_runtime.aclose())
+        finally:
+            asyncio.run(rt.aclose())
+
+    def test_cli_fork_diff_merge_tree_and_live_self_fork_mid_tool_call(self) -> None:
+        from btr.cli import main as btr_main
+
+        root_id = self._seed_parent("cli-root", "CLI Root")
+
+        # Simulate an ACTIVE locked parent session mid-tool-call (agent self-forking via bash!).
+        with self.store.open(root_id) as live_parent:
+            live_parent.transcript.append_user("Run self-fork experiment")
+            live_parent.transcript.append_assistant(
+                "Forking myself via CLI",
+                tool_calls=(ToolCall(id="c_inflight", name="shell", command="btr fork --json", description="self fork"),),
+            )
+            live_parent.transcript.save(mark_good=True)
+
+            # 1. `btr fork` succeeds WITHOUT SessionBusy even while live_parent holds SessionLock!
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = btr_main(["--home", str(self.home), "fork", root_id, "--title", "Self Fork", "--json"])
+            self.assertEqual(rc, 0, err.getvalue())
+            fork_info = json.loads(out.getvalue())
+            child_id = fork_info["session_id"]
+            self.assertEqual(fork_info["parent_id"], root_id)
+            self.assertTrue(fork_info["cache_shared"])
+            self.assertEqual(fork_info["cache_origin_session_id"], root_id)
+
+            # Parent transcript on disk must remain untouched (still 4 items, open call intact).
+            self.assertEqual(len(live_parent.transcript.items), 4)
+
+            # Child copy has the synthetic closing ToolResultItem at index 4 (API-valid!) and fork@5.
+            with self.store.open(child_id) as child:
+                self.assertEqual(len(child.transcript.items), 5)
+                self.assertEqual(child.meta.fork_item_index, 5)
+                self.assertIsInstance(child.transcript.items[4], ToolResultItem)
+                assert isinstance(child.transcript.items[4], ToolResultItem)
+                self.assertEqual(child.transcript.items[4].call_id, "c_inflight")
+
+                # Child executes its own investigation turn.
+                child.transcript.append_user("Explore hypothesis H1")
+                child.transcript.append_assistant("Hypothesis H1 confirmed with O(1) lookup.")
+                child.transcript.save(mark_good=True)
+
+            # 2. `btr diff` also works lock-free while live_parent is STILL open!
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = btr_main(["--home", str(self.home), "diff", child_id, "--json"])
+            self.assertEqual(rc, 0, err.getvalue())
+            diff_info = json.loads(out.getvalue())
+            self.assertEqual(diff_info["branch_session_id"], child_id)
+            self.assertEqual(diff_info["fork_item_index"], 5)
+            self.assertEqual(diff_info["pending_items"], 2)  # Synthetic ToolResultItem NOT in divergence!
+            self.assertTrue(diff_info["replay_valid"])
+
+            # Live parent finishes its own tool call with the real ToolResultItem.
+            live_parent.transcript.append_tool_result("c_inflight", command="btr fork --json", exit_code=0, output=f"forked {child_id}")
+            live_parent.transcript.save(mark_good=True)
+
+        # 3. `btr merge` (dry-run then real replay) merges ONLY the child's 2 new items (no synthetic ToolResult leak!).
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = btr_main(["--home", str(self.home), "merge", child_id, "--replay", "--dry-run", "--json"])
+        self.assertEqual(rc, 0, err.getvalue())
+        dry_info = json.loads(out.getvalue())
+        self.assertTrue(dry_info["dry_run"])
+        self.assertEqual(dry_info["merged_items"], 2)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = btr_main(["--home", str(self.home), "merge", child_id, "--replay", "--json"])
+        self.assertEqual(rc, 0, err.getvalue())
+        merge_info = json.loads(out.getvalue())
+        self.assertEqual(merge_info["target_session_id"], root_id)
+        self.assertEqual(merge_info["merged_items"], 2)
+
+        # Verify parent has zero duplicate `c_inflight` tool results!
+        with self.store.open_readonly(root_id) as ro_parent:
+            inflight_results = [
+                it for it in ro_parent.transcript.items
+                if isinstance(it, ToolResultItem) and it.call_id == "c_inflight"
+            ]
+            self.assertEqual(len(inflight_results), 1)
+            with self.assertRaises(RuntimeError):
+                ro_parent.save_state()
+
+        # 4. `btr tree` renders the merged edge cleanly!
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = btr_main(["--home", str(self.home), "tree", root_id])
+        self.assertEqual(rc, 0, err.getvalue())
+        tree_txt = out.getvalue()
+        self.assertIn(root_id, tree_txt)
+        self.assertIn(child_id, tree_txt)
+        self.assertIn("✓ merged (replay)", tree_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

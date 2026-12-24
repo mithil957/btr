@@ -46,7 +46,7 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
 |---|---|---|---|
 | **Wave 1** | Pillar 1 | Anchor-based fork/merge engine, `MergeCursor` incremental merge, strict replay validation + ID remap, `pruned` & cherry-pick & `dry_run` & `diff_branch` & `merge_many`, append-only cache-preserving merge | Done |
 | **Wave 2** | Pillar 2 | Prefix-Cache-Preserving Fork ("Zero-Cost Fork") across `Gemini`, `OpenAI-compat`, `Agy` + byte-identical prefix proofs & token-savings benchmark | Done |
-| **Wave 3** | Pillar 3a | `memory.db` DAG queries, `/tree`, `/diff`, upgraded `/merge` & `/context` (REPL + ACP), CLI `btr fork/merge/diff/tree` | Planned |
+| **Wave 3** | Pillar 3a | `memory.db` DAG queries, `/tree`, `/diff`, upgraded `/merge` & `/context` (REPL + ACP), CLI `btr fork/merge/diff/tree` | Done |
 | **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, composable agent workflow) | Planned |
 | **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Planned |
 | **Wave 6–7** | Validation | Stress tests, edge-case fuzzing, realistic workflow benchmarks, Bitter-Lesson triage (keep vs cut for `v0.5`) | Planned |
@@ -87,3 +87,20 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
     - `pruned`: `~302 tok` (**95.2%** saved vs replay — retains full reasoning & tool calls)
     - `replay`: `~6,343 tok`
 - **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **182 passed, 8 skipped** (11 tests in `tests/test_fork_merge_lab.py`).
+
+
+### Wave 3 — DAG Lineage `/tree`, Pre-Merge `/diff`, Unified Slash Commands, & CLI Subcommands (`btr fork|diff|merge|tree`)
+- **Changes:**
+  - `src/btr/memory/lineage.py`: Added cycle-safe `build_session_tree()` (walks upward to lineage root and BFS downward to collect ancestors/siblings/children/grandchildren + reverse `merged_into` edges from `meta_json`) and `format_session_tree()` ASCII DAG renderer with `[fork@N, cache, wt:branch]` and `✓ merged (mode)` / `(unmerged)` badges. Wired into both `MemoryStore.session_tree()` and read-only `MemoryReader.session_tree()`.
+  - `src/btr/session.py`:
+    - Synced `merged_branches` summary and `turn` into `memory.db` `sessions.meta_json` on `sync_memory_session()` (and on every `_upsert_merge_cursor()`), so `btr tree` and `/tree` reflect live merge edges immediately without scanning session directories.
+    - Added non-locking `SessionStore.open_readonly()` with `readonly=True` write-guard on `Session` mutators — enabling lock-free `btr diff` and **live agent self-forking** (`btr fork $BTR_SESSION_ID`) without `SessionBusy`!
+  - `src/btr/session_ops.py`:
+    - `fork()` now supports optional `workdir` override (preserving `cache_origin_workdir` for Zero-Cost Fork) AND repairs open in-flight tool calls **only in the child copy** when snapshotting a live parent mid-tool-call, keeping items `0..N-1` byte-identical for KV-cache reuse while preventing synthetic closing `ToolResultItem`s from leaking back into parent/sibling merges.
+    - `merge_many()` now accepts optional top-level `summary` header.
+  - `src/btr/commands.py`, `src/btr/runtime.py`, `src/btr/acp.py`:
+    - Added `/diff <branch_id> [--force]` (with squash/pruned/replay token budgets & cherry-pick indices) and `/tree [--all] [--limit N]` to `SHARED_SLASH_COMMANDS` across both REPL and ACP.
+    - Upgraded `/merge` to expose `--mode squash|pruned|replay`, `--pruned`, `--replay`, `--items SPEC`, `--force`, `--dry-run`, and multi-branch fan-in (`/merge b1 b2 ...`).
+    - Upgraded `/fork` with `--no-cache` and `/context` with `cache_root:` and `merged:` telemetry.
+  - `src/btr/branch_cli.py` & `src/btr/cli.py`: Added first-class `btr fork`, `btr diff`, `btr merge`, and `btr tree` CLI subcommands (all with `--json` output for scripting and agent self-composition).
+- **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **185 passed, 8 skipped** (14 tests in `tests/test_fork_merge_lab.py`).

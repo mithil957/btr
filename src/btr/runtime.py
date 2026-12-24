@@ -244,6 +244,18 @@ class SessionRuntime:
             return self._session.related_sessions(limit=limit)
         return {"children": [], "siblings": []}
 
+    def session_tree(self, *, limit: int = 200) -> dict[str, Any]:
+        if self._session is not None:
+            return self._session.session_tree(limit=limit)
+        return {
+            "focus_session_id": self.session_id,
+            "roots": [],
+            "nodes": {},
+            "children": {},
+            "total_nodes": 0,
+            "truncated": False,
+        }
+
     def ensure_session(self) -> Session:
         """Materialize a pending session on disk and attach a Ring 1 `TurnEngine`."""
         if self._session is None:
@@ -308,6 +320,8 @@ class SessionRuntime:
         self,
         title: str | None = None,
         *,
+        preserve_cache: bool = True,
+        workdir: Path | str | None = None,
         provider: Provider | None = None,
         provider_factory: ProviderFactory | None = None,
     ) -> SessionRuntime:
@@ -320,7 +334,13 @@ class SessionRuntime:
                 "cannot fork a SessionRuntime constructed with an injected provider without supplying "
                 "`provider` or `provider_factory`"
             )
-        forked_session = session_ops.fork(self.store, self._session, title=title)
+        forked_session = session_ops.fork(
+            self.store,
+            self._session,
+            title=title,
+            preserve_cache=preserve_cache,
+            workdir=workdir,
+        )
         return SessionRuntime.from_session(
             store=self.store,
             session=forked_session,

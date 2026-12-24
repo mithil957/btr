@@ -1,6 +1,7 @@
 """Shared slash-command parsers and dispatcher consumed by both REPL (`cli.py`) and ACP (`acp.py`)."""
 from __future__ import annotations
 
+import contextlib
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from typing import Any
 
 from . import session_ops
 from .config import write_bytes_atomic
+from .memory.lineage import format_session_tree
 from .render import sanitize_terminal_text
 from .runtime import SessionRuntime
 from .session import InvalidSessionIdError, Session, SessionBusy
@@ -17,22 +19,36 @@ from .transcript import TranscriptValidationError
 
 __all__ = [
     "SHARED_SLASH_COMMANDS",
+    "DiffArgs",
     "ExportArgs",
+    "ForkArgs",
     "MergeArgs",
     "SlashCommandResult",
     "dispatch_slash_command",
+    "format_branch_diff",
     "format_context_summary",
     "format_merge_message",
     "format_merge_meta",
+    "parse_diff_args",
     "parse_export_args",
+    "parse_fork_args",
     "parse_merge_args",
+    "run_diff_command",
     "run_export_command",
     "run_merge_command",
 ]
 
-SHARED_SLASH_COMMANDS = frozenset({"/context", "/rename", "/model", "/export", "/merge", "/rewind", "/fork"})
+SHARED_SLASH_COMMANDS = frozenset(
+    {"/context", "/rename", "/model", "/export", "/merge", "/diff", "/tree", "/rewind", "/fork"}
+)
 
-_MERGE_USAGE = 'Usage: /merge <branch_id> [--replay] [--summary "..."]'
+_MERGE_USAGE = (
+    'Usage: /merge <branch_id...> [--mode squash|pruned|replay | --pruned | --replay] '
+    '[--summary "..."] [--items SPEC] [--force] [--dry-run]'
+)
+_DIFF_USAGE = "Usage: /diff <branch_id> [--force]"
+_FORK_USAGE = "Usage: /fork [title] [--no-cache]"
+_TREE_USAGE = "Usage: /tree [--all] [--limit N]"
 _EXPORT_USAGE = "Usage: /export [path.md] [--full]"
 
 
@@ -43,10 +59,31 @@ class ExportArgs:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ForkArgs:
+    title: str | None = None
+    preserve_cache: bool = True
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class DiffArgs:
+    branch_query: str
+    force: bool = False
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class MergeArgs:
     branch_query: str
+    branch_queries: tuple[str, ...] = ()
     replay: bool = False
+    mode: session_ops.MergeMode = "squash"
     summary: str | None = None
+    items_spec: str | None = None
+    force: bool = False
+    dry_run: bool = False
+
+    @property
+    def all_branch_queries(self) -> tuple[str, ...]:
+        return self.branch_queries if self.branch_queries else (self.branch_query,)
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -80,17 +117,91 @@ def parse_export_args(rest: str) -> ExportArgs:
     return ExportArgs(explicit_path=explicit_path, include_tools=include_tools)
 
 
-def parse_merge_args(rest: str) -> MergeArgs:
-    """Parse `/merge <branch_id> [--replay] [--summary "..."]` consistently across REPL and ACP."""
+def parse_fork_args(rest: str) -> ForkArgs:
+    """Parse `/fork [title...] [--no-cache]` preserving unquoted multi-word titles."""
+    stripped = rest.strip()
+    if not stripped:
+        return ForkArgs(title=None, preserve_cache=True)
+    preserve_cache = True
+    # Try shlex first so quoted titles work, falling back to whitespace split for unquoted apostrophes.
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
+    title_parts: list[str] = []
+    for tok in tokens:
+        if tok in ("--no-cache", "--fresh-cache"):
+            preserve_cache = False
+        elif tok == "--cache":
+            preserve_cache = True
+        elif tok.startswith("--"):
+            raise ValueError(f"{_FORK_USAGE} (unknown flag {tok!r})")
+        else:
+            title_parts.append(tok)
+    title = " ".join(title_parts).strip() or None
+    return ForkArgs(title=title, preserve_cache=preserve_cache)
+
+
+def parse_diff_args(rest: str) -> DiffArgs:
+    """Parse `/diff <branch_id> [--force]` consistently across REPL and ACP."""
     tokens = shlex.split(rest) if rest else []
     branch_query: str | None = None
-    replay = False
+    force = False
+    for tok in tokens:
+        if tok == "--force":
+            force = True
+        elif tok.startswith("-"):
+            raise ValueError(f"{_DIFF_USAGE} (unknown flag {tok!r})")
+        elif branch_query is None:
+            branch_query = tok
+        else:
+            raise ValueError(_DIFF_USAGE)
+    if not branch_query:
+        raise ValueError(_DIFF_USAGE)
+    return DiffArgs(branch_query=branch_query, force=force)
+
+
+def parse_merge_args(rest: str) -> MergeArgs:
+    """Parse `/merge <branch_id...> [--mode squash|pruned|replay | --pruned | --replay] ...`."""
+    tokens = shlex.split(rest) if rest else []
+    branch_queries: list[str] = []
+    chosen_mode: session_ops.MergeMode | None = None
     summary: str | None = None
+    items_spec: str | None = None
+    force = False
+    dry_run = False
+
+    def _set_mode(new_mode: session_ops.MergeMode) -> None:
+        nonlocal chosen_mode
+        if chosen_mode is not None and chosen_mode != new_mode:
+            raise ValueError(f"{_MERGE_USAGE} (conflicting modes {chosen_mode!r} vs {new_mode!r})")
+        chosen_mode = new_mode
+
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--replay":
-            replay = True
+            _set_mode("replay")
+            i += 1
+        elif tok == "--pruned":
+            _set_mode("pruned")
+            i += 1
+        elif tok == "--squash":
+            _set_mode("squash")
+            i += 1
+        elif tok == "--mode":
+            if i + 1 >= len(tokens):
+                raise ValueError(_MERGE_USAGE)
+            val = tokens[i + 1].strip().lower()
+            if val not in ("squash", "pruned", "replay"):
+                raise ValueError(f"{_MERGE_USAGE} (invalid mode {val!r})")
+            _set_mode(val)  # type: ignore[arg-type]
+            i += 2
+        elif tok.startswith("--mode="):
+            val = tok.split("=", 1)[1].strip().lower()
+            if val not in ("squash", "pruned", "replay"):
+                raise ValueError(f"{_MERGE_USAGE} (invalid mode {val!r})")
+            _set_mode(val)  # type: ignore[arg-type]
             i += 1
         elif tok == "--summary":
             if i + 1 >= len(tokens):
@@ -100,16 +211,42 @@ def parse_merge_args(rest: str) -> MergeArgs:
         elif tok.startswith("--summary="):
             summary = tok.split("=", 1)[1]
             i += 1
+        elif tok == "--items":
+            if i + 1 >= len(tokens):
+                raise ValueError(_MERGE_USAGE)
+            items_spec = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--items="):
+            items_spec = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--force":
+            force = True
+            i += 1
+        elif tok == "--dry-run":
+            dry_run = True
+            i += 1
         elif tok.startswith("-"):
             raise ValueError(f"{_MERGE_USAGE} (unknown flag {tok!r})")
-        elif branch_query is None:
-            branch_query = tok
-            i += 1
         else:
-            raise ValueError(_MERGE_USAGE)
-    if not branch_query:
+            branch_queries.append(tok)
+            i += 1
+
+    if not branch_queries:
         raise ValueError(_MERGE_USAGE)
-    return MergeArgs(branch_query=branch_query, replay=replay, summary=summary)
+    if len(branch_queries) > 1 and items_spec is not None:
+        raise ValueError(f"{_MERGE_USAGE} (--items cannot be combined with multiple branches)")
+
+    effective_mode: session_ops.MergeMode = chosen_mode if chosen_mode is not None else "squash"
+    return MergeArgs(
+        branch_query=branch_queries[0],
+        branch_queries=tuple(branch_queries),
+        replay=(effective_mode == "replay"),
+        mode=effective_mode,
+        summary=summary,
+        items_spec=items_spec,
+        force=force,
+        dry_run=dry_run,
+    )
 
 
 def format_context_summary(
@@ -131,10 +268,24 @@ def format_context_summary(
     ]
     if parent:
         lines.append(f"parent:     {parent}")
+    if runtime.session is not None and runtime.session.meta.cache_origin_session_id:
+        origin = clean(runtime.session.meta.cache_origin_session_id)
+        lines.append(f"cache_root: {origin} (prefix-shared)")
     if children_ids:
-        lines.append(f"children:   {', '.join(children_ids)}  (inspect via `mem session <id>`)")
+        lines.append(f"children:   {', '.join(children_ids)}  (inspect via `mem session <id>` or `/tree`)")
     if sibling_ids:
-        lines.append(f"siblings:   {', '.join(sibling_ids)}  (inspect via `mem session <id>`)")
+        lines.append(f"siblings:   {', '.join(sibling_ids)}  (inspect via `mem session <id>` or `/tree`)")
+    if runtime.session is not None and runtime.session.meta.merged_branches:
+        merged_labels = [
+            f"{clean(c.branch_session_id)} ({clean(c.mode)})"
+            for c in runtime.session.meta.merged_branches[:6]
+        ]
+        extra = (
+            f" (+{len(runtime.session.meta.merged_branches) - 6} more)"
+            if len(runtime.session.meta.merged_branches) > 6
+            else ""
+        )
+        lines.append(f"merged:     {', '.join(merged_labels)}{extra}")
     lines.append(f"backend:    {runtime.provider.name} ({runtime.shell.shell_name})")
     lines.append(f"model:      {clean(runtime.model) or f'({runtime.provider.name} default)'}")
     if show_thinking is not None:
@@ -156,6 +307,56 @@ def format_context_summary(
     return "\n".join(lines)
 
 
+def format_branch_diff(diff: session_ops.BranchDiff, *, sanitize: bool = True) -> str:
+    """Format a `BranchDiff` into a readable comparison with mode budgets and cherry-pick indices."""
+    clean = sanitize_terminal_text if sanitize else (lambda s: s)
+    title = clean(diff.branch_title) or "(untitled)"
+    lines = [
+        f"Branch:  {clean(diff.branch_session_id)}  ({title})",
+        (
+            f"Slice:   fork@{diff.fork_item_index}, slice@{diff.slice_start_index} | "
+            f"{diff.pending_items} pending of {diff.divergence_items} post-fork item(s) "
+            f"(branch total: {diff.total_branch_items})"
+        ),
+    ]
+    if diff.already_merged:
+        lines.append(f"Status:  previously merged ({clean(diff.last_merged_mode)} at {clean(diff.last_merged_at)})")
+    else:
+        lines.append("Status:  unmerged")
+
+    if diff.pending_items == 0:
+        lines.append("Pending: (up to date — no new items to merge; pass --force to inspect full divergence)")
+        return "\n".join(lines)
+
+    lines.append(
+        f"Turns:   {diff.user_turns} user, {diff.assistant_turns} assistant, "
+        f"{diff.tool_calls} tool call(s), {diff.tool_results} tool result(s)"
+    )
+
+    if diff.replay_valid:
+        base = max(1, diff.est_tokens_replay)
+        sq_pct = round((1.0 - diff.est_tokens_squash / base) * 100.0, 1) if diff.est_tokens_replay else 0.0
+        pr_pct = round((1.0 - diff.est_tokens_pruned / base) * 100.0, 1) if diff.est_tokens_replay else 0.0
+        lines.append(
+            f"Budgets: squash ~{diff.est_tokens_squash:,} tok ({sq_pct:+.1f}% saved) | "
+            f"pruned ~{diff.est_tokens_pruned:,} tok ({pr_pct:+.1f}% saved) | "
+            f"replay ~{diff.est_tokens_replay:,} tok"
+        )
+    else:
+        lines.append(
+            f"Budgets: squash ~{diff.est_tokens_squash:,} tok | "
+            f"pruned/replay invalid ({clean(diff.replay_error)})"
+        )
+
+    lines.append("Items (pass `--items <spec>` to cherry-pick):")
+    max_preview = 20
+    for idx, role, preview in diff.preview_items[:max_preview]:
+        lines.append(f"  [{idx}] {clean(role):9s} {clean(preview)}")
+    if len(diff.preview_items) > max_preview:
+        lines.append(f"  ... (+{len(diff.preview_items) - max_preview} more item(s))")
+    return "\n".join(lines)
+
+
 def run_export_command(runtime: SessionRuntime, rest: str) -> tuple[Path, str]:
     """Execute `/export [path.md] [--full]`, returning `(dest_path, mode_label)`."""
     if runtime.session is None:
@@ -167,37 +368,167 @@ def run_export_command(runtime: SessionRuntime, rest: str) -> tuple[Path, str]:
     return dest, ("full" if parsed.include_tools else "prose")
 
 
+def run_diff_command(
+    runtime: SessionRuntime,
+    rest: str,
+    *,
+    resolve_open_branch: Callable[[str], Session | None] | None = None,
+) -> session_ops.BranchDiff:
+    """Execute `/diff <branch_id> [--force]` without mutating either session or taking write locks."""
+    if runtime.session is None:
+        raise ValueError("(submit a prompt first before diffing a branch)")
+    parsed = parse_diff_args(rest)
+    branch_id = runtime.store.resolve(parsed.branch_query)
+    if branch_id == runtime.session_id:
+        raise ValueError("cannot diff a session against itself.")
+    if resolve_open_branch is not None:
+        open_sess = resolve_open_branch(branch_id)
+        if open_sess is not None:
+            return session_ops.diff_branch(runtime.session, open_sess, force=parsed.force)
+    with runtime.store.open_readonly(branch_id) as branch_sess:
+        return session_ops.diff_branch(runtime.session, branch_sess, force=parsed.force)
+
+
 def run_merge_command(
     runtime: SessionRuntime,
     rest: str,
     *,
     resolve_open_branch: Callable[[str], Session | None] | None = None,
-) -> session_ops.MergeResult:
-    """Execute `/merge <branch_id> [--replay] [--summary "..."]` cleanly across REPL and ACP."""
+) -> session_ops.MergeResult | session_ops.MultiMergeResult:
+    """Execute `/merge <branch_id...> [--mode squash|pruned|replay] ...` across REPL and ACP."""
     if runtime.session is None:
         raise ValueError("(submit a prompt first before merging a branch)")
     parsed = parse_merge_args(rest)
-    branch_id = runtime.store.resolve(parsed.branch_query)
-    if branch_id == runtime.session_id:
-        raise ValueError("cannot merge a session into itself.")
-    mode = "replay" if parsed.replay else "squash"
-    if resolve_open_branch is not None:
-        open_sess = resolve_open_branch(branch_id)
-        if open_sess is not None:
-            return session_ops.merge(runtime.session, open_sess, mode=mode, summary=parsed.summary)
-    with runtime.store.open(branch_id) as branch_sess:
-        return session_ops.merge(runtime.session, branch_sess, mode=mode, summary=parsed.summary)
+    queries = parsed.all_branch_queries
+    branch_ids = [runtime.store.resolve(q) for q in queries]
+    for bid in branch_ids:
+        if bid == runtime.session_id:
+            raise ValueError("cannot merge a session into itself.")
+
+    def _open_branch(stack: contextlib.ExitStack, bid: str) -> Session:
+        if resolve_open_branch is not None:
+            open_sess = resolve_open_branch(bid)
+            if open_sess is not None:
+                return open_sess
+        if parsed.dry_run:
+            return stack.enter_context(runtime.store.open_readonly(bid))
+        return stack.enter_context(runtime.store.open(bid))
+
+    with contextlib.ExitStack() as stack:
+        if len(branch_ids) == 1:
+            branch_sess = _open_branch(stack, branch_ids[0])
+            return session_ops.merge(
+                runtime.session,
+                branch_sess,
+                mode=parsed.mode,
+                summary=parsed.summary,
+                items_spec=parsed.items_spec,
+                force=parsed.force,
+                dry_run=parsed.dry_run,
+            )
+        branches = [_open_branch(stack, bid) for bid in branch_ids]
+        return session_ops.merge_many(
+            runtime.session,
+            branches,
+            mode=parsed.mode,
+            summary=parsed.summary,
+            force=parsed.force,
+            dry_run=parsed.dry_run,
+        )
 
 
-def format_merge_message(merged: session_ops.MergeResult) -> str:
+def format_merge_message(merged: session_ops.MergeResult | session_ops.MultiMergeResult) -> str:
+    if isinstance(merged, session_ops.MultiMergeResult):
+        prefix = "[dry-run] Would merge" if merged.dry_run else "Merged"
+        parts = [f"{prefix} {len(merged.merged)} branch(es) ({merged.mode}, ~{merged.est_tokens_added:,} tok):"]
+        for m in merged.merged:
+            inc = ", incremental" if m.incremental else ""
+            parts.append(f"  + {m.branch_session_id} ({m.merged_items} item(s) from fork@{m.fork_item_index}{inc})")
+        for bid, reason in merged.skipped:
+            parts.append(f"  - skipped {bid}: {reason}")
+        return "\n".join(parts)
+
+    extras: list[str] = []
+    if merged.incremental:
+        extras.append("incremental")
+    if merged.pruned_tool_outputs:
+        extras.append(f"pruned {merged.pruned_tool_outputs} tool output(s)")
+    if merged.est_tokens_added:
+        extras.append(f"~{merged.est_tokens_added:,} tok")
+    extra_str = (", " + ", ".join(extras)) if extras else ""
+    verb = "[dry-run] Would merge" if merged.dry_run else "Merged"
     return (
-        f"Merged {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) "
-        f"from fork index {merged.fork_item_index})."
+        f"{verb} {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) "
+        f"from fork index {merged.fork_item_index}{extra_str})."
     )
 
 
-def format_merge_meta(merged: session_ops.MergeResult) -> dict[str, Any]:
-    return {"mergedBranchId": merged.branch_session_id, "mode": merged.mode}
+def format_merge_meta(merged: session_ops.MergeResult | session_ops.MultiMergeResult) -> dict[str, Any]:
+    if isinstance(merged, session_ops.MultiMergeResult):
+        return {
+            "mergedBranchIds": [m.branch_session_id for m in merged.merged],
+            "skippedBranches": [{"branchId": b, "reason": r} for b, r in merged.skipped],
+            "mode": merged.mode,
+            "dryRun": merged.dry_run,
+            "estTokensAdded": merged.est_tokens_added,
+        }
+    return {
+        "mergedBranchId": merged.branch_session_id,
+        "mode": merged.mode,
+        "dryRun": merged.dry_run,
+        "mergedItems": merged.merged_items,
+        "incremental": merged.incremental,
+        "estTokensAdded": merged.est_tokens_added,
+    }
+
+
+def _run_tree_command(runtime: SessionRuntime, rest: str, *, sanitize: bool) -> str:
+    tokens = shlex.split(rest) if rest else []
+    show_all = False
+    limit = 200
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--all":
+            show_all = True
+            i += 1
+        elif tok == "--limit":
+            if i + 1 >= len(tokens):
+                raise ValueError(_TREE_USAGE)
+            try:
+                limit = int(tokens[i + 1])
+            except ValueError as exc:
+                raise ValueError(_TREE_USAGE) from exc
+            if limit < 1:
+                raise ValueError(_TREE_USAGE)
+            i += 2
+        elif tok.startswith("--limit="):
+            try:
+                limit = int(tok.split("=", 1)[1])
+            except ValueError as exc:
+                raise ValueError(_TREE_USAGE) from exc
+            if limit < 1:
+                raise ValueError(_TREE_USAGE)
+            i += 1
+        else:
+            raise ValueError(f"{_TREE_USAGE} (unknown argument {tok!r})")
+
+    if show_all:
+        if runtime.session is not None:
+            tree = runtime.session.store.session_tree(None, source=runtime.session.memory_source, limit=limit)
+        else:
+            from .memory.reader import MemoryReader
+
+            if not runtime.db_path.is_file():
+                return "(no saved sessions yet)"
+            with MemoryReader(runtime.db_path) as reader:
+                tree = reader.session_tree(None, source="btr", limit=limit)
+        return format_session_tree(tree, current_session_id=runtime.session_id, sanitize=sanitize)
+
+    if runtime.session is None:
+        return "(session not materialized yet — submit a prompt first or run `/tree --all`)"
+    tree = runtime.session_tree(limit=limit)
+    return format_session_tree(tree, current_session_id=runtime.session_id, sanitize=sanitize)
 
 
 def dispatch_slash_command(
@@ -210,7 +541,7 @@ def dispatch_slash_command(
     resolve_open_branch: Callable[[str], Session | None] | None = None,
     choose_rewind_turn: Callable[[list[tuple[int, str]]], int | None] | None = None,
 ) -> SlashCommandResult:
-    """Dispatch any of the 7 shared slash commands (`/context`, `/rename`, `/model`, `/export`, `/merge`, `/rewind`, `/fork`)."""
+    """Dispatch any of the shared slash commands (`/context`, `/rename`, `/model`, `/export`, `/merge`, `/diff`, `/tree`, `/rewind`, `/fork`)."""
     match cmd:
         case "/context":
             return SlashCommandResult(
@@ -247,6 +578,40 @@ def dispatch_slash_command(
                 message=f"Exported ({mode_lbl}) to {dest}",
                 meta={"exportPath": str(dest)},
             )
+
+        case "/diff":
+            if runtime.session is None:
+                return SlashCommandResult(message="(submit a prompt first before diffing a branch)")
+            try:
+                diff = run_diff_command(runtime, rest, resolve_open_branch=resolve_open_branch)
+            except (
+                FileNotFoundError,
+                InvalidSessionIdError,
+                SessionBusy,
+                TranscriptValidationError,
+                ValueError,
+                OSError,
+            ) as exc:
+                msg = str(exc)
+                return SlashCommandResult(message=msg, is_error=not msg.startswith("Usage:"))
+            return SlashCommandResult(
+                message=format_branch_diff(diff, sanitize=sanitize),
+                meta={
+                    "branchId": diff.branch_session_id,
+                    "pendingItems": diff.pending_items,
+                    "estTokensSquash": diff.est_tokens_squash,
+                    "estTokensPruned": diff.est_tokens_pruned,
+                    "estTokensReplay": diff.est_tokens_replay,
+                },
+            )
+
+        case "/tree":
+            try:
+                rendered = _run_tree_command(runtime, rest, sanitize=sanitize)
+            except (ValueError, OSError) as exc:
+                msg = str(exc)
+                return SlashCommandResult(message=msg, is_error=not msg.startswith("Usage:"))
+            return SlashCommandResult(message=rendered)
 
         case "/merge":
             if runtime.session is None:
@@ -303,14 +668,20 @@ def dispatch_slash_command(
         case "/fork":
             old_id = runtime.session_id
             try:
-                forked = runtime.spawn_fork(title=rest or None)
+                f_args = parse_fork_args(rest)
+                forked = runtime.spawn_fork(title=f_args.title, preserve_cache=f_args.preserve_cache)
             except (ValueError, OSError, ShellNotFoundError) as exc:
-                return SlashCommandResult(message=str(exc), is_error=True)
+                msg = str(exc)
+                return SlashCommandResult(message=msg, is_error=not msg.startswith("Usage:"))
+            cache_note = "cache-shared" if (f_args.preserve_cache and forked.session is not None and forked.session.meta.cache_origin_session_id) else "fresh-cache"
             return SlashCommandResult(
-                message=f"Forked {old_id} -> {forked.session_id} (title: {forked.title!r}).",
+                message=f"Forked {old_id} -> {forked.session_id} (title: {forked.title!r}, {cache_note}).",
                 new_runtime=forked,
                 old_session_id=old_id,
-                meta={"forkedSessionId": forked.session_id},
+                meta={
+                    "forkedSessionId": forked.session_id,
+                    "cacheShared": cache_note == "cache-shared",
+                },
                 update_meta={"btr_forked_session_id": forked.session_id, "btr_parent_session_id": old_id},
             )
 

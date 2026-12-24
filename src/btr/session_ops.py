@@ -269,21 +269,35 @@ def fork(
     title: str | None = None,
     *,
     preserve_cache: bool = True,
+    workdir: Path | str | None = None,
 ) -> Session:
     """Clone *session*'s current transcript and config into a new independent locked `Session`."""
     base_title = session.meta.title or session.session_id
     fork_title = (title or "").strip() or f"{base_title} (fork)"
 
+    fork_cfg = session.config
+    if workdir is not None:
+        fork_cfg = fork_cfg.with_overrides(workdir=str(Path(workdir).expanduser().resolve()))
+
     forked = store.create(
-        session.config,
+        fork_cfg,
         initial_items=session.transcript.items,
         parent_id=session.session_id,
         title=fork_title,
         provider=session.meta.provider,
         shell=session.meta.shell,
     )
-    fork_item_index = len(session.transcript.items)
-    fork_anchors = tuple(_item_anchor_token(it) for it in session.transcript.items)
+    # If the source session was snapshotted mid-tool-call (e.g. an active agent self-forking via shell),
+    # close any open tool calls ONLY in the newly created child copy so its transcript is API-valid
+    # while keeping all preceding items byte-identical for prompt KV-cache reuse.
+    repaired_calls = forked.transcript.repair_open_calls(
+        "[btr: forked child branch during in-flight parent tool call]"
+    )
+    if repaired_calls:
+        forked.transcript.save(mark_good=True)
+
+    fork_item_index = len(forked.transcript.items)
+    fork_anchors = tuple(_item_anchor_token(it) for it in forked.transcript.items)
     cache_origin_sid = ""
     cache_origin_wd = ""
     fork_bounds: tuple[ForkBoundary, ...] = ()
@@ -369,6 +383,27 @@ def _resolve_fork_point(target: Session, branch: Session) -> int:
             if _item_anchor_token(it) in target_anchors:
                 last_shared = i
         if last_shared >= 0:
+            # Skip any synthetic fork-closure ToolResultItems (recorded in branch's own fork_anchor_ids)
+            # that close an already-shared pre-fork AssistantItem tool call.
+            if anchors:
+                anchor_set = set(anchors)
+                shared_call_ids = {
+                    tc.id
+                    for it in branch_items[: last_shared + 1]
+                    if isinstance(it, AssistantItem)
+                    for tc in it.tool_calls
+                    if tc.id
+                }
+                while last_shared + 1 < len(branch_items):
+                    nxt = branch_items[last_shared + 1]
+                    if (
+                        isinstance(nxt, ToolResultItem)
+                        and nxt.call_id in shared_call_ids
+                        and _item_anchor_token(nxt) in anchor_set
+                    ):
+                        last_shared += 1
+                    else:
+                        break
             return last_shared + 1
 
     # 3. Target was pruned completely (no shared items): fall back to branch's own recorded anchors.
@@ -400,6 +435,7 @@ def _upsert_merge_cursor(target: Session, cursor: MergeCursor) -> None:
     updated = [c for c in target.meta.merged_branches if c.branch_session_id != cursor.branch_session_id]
     updated.append(cursor)
     target.update_meta(merged_branches=tuple(updated))
+    target.sync_memory_session()
 
 
 def _resolve_merge_slice(
@@ -895,6 +931,7 @@ def merge_many(
     branches: Sequence[Session],
     *,
     mode: MergeMode = "squash",
+    summary: str | None = None,
     force: bool = False,
     dry_run: bool = False,
     strip_meters: bool = True,
@@ -964,12 +1001,14 @@ def merge_many(
             reasons = "; ".join(f"{bid}: {rsn}" for bid, rsn in skipped)
             raise ValueError(f"no branches had new turns to merge ({reasons})")
 
+        header_line = f"[merged {len(merged_results)} branch(es) via fan-in squash]"
+        if summary and summary.strip():
+            header_line += f": {summary.strip()}"
+        else:
+            header_line += ":"
         synth_note = HarnessNote(
             id=f"h_{uuid.uuid4().hex[:8]}",
-            content=(
-                f"[merged {len(merged_results)} branch(es) via fan-in squash]:\n\n"
-                + "\n\n".join(sections)
-            ),
+            content=f"{header_line}\n\n" + "\n\n".join(sections),
         )
         est_tokens = _estimate_items_tokens([synth_note])
         if not dry_run:

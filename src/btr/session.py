@@ -213,6 +213,7 @@ class Session:
         resumed: bool = False,
         recovered_from_crash: bool = False,
         memory_source: str = "btr",
+        readonly: bool = False,
     ) -> None:
         self.home = home
         self.session_id = session_id
@@ -228,6 +229,7 @@ class Session:
         self.resumed = resumed
         self.recovered_from_crash = recovered_from_crash
         self.memory_source = memory_source.strip() or "btr"
+        self.readonly = readonly
         self._closed = False
 
     @property
@@ -238,13 +240,27 @@ class Session:
     def db_path(self) -> Path:
         return self.store.db_path
 
+    def _require_writable(self, op: str) -> None:
+        if self.readonly:
+            raise RuntimeError(f"cannot perform {op} on read-only session snapshot {self.session_id!r}")
+
     def save_state(self) -> None:
         """Atomically persist `meta.json` and `<session_dir>/config.toml`."""
+        self._require_writable("save_state")
         write_json_atomic(self.state_dir / "meta.json", self.meta.to_dict())
         save_config(self.session_dir / "config.toml", self.config, comment_none=False)
 
     def sync_memory_session(self) -> None:
         """Upsert this session's current metadata row into `memory.db`."""
+        self._require_writable("sync_memory_session")
+        merged_summary = {
+            c.branch_session_id: {
+                "mode": c.mode,
+                "merged_items": c.merged_items,
+                "merged_at": c.merged_at,
+            }
+            for c in self.meta.merged_branches
+        }
         self.store.upsert_session(
             self.session_id,
             source=self.memory_source,
@@ -257,24 +273,28 @@ class Session:
                 "provider": self.meta.provider,
                 "shell": self.meta.shell,
                 "provider_session_ids": list(self.meta.provider_session_ids),
+                "turn": self.meta.turn,
                 **({"fork_item_index": self.meta.fork_item_index} if self.meta.fork_item_index is not None else {}),
                 **(
                     {"cache_origin_session_id": self.meta.cache_origin_session_id}
                     if self.meta.cache_origin_session_id
                     else {}
                 ),
+                **({"merged_branches": merged_summary} if merged_summary else {}),
                 **({"is_dream": True} if self.memory_source == "btr-dream" else {}),
             },
         )
 
     def update_meta(self, **changes: Any) -> SessionMeta:
         """Update immutable `SessionMeta` fields and persist atomically."""
+        self._require_writable("update_meta")
         self.meta = replace(self.meta, **changes)
         self.save_state()
         return self.meta
 
     def update_config(self, **changes: Any) -> Config:
         """Update immutable `Config` fields and persist atomically."""
+        self._require_writable("update_config")
         self.config = self.config.with_overrides(**changes)
         self.save_state()
         return self.config
@@ -288,6 +308,7 @@ class Session:
         payload: dict[str, Any] | None = None,
     ) -> int:
         """Append a live session event with atomic SQLite `seq` allocation (never drops events)."""
+        self._require_writable("record_event")
         seq, _ = self.store.append_live_event(
             self.session_id,
             source=self.memory_source,
@@ -312,6 +333,14 @@ class Session:
         return self.store.list_related_sessions(
             self.session_id,
             parent_id=self.meta.parent_id,
+            source=self.memory_source,
+            limit=limit,
+        )
+
+    def session_tree(self, *, limit: int = 200) -> dict[str, Any]:
+        """Return the full fork/merge lineage tree containing this session."""
+        return self.store.session_tree(
+            self.session_id,
             source=self.memory_source,
             limit=limit,
         )
@@ -348,6 +377,7 @@ class Session:
         payload: dict[str, Any] | None = None,
     ) -> None:
         """Append items at the tail without mutating prior prefix, promote `last_good`, and log an event."""
+        self._require_writable("append_transcript")
         self.transcript.append_items(items)
         self.record_event(event_type, role="harness", content=reason, payload=payload)
         self.save_state()
@@ -361,6 +391,7 @@ class Session:
         payload: dict[str, Any] | None = None,
     ) -> None:
         """Replace active transcript items, promote `last_good`, and log a harness event."""
+        self._require_writable("replace_transcript")
         self.transcript.replace_items(items)
         self.record_event(event_type, role="harness", content=reason, payload=payload)
         self.save_state()
@@ -716,3 +747,63 @@ class SessionStore:
                 )
             sess.save_state()
             return sess
+
+    def open_readonly(
+        self,
+        session_id: str,
+        *,
+        config_overrides: dict[str, Any] | None = None,
+    ) -> Session:
+        """Load a non-locking read-only snapshot of an existing session without mutating disk or DB.
+
+        Safe to call even while another `btr` process holds the session lock (e.g. an active agent
+        running `btr fork` or `btr diff` against its own live `$BTR_SESSION_ID`).
+        """
+        sid = validate_session_id(session_id)
+        sdir = session_dir_for(self.home, sid)
+        if not sdir.is_dir():
+            raise FileNotFoundError(f"session {sid!r} not found")
+
+        state_dir = sdir / ".state"
+        with contextlib.ExitStack() as stack:
+            cfg = load_config(self.home, sdir)
+            if config_overrides:
+                cfg = cfg.with_overrides(**config_overrides)
+
+            meta_path = state_dir / "meta.json"
+            loaded_meta: dict[str, Any] = {}
+            if meta_path.is_file():
+                try:
+                    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_meta, dict):
+                        loaded_meta = raw_meta
+                except (OSError, ValueError):
+                    loaded_meta = {}
+
+            resolved_workdir = cfg.workdir or str(loaded_meta.get("workdir") or Path.cwd().resolve())
+            resolved_workdir = str(Path(resolved_workdir).expanduser().resolve())
+            if cfg.workdir != resolved_workdir:
+                cfg = cfg.with_overrides(workdir=resolved_workdir)
+
+            meta = SessionMeta.from_dict({**loaded_meta, "session_id": sid, "workdir": resolved_workdir})
+            if cfg.model is not None:
+                meta = replace(meta, model=cfg.model)
+
+            transcript = TranscriptManager(sdir)
+            resumed = transcript.load_existing() or bool(loaded_meta)
+
+            store = self._shared_store if self._shared_store is not None else stack.enter_context(MemoryStore(self.db_path))
+
+            return Session(
+                home=self.home,
+                session_id=sid,
+                session_dir=sdir,
+                config=cfg,
+                meta=meta,
+                transcript=transcript,
+                store=store,
+                stack=stack.pop_all(),
+                resumed=resumed,
+                recovered_from_crash=False,
+                readonly=True,
+            )

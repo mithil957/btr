@@ -61,13 +61,23 @@ _ERR_INTERNAL = -32603
 _AVAILABLE_COMMANDS: list[dict[str, Any]] = [
     {
         "name": "fork",
-        "description": "Branch the current btr session into a new independent session",
-        "input": {"hint": "[optional title]"},
+        "description": "Branch the current btr session into a new independent session (prefix-cache shared by default)",
+        "input": {"hint": "[optional title] [--no-cache]"},
+    },
+    {
+        "name": "diff",
+        "description": "Inspect a forked branch's pending divergence, item indices, and squash/pruned/replay token budgets",
+        "input": {"hint": "<branch_id> [--force]"},
     },
     {
         "name": "merge",
-        "description": "Merge a forked branch into this session (squash by default, or --replay)",
-        "input": {"hint": "<branch_id> [--replay] [--summary \"...\"]"},
+        "description": "Merge one or more forked branches into this session (squash, --pruned, --replay, --items, --dry-run)",
+        "input": {"hint": "<branch_id...> [--mode squash|pruned|replay] [--summary \"...\"] [--items SPEC] [--dry-run]"},
+    },
+    {
+        "name": "tree",
+        "description": "Render the fork/merge lineage tree for this session (or --all for recent sessions)",
+        "input": {"hint": "[--all] [--limit N]"},
     },
     {
         "name": "rewind",

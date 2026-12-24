@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .cli import build_parser, main
+from .lineage import build_session_tree, format_session_tree
 from .reader import DEFAULT_QUERY_TIMEOUT_S, MemoryQueryTimeoutError, MemoryReader
 from .store import (
     DREAM_MEMORY_SOURCE,
@@ -28,6 +29,8 @@ __all__ = [
     "MemoryReader",
     "MemoryStore",
     "build_parser",
+    "build_session_tree",
+    "format_session_tree",
     "main",
     "normalize_dream_scope",
     "normalize_utc_iso",

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import memory_db_path
+from .lineage import build_session_tree
 from .store import DREAM_MEMORY_SOURCE, DREAM_STATUSES, normalize_dream_scope, scope_matches_workdir
 
 DEFAULT_QUERY_TIMEOUT_S = 10.0
@@ -865,6 +866,21 @@ class MemoryReader:
             "children": [dict(r) for r in child_rows],
             "siblings": [dict(r) for r in sibling_rows],
         }
+
+    def session_tree(
+        self,
+        session_id: str | None = None,
+        *,
+        source: str = "btr",
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Return the fork/merge lineage tree around *session_id* (or forest) read-only."""
+        return build_session_tree(
+            lambda sql, params: self._execute(sql, tuple(params)),
+            session_id=session_id,
+            source=source,
+            limit=limit,
+        )
 
     def stats(self) -> tuple[int, int]:
         s_count = int(self._execute("SELECT COUNT(*) FROM sessions")[0][0])
