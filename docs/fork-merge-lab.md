@@ -234,3 +234,38 @@ Tested 3 realistic git-repo engineering scenarios where **user prompts NEVER men
 | **`gemini/gemini-4-hydrogen:low`** | **PASS (32.7s)** — `btr fanout --help` → `btr fanout -w --race --verify "python3 -m pytest -q" --git-apply --cleanup-worktree --cleanup-losers --delete-branch` (**4 forks**) | **PASS (37.2s)** — `btr fanout --help` → `btr fanout --readonly --titles "auth,billing,webhook"` (**3 scouts**) | **PASS (13.4s)** — **0 forks** |
 
 - **100% activation precision & recall (4/4 branching tasks forked, 2/2 routine bugfixes stayed single-track, 6/6 passed).** DeepSeek discovered syntax via `toolbox show btr`; Gemini discovered flags directly via `btr fanout --help`.
+---
+
+## 11. Wave 10: Controlled 60-Trial Hard-Task 3-Arm Study (`linear_1x` vs `linear_3x` vs `warm_fanout_3x`)
+
+Built two realistic git-repo coding suites with anti-tampering (`git checkout HEAD -- tests/` before evaluation) AND separate held-out hidden tests (never visible to the agent):
+- **Suite 1 (`benchmarks/hard_fork_tasks.py`):** 8 classic CS systems/algorithm repos (`MVCC SSI`, `SemVer backtracking resolver`, `pure-Python PikeVM regex`, `collaborative CRDT`, `IANA DST cron`, `GF(256) Reed-Solomon`, `3VL SQL + hash join`, `DPLL/CDCL SAT`).
+- **Suite 2 (`benchmarks/hard_opt_tasks.py`):** 6 NP-hard combinatorial optimization repos with mathematically verified bounds rejecting naive/greedy/2-opt baselines (`FT10` JSSP, exact `100x100` 2D strip packing, 120-city TSP, planted 10-coloring where DSATUR=16, 48-customer tight VRPTW, QAPLIB `Nug20`).
+
+Compared three controlled arms (zero task-specific strategy spoilers; `warm_fanout_3x` self-forks via `btr fanout "$BTR_SESSION_ID" --worktree --race --verify "python3 -m pytest -q" --git-apply --cleanup-worktree --cleanup-losers`):
+- **`linear_1x`**: Single-session `btr` baseline (`max_turns=12`).
+- **`linear_3x`**: Compute-matched sequential control (`max_turns=36`, encouraged to step back & retry alternative designs when stuck).
+- **`warm_fanout_3x`**: Live self-forking parallel verified search (parent `max_turns=10`, 3 parallel worktree branches × `max_turns=10`).
+
+### Results Across 60 Live Controlled Trials (Raw Telemetry in `benchmarks/results/external/hard_*_3arm_*.jsonl`)
+
+| Suite & Model | Arm | Public | Hidden | Both Pass | Avg Wall | Max Wall | Turns | Forks | Child T1 Cache | Cost USD |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Suite 1: 8 Hard CS** (`deepseek-flash:low`) | `linear_1x` | 8/8 | 8/8 | 8/8 | `47.6s` | `72.7s` | 31 | 0 | — | `$0.0788` |
+| | `linear_3x` | 8/8 | 8/8 | 8/8 | `76.6s` | `172.2s` | 42 | 0 | — | `$0.1145` |
+| | `warm_fanout_3x` | 8/8 | 8/8 | 8/8 | **`44.8s`** | **`53.3s`** | 98 | 27 | **94.2%** | `$0.1059` |
+| **Suite 2: 6 NP-Hard Opt** (`deepseek-flash:low`) | `linear_1x` | 5/6 | 4/6 | 4/6 | `64.9s` | `139.1s` | 37 | 0 | — | `$0.0559` |
+| | `linear_3x` | 4/6 | 5/6 | 4/6 | `218.8s` | `420.0s` | 115 | 0 | — | `$0.1566` |
+| | `warm_fanout_3x` | **5/6** | **5/6** | **5/6** | `90.5s` | `223.4s` | 114 | 18 | **92.2%** | `$0.1299` |
+| **Suite 2: 6 NP-Hard Opt** (`gemini-4-hydrogen:low`) | `linear_1x` | 6/6 | 6/6 | **6/6** | **`41.2s`** | **`60.9s`** | 42 | 0 | — | **`$0.5401`** |
+| | `linear_3x` | 6/6 | 6/6 | **6/6** | `99.7s` | `341.9s` | 79 | 0 | — | `$1.3077` |
+| | `warm_fanout_3x` | **6/6** | 5/6 | 5/6 | `49.9s` | `88.3s` | 82 | 18 | **65.2%** | `$1.4854` |
+| **Combined (20 task-model runs / 60 trials)** | `linear_1x` | 19/20 | 18/20 | 18/20 (90%) | `50.9s` | `139.1s` | 110 | 0 | — | `$0.6748` |
+| | `linear_3x` | 18/20 | 19/20 | 18/20 (90%) | `126.2s` | `420.0s` | 236 | 0 | — | `$1.5788` |
+| | `warm_fanout_3x` | **19/20** | 18/20 | 18/20 (90%) | **`60.0s`** | **`223.4s`** | 294 | 63 | **84.6%** | `$1.7212` |
+
+### Honest Takeaways for `v0.5` Decision-Making
+1. **Don't fan out unconditionally on Turn 1:** When `linear_1x` already solves ~90% of tasks in 4–8 turns, unconditional 3-way fanout adds output-token cost (`2.55×` total across both models; `1.75×` on DeepSeek) without lifting aggregate pass rate on already-solvable tasks. Fanout should be **reactive/on-demand** (only after a first linear attempt stalls or when explicitly exploring competing approaches).
+2. **Parallel branching decisively beats sequential extra compute (`linear_3x`) when an agent gets stuck:** At roughly matched total compute (`294` vs `236` turns; cheaper than `linear_3x` on DeepSeek `$0.236` vs `$0.271`), `warm_fanout_3x` was **2.1× faster overall (`60.0s` vs `126.2s`)** and avoided catastrophic tunnel-vision blowups (`FT10` DeepSeek: `linear_3x` timed out/failed at `420s` vs `warm_fanout_3x` PASS in `67.4s`; `opt_02_strip_pack` Gemini: `linear_3x` burned `341.9s` / `$0.703` vs `warm_fanout_3x` `88.3s` / `$0.476`).
+3. **Production KV-cache sharing & concurrency held up at scale:** Across **63 live concurrent self-forked worktrees**, DeepSeek children averaged **93.0%** Turn-1 server-side KV cache hits (`91%–96%`), Gemini children averaged **65.2%** (`61%–69%`), with **0 crashes, 0 lock errors, and 0 git corruptions**.
+4. **Verifier strength matters:** On Gemini `opt_03_tsp_120`, `--race` selected the fastest branch passing the public verifier (`PUB:OK`) which missed the held-out 130-city threshold (`HID:NO`) — confirming that `--race --verify` is only as strong as the verifier test suite.
