@@ -105,9 +105,110 @@ def _make_progress_printer(prefix: str) -> Any:
     return _on_event
 
 
+def _add_branch_exec_args(
+    p: argparse.ArgumentParser,
+    *,
+    default_home: str | None,
+    for_fanout: bool,
+) -> None:
+    """Register shared isolation, provider/model, verification, and integration flags for `fork` & `fanout`."""
+    provider_choices = ("auto", *registered_providers())
+    scope = "branches" if for_fanout else "--run branch"
+    p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Start with a fresh prompt header instead of sharing the parent's KV prefix cache",
+    )
+    p.add_argument("--workdir", default=None, help=f"Override working directory for {scope}")
+    p.add_argument(
+        "-w",
+        "--worktree",
+        action="store_true",
+        help="Create isolated git worktree + branch (preserves parent KV prefix cache)",
+    )
+    if not for_fanout:
+        p.add_argument("--worktree-branch", default=None, help="Explicit git branch name for --worktree")
+        p.add_argument("--worktree-path", default=None, help="Explicit destination directory for --worktree")
+    p.add_argument(
+        "--copy-dirty",
+        action="store_true",
+        help="With --worktree, copy uncommitted tracked & untracked parent edits into the worktree",
+    )
+    p.add_argument(
+        "--readonly",
+        action="store_true",
+        help="Execute shell commands inside an OS read-only sandbox (seatbelt/bwrap)",
+    )
+    p.add_argument(
+        "--sandbox",
+        choices=READONLY_SANDBOX_MODES,
+        default="auto",
+        help="OS sandbox backend for --readonly (default: auto)",
+    )
+    p.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Allow outbound shell network inside --readonly sandbox (blocked by default)",
+    )
+    p.add_argument("--provider", choices=provider_choices, default=None, help=f"Override provider for {scope}")
+    p.add_argument("--model", default=None, help=f"Override model slug for {scope}")
+    p.add_argument(
+        "--reasoning-effort",
+        choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+        default=None,
+        help=f"Override reasoning effort for {scope}",
+    )
+    p.add_argument("--max-turns", type=int, default=None, help=f"Max loop turns for {scope}")
+    p.add_argument("--timeout", type=float, default=None, help=f"Wall-clock timeout in seconds for {scope}")
+    p.add_argument("--max-depth", type=int, default=None, help="Override BTR_MAX_DEPTH recursion limit")
+    p.add_argument(
+        "--merge",
+        nargs="?",
+        const="squash",
+        default=None,
+        choices=("squash", "pruned", "replay"),
+        help="Auto-merge succeeded branch(es) back into parent (default mode: squash)",
+    )
+    p.add_argument("--merge-summary", default=None, help="Optional explicit summary note for --merge")
+    p.add_argument(
+        "--verify",
+        default=None,
+        help="Shell verification command run in branch workdir (in --race, only exit-0 branches win)",
+    )
+    p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify (default: 120)")
+    p.add_argument(
+        "--git-apply",
+        action="store_true",
+        help="With --worktree, apply winning branch git diff to parent (lock-free without --merge)",
+    )
+    p.add_argument(
+        "--git-merge",
+        action="store_true",
+        help="With --worktree, git-merge winning branch commits into parent (lock-free without --merge)",
+    )
+    p.add_argument(
+        "--cleanup-worktree",
+        action="store_true",
+        help="Remove integrated branch worktree after --merge or --git-apply/--git-merge",
+    )
+    if for_fanout:
+        p.add_argument(
+            "--cleanup-losers",
+            action="store_true",
+            help="Remove worktrees of failed/non-winning branches after fanout",
+        )
+    p.add_argument(
+        "--delete-branch",
+        action="store_true",
+        help="With --cleanup-worktree" + (" / --cleanup-losers" if for_fanout else "") + ", also delete git branch refs",
+    )
+    p.add_argument("--quiet", action="store_true", help="Suppress progress diagnostics on stderr")
+    p.add_argument("--json", action="store_true", help="Emit JSON result envelope on stdout")
+    p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
+
+
 def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
     """`btr fork [session_id] [--title TITLE] [--no-cache] [--run PROMPT] [--readonly] [--merge [MODE]] ...`."""
-    provider_choices = ("auto", *registered_providers())
     p = argparse.ArgumentParser(
         prog="btr fork",
         description=(
@@ -123,76 +224,13 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
     )
     p.add_argument("--title", default=None, help="Title for the new forked branch")
     p.add_argument(
-        "--no-cache",
-        action="store_true",
-        help="Start the branch with a fresh prompt cache header instead of sharing the parent's KV prefix",
-    )
-    p.add_argument("--workdir", default=None, help="Optional override working directory for the forked branch")
-    p.add_argument(
-        "-w",
-        "--worktree",
-        action="store_true",
-        help="Create an isolated git worktree + dedicated branch for this fork (preserves parent KV prefix cache)",
-    )
-    p.add_argument("--worktree-branch", default=None, help="Explicit git branch name for --worktree")
-    p.add_argument("--worktree-path", default=None, help="Explicit destination directory for --worktree")
-    p.add_argument(
-        "--copy-dirty",
-        action="store_true",
-        help="With --worktree, copy uncommitted tracked & untracked parent edits into the new worktree",
-    )
-    p.add_argument(
         "--run",
         "-p",
         dest="run_prompt",
         default=None,
         help="Immediately run a headless prompt in the newly forked branch (use '-' to read from stdin)",
     )
-    p.add_argument(
-        "--readonly",
-        action="store_true",
-        help="In --run mode, execute shell commands inside an OS read-only sandbox (seatbelt/bwrap)",
-    )
-    p.add_argument(
-        "--sandbox",
-        choices=READONLY_SANDBOX_MODES,
-        default="auto",
-        help="OS sandbox backend for --readonly (default: auto)",
-    )
-    p.add_argument(
-        "--allow-network",
-        action="store_true",
-        help="Allow outbound shell network inside --readonly sandbox (blocked by default)",
-    )
-    p.add_argument("--provider", choices=provider_choices, default=None, help="Override provider for --run branch")
-    p.add_argument("--model", default=None, help="Override model slug for --run branch")
-    p.add_argument(
-        "--reasoning-effort",
-        choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
-        default=None,
-        help="Override reasoning effort for --run branch",
-    )
-    p.add_argument("--max-turns", type=int, default=None, help="Max loop turns for --run branch")
-    p.add_argument("--timeout", type=float, default=None, help="Wall-clock timeout in seconds for --run branch")
-    p.add_argument("--max-depth", type=int, default=None, help="Override BTR_MAX_DEPTH recursion limit")
-    p.add_argument(
-        "--merge",
-        nargs="?",
-        const="squash",
-        default=None,
-        choices=("squash", "pruned", "replay"),
-        help="After --run succeeds, auto-merge branch back into parent (default mode: squash)",
-    )
-    p.add_argument("--merge-summary", default=None, help="Optional explicit summary note when used with --merge")
-    p.add_argument("--verify", default=None, help="Shell verification command to run in branch workdir after --run completes")
-    p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify command (default: 120)")
-    p.add_argument("--git-apply", action="store_true", help="With --run and --worktree, apply branch git diff to parent (works lock-free without --merge)")
-    p.add_argument("--git-merge", action="store_true", help="With --run and --worktree, git-merge branch commits into parent (works lock-free without --merge)")
-    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge or --git-apply/--git-merge, remove the branch worktree after integrating")
-    p.add_argument("--delete-branch", action="store_true", help="With --cleanup-worktree, also delete the branch's git ref")
-    p.add_argument("--quiet", action="store_true", help="Suppress stderr progress diagnostics in --run mode")
-    p.add_argument("--json", action="store_true", help="Emit JSON result envelope on stdout")
-    p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
+    _add_branch_exec_args(p, default_home=default_home, for_fanout=False)
     args = p.parse_args(argv)
 
     if args.merge is not None and args.run_prompt is None:
@@ -416,12 +454,11 @@ def _load_prompts_file(path: Path) -> list[dict[str, Any]]:
 
 def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
     """`btr fanout [session_id] -p PROMPT [-p PROMPT ...] [--models m1,m2] [--race] [--readonly] [--merge [MODE]]`."""
-    provider_choices = ("auto", *registered_providers())
     p = argparse.ArgumentParser(
         prog="btr fanout",
         description=(
             "Spawn N prefix-cache-preserving forked branches in parallel (`all` or `--race` speculative execution), "
-            "optionally under `--readonly` OS sandboxing and with automatic `--merge` fan-in."
+            "optionally under `--worktree` or `--readonly` isolation with `--verify` gating and auto-integration."
         ),
     )
     p.add_argument(
@@ -448,72 +485,14 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
         default=None,
         help="Comma-separated model slugs (expands a single -p across N models, or zips 1:1 with N prompts)",
     )
-    p.add_argument(
-        "--titles",
-        default=None,
-        help="Optional comma-separated titles for the spawned branches",
-    )
+    p.add_argument("--titles", default=None, help="Optional comma-separated titles for the spawned branches")
     p.add_argument("--concurrency", type=int, default=4, help="Max concurrent branches (default: 4)")
     p.add_argument(
         "--race",
         action="store_true",
-        help="Speculative race mode: cancel remaining sibling branches as soon as the first succeeds",
+        help="Speculative race mode: cancel remaining sibling branches as soon as the first passes",
     )
-    p.add_argument("--readonly", action="store_true", help="Run branches inside OS read-only sandbox (seatbelt/bwrap)")
-    p.add_argument(
-        "--sandbox",
-        choices=READONLY_SANDBOX_MODES,
-        default="auto",
-        help="OS sandbox backend for --readonly (default: auto)",
-    )
-    p.add_argument("--allow-network", action="store_true", help="Allow outbound shell network inside --readonly")
-    p.add_argument("--no-cache", action="store_true", help="Disable shared ancestor prompt KV-cache on branches")
-    p.add_argument("--workdir", default=None, help="Optional override working directory for branches")
-    p.add_argument(
-        "-w",
-        "--worktree",
-        action="store_true",
-        help="Give each parallel branch its own isolated git worktree + branch (shared parent KV cache)",
-    )
-    p.add_argument(
-        "--copy-dirty",
-        action="store_true",
-        help="With --worktree, copy uncommitted parent edits into each branch worktree",
-    )
-    p.add_argument("--provider", choices=provider_choices, default=None, help="Default provider override for branches")
-    p.add_argument("--model", default=None, help="Default model override for branches")
-    p.add_argument(
-        "--reasoning-effort",
-        choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
-        default=None,
-        help="Default reasoning effort override for branches",
-    )
-    p.add_argument("--max-turns", type=int, default=None, help="Max loop turns per branch")
-    p.add_argument("--timeout", type=float, default=None, help="Per-branch wall-clock timeout in seconds")
-    p.add_argument("--max-depth", type=int, default=None, help="Override BTR_MAX_DEPTH recursion limit")
-    p.add_argument(
-        "--merge",
-        nargs="?",
-        const="squash",
-        default=None,
-        choices=("squash", "pruned", "replay"),
-        help="Auto-merge succeeded branches (or race winner) back into parent (default mode: squash)",
-    )
-    p.add_argument("--merge-summary", default=None, help="Optional top-level summary note for --merge")
-    p.add_argument(
-        "--verify",
-        default=None,
-        help="Shell verification command run in each branch workdir (in --race, only exit-0 branches win!)",
-    )
-    p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify command (default: 120)")
-    p.add_argument("--git-apply", action="store_true", help="With --worktree, apply winning branch git diff to parent (works lock-free without --merge)")
-    p.add_argument("--git-merge", action="store_true", help="With --worktree, git-merge winning branch commits into parent (works lock-free without --merge)")
-    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge or --git-apply/--git-merge, remove winning branch worktree after integrating")
-    p.add_argument("--cleanup-losers", action="store_true", help="Remove worktrees of failed/non-winning branches after fanout")
-    p.add_argument("--delete-branch", action="store_true", help="With --cleanup-worktree / --cleanup-losers, also delete git branch refs")
-    p.add_argument("--quiet", action="store_true", help="Suppress per-branch progress diagnostics on stderr")
-    p.add_argument("--json", action="store_true", help="Emit JSON fan-out envelope on stdout")
-    p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
+    _add_branch_exec_args(p, default_home=default_home, for_fanout=True)
     args = p.parse_args(argv)
 
     try:
@@ -784,7 +763,7 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
     )
     mode_group = p.add_mutually_exclusive_group()
     mode_group.add_argument("--mode", choices=("squash", "pruned", "replay"), default=None, help="Merge mode")
-    mode_group.add_argument("--squash", action="store_true", help="Compact branch into a single summary note (default)")
+    mode_group.add_argument("--squash", action="store_true", help=argparse.SUPPRESS)
     mode_group.add_argument(
         "--pruned",
         action="store_true",
@@ -809,11 +788,7 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
         action="store_true",
         help="Remove the branch's git worktree after a successful merge",
     )
-    p.add_argument(
-        "--force-cleanup",
-        action="store_true",
-        help="Force worktree/branch removal with --cleanup-worktree even if dirty/unmerged",
-    )
+    p.add_argument("--force-cleanup", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
         "--delete-branch",
         action="store_true",

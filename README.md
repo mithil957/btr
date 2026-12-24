@@ -4,6 +4,7 @@ A minimal Python (3.13+) agent harness (lean pure-Python core deps: `httpx`, `ri
 
 * **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
 * **Hatchery's Bitter Lesson memory + offline dreaming:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`, schema `v3`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), plus a single schemaless `dreams` + `dreams_fts` table populated offline by sandboxed `btr dream` runs and queried uniformly read-only via `mem` (`describe`, `search`, `dream`, `session`, `query`).
+* **Prefix-cache-preserving Fork, Parallel Fan-Out & Merge:** Git-like branching over warm session context (`btr fork`, `btr fanout`, `btr diff`, `btr merge`, `btr tree`, `btr worktree`, `mem tree`) — keeping parent KV caches warm across forked branches (`ForkBoundary` projection), optional isolated `git worktree` + `--readonly` OS sandboxes, `--race --verify "<cmd>"` verified speculative parallelism, and anchor-based incremental `squash`/`pruned`/`replay` merges.
 * **CLI-native `toolbox` discovery:** standalone executables (POSIX scripts + Windows `.cmd` wrappers) and `TOOL.md` docs on `PATH` (`toolbox list`, `toolbox search`, `toolbox show`), with `mem` as Tool #1.
 * **Direct HTTP & CLI backends:**
   * **Direct HTTP (`--provider meta|deepseek|mimo|openai|gemini`):** async `httpx` SSE streaming with native `shell` function calling, multimodal `view` attachments, prompt-cache accounting, ETag-cached `models.dev` catalog + `~/.btr/models.json` overrides, and `~/.btr/auth.json` (`0600`) / env-var credentials.
@@ -46,6 +47,14 @@ btr dream --scope . -p "Distill repo fixes"  # scoped dream with custom focus pr
 btr dream status                             # show dream counts, watermark, pending raw events
 btr dream reset --yes                        # clear `dreams` while preserving raw history
 
+# Branch warm context, race isolated worktrees, diff, merge, and inspect lineage
+btr fork "$BTR_SESSION_ID" --readonly --run "Audit parser.py error paths"
+btr fanout "$BTR_SESSION_ID" --worktree --race --verify "pytest -q" \
+  -p "Try approach A" -p "Try approach B" --git-apply --cleanup-worktree --cleanup-losers
+btr diff <branch_id> --patch
+btr merge <branch_id> --mode pruned --git-apply --cleanup-worktree
+btr tree && btr mem tree
+
 # Discover registered CLI tools
 btr toolbox list
 btr toolbox show mem
@@ -61,7 +70,10 @@ btr -c           # resume most recent session in cwd
 
 * `/resume [id]` — interactive numbered session picker (or match by full ID, prefix, or trailing hex suffix)
 * `/rewind [n]` — conversation-only rewind before user prompt `#n` (resets model context, preserves all history in `memory.db`, leaves workspace files untouched)
-* `/fork [title]` — branch current conversation into a new session linked via `parent_id`
+* `/fork [title] [--worktree] [--no-cache]` — branch current conversation (shares parent KV cache; optional isolated git worktree)
+* `/diff <id>` — inspect post-fork divergence, `squash`/`pruned`/`replay` token budgets, and git worktree patch
+* `/merge <id...> [--pruned|--replay] [--git-apply|--git-merge] [--cleanup-worktree]` — fold branch(es) back incrementally without busting parent cache
+* `/tree [--all]` — render the session fork/merge lineage DAG
 * `/rename <title>` — rename the active session
 * `/thinking [on|off]` — toggle dimmed reasoning summaries (on by default)
 * `/context` — inspect session metadata, backend/shell, `transcript.json` path, and token/cache meter
@@ -78,7 +90,7 @@ Every discovered tool directory is automatically prepended to `PATH` inside `btr
 
 ## Editor Integration (`btr acp` — Zed & Neovim)
 
-`btr acp` exposes a lightweight **Agent Client Protocol (ACP v1)** JSON-RPC 2.0 server over `stdio`, running `btr`'s own autonomous shell tool and exposing `/fork`, `/merge`, `/rewind`, `/rename`, `/model`, `/export`, and `/context` as ACP slash commands.
+`btr acp` exposes a lightweight **Agent Client Protocol (ACP v1)** JSON-RPC 2.0 server over `stdio`, running `btr`'s own autonomous shell tool and exposing `/fork`, `/diff`, `/merge`, `/tree`, `/rewind`, `/rename`, `/model`, `/export`, and `/context` as ACP slash commands.
 
 ### Zed (`~/.config/zed/settings.json`)
 ```json
