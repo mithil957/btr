@@ -31,6 +31,13 @@ from .registry import registered_providers
 from .session import InvalidSessionIdError, Session, SessionBusy, SessionStore
 from .shell import ShellNotFoundError
 from .transcript import TranscriptValidationError
+from .worktree import (
+    GitIntegrateAction,
+    WorktreeError,
+    generate_git_patch,
+    inspect_git_branch,
+    remove_git_worktree,
+)
 
 __all__ = [
     "cmd_diff",
@@ -38,6 +45,7 @@ __all__ = [
     "cmd_fork",
     "cmd_merge",
     "cmd_tree",
+    "cmd_worktree",
 ]
 
 
@@ -119,6 +127,19 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
     )
     p.add_argument("--workdir", default=None, help="Optional override working directory for the forked branch")
     p.add_argument(
+        "-w",
+        "--worktree",
+        action="store_true",
+        help="Create an isolated git worktree + dedicated branch for this fork (preserves parent KV prefix cache)",
+    )
+    p.add_argument("--worktree-branch", default=None, help="Explicit git branch name for --worktree")
+    p.add_argument("--worktree-path", default=None, help="Explicit destination directory for --worktree")
+    p.add_argument(
+        "--copy-dirty",
+        action="store_true",
+        help="With --worktree, copy uncommitted tracked & untracked parent edits into the new worktree",
+    )
+    p.add_argument(
         "--run",
         "-p",
         dest="run_prompt",
@@ -172,6 +193,7 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
     if args.readonly and args.run_prompt is None:
         print("btr fork: --readonly requires --run / -p", file=sys.stderr)
         return 1
+    use_worktree = bool(args.worktree or args.worktree_branch or args.worktree_path or args.copy_dirty)
 
     try:
         home = ensure_home(args.home)
@@ -185,6 +207,10 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                 title=args.title,
                 preserve_cache=not args.no_cache,
                 workdir=args.workdir,
+                worktree=use_worktree,
+                worktree_branch=args.worktree_branch,
+                worktree_path=args.worktree_path,
+                copy_dirty=args.copy_dirty,
             ) as forked:
                 payload: dict[str, Any] = {
                     "session_id": forked.session_id,
@@ -196,16 +222,25 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                     "workdir": str(forked.workdir),
                     "transcript_path": str(forked.transcript.path),
                 }
+                if forked.meta.worktree_path:
+                    payload["worktree_path"] = forked.meta.worktree_path
+                if forked.meta.git_branch:
+                    payload["git_branch"] = forked.meta.git_branch
+                if forked.meta.git_base_commit:
+                    payload["git_base_commit"] = forked.meta.git_base_commit
             if args.json:
                 print(_dump_json(payload))
             else:
                 cache_lbl = "cache-shared" if payload["cache_shared"] else "fresh-cache"
+                wt_lbl = f", wt:{payload['git_branch']}" if payload.get("git_branch") else ""
                 print(
                     f"Forked {payload['parent_id']} -> {payload['session_id']} "
-                    f"({payload['title']!r}, fork@{payload['fork_item_index']}, {cache_lbl})"
+                    f"({payload['title']!r}, fork@{payload['fork_item_index']}, {cache_lbl}{wt_lbl})"
                 )
-                print(f"  resume: btr --session {payload['session_id']}")
-                print(f"  diff:   btr diff {payload['session_id']}")
+                if payload.get("worktree_path"):
+                    print(f"  worktree: {payload['worktree_path']} (branch {payload.get('git_branch', '')})")
+                print(f"  resume:   btr --session {payload['session_id']}")
+                print(f"  diff:     btr diff {payload['session_id']}")
             return 0
 
         prompt_text = _read_prompt_arg(args.run_prompt)
@@ -218,6 +253,10 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
             max_turns=args.max_turns,
             preserve_cache=not args.no_cache,
             workdir=args.workdir,
+            worktree=use_worktree,
+            worktree_branch=args.worktree_branch,
+            worktree_path=args.worktree_path,
+            copy_dirty=args.copy_dirty,
             readonly=args.readonly,
             sandbox=args.sandbox,
             allow_network=args.allow_network,
@@ -254,6 +293,7 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
         SessionBusy,
         ShellNotFoundError,
         TranscriptValidationError,
+        WorktreeError,
         UnicodeDecodeError,
         ValueError,
         OSError,
@@ -279,6 +319,8 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
             flags = ["cache" if result.cache_shared else "fresh"]
             if result.readonly:
                 flags.append("ro")
+            if result.git_branch:
+                flags.append(f"wt:{result.git_branch}")
             print(
                 f"[fork {result.session_id}] status={result.status} turns={result.turns} "
                 f"tools={result.tool_calls} dur={result.duration_s:.1f}s ({', '.join(flags)})",
@@ -370,6 +412,17 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
     p.add_argument("--allow-network", action="store_true", help="Allow outbound shell network inside --readonly")
     p.add_argument("--no-cache", action="store_true", help="Disable shared ancestor prompt KV-cache on branches")
     p.add_argument("--workdir", default=None, help="Optional override working directory for branches")
+    p.add_argument(
+        "-w",
+        "--worktree",
+        action="store_true",
+        help="Give each parallel branch its own isolated git worktree + branch (shared parent KV cache)",
+    )
+    p.add_argument(
+        "--copy-dirty",
+        action="store_true",
+        help="With --worktree, copy uncommitted parent edits into each branch worktree",
+    )
     p.add_argument("--provider", choices=provider_choices, default=None, help="Default provider override for branches")
     p.add_argument("--model", default=None, help="Default model override for branches")
     p.add_argument(
@@ -445,6 +498,16 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
                         else (not args.no_cache)
                     ),
                     workdir=entry.get("workdir") if entry.get("workdir") is not None else args.workdir,
+                    worktree=(
+                        bool(entry["worktree"])
+                        if "worktree" in entry
+                        else bool(args.worktree or args.copy_dirty)
+                    ),
+                    worktree_branch=entry.get("worktree_branch"),
+                    worktree_path=entry.get("worktree_path"),
+                    copy_dirty=(
+                        bool(entry["copy_dirty"]) if "copy_dirty" in entry else bool(args.copy_dirty)
+                    ),
                     readonly=bool(entry["readonly"]) if "readonly" in entry else args.readonly,
                     sandbox=str(entry.get("sandbox") or args.sandbox),
                     allow_network=(
@@ -490,6 +553,7 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
         SessionBusy,
         ShellNotFoundError,
         TranscriptValidationError,
+        WorktreeError,
         UnicodeDecodeError,
         ValueError,
         OSError,
@@ -532,6 +596,11 @@ def cmd_diff(argv: list[str], *, default_home: str | None = None) -> int:
     p.add_argument("second", nargs="?", default=None, help="Optional branch session ID when first is the target")
     p.add_argument("--into", dest="target", default=None, help="Explicit target session ID (default: branch's parent)")
     p.add_argument("--force", action="store_true", help="Inspect full post-fork divergence even if already merged")
+    p.add_argument(
+        "--patch",
+        action="store_true",
+        help="Emit the full unified git diff of the branch's worktree against its base commit",
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON diff object on stdout")
     p.add_argument("--home", default=default_home, help="Override $BTR_HOME")
     args = p.parse_args(argv)
@@ -539,6 +608,7 @@ def cmd_diff(argv: list[str], *, default_home: str | None = None) -> int:
     try:
         home = ensure_home(args.home)
         store = SessionStore(home)
+        patch_text = ""
         if args.second is not None:
             if args.target is not None:
                 raise ValueError("cannot specify both two positional session IDs and --into")
@@ -546,6 +616,15 @@ def cmd_diff(argv: list[str], *, default_home: str | None = None) -> int:
             branch_id = store.resolve(args.second)
             with store.open_readonly(target_id) as target_sess, store.open_readonly(branch_id) as branch_sess:
                 diff = session_ops.diff_branch(target_sess, branch_sess, force=args.force)
+                if args.patch:
+                    if not (branch_sess.meta.worktree_path or branch_sess.meta.git_branch):
+                        raise WorktreeError(f"branch {branch_id!r} has no associated git worktree")
+                    patch_text = generate_git_patch(
+                        branch_sess.meta.worktree_path,
+                        base_commit=branch_sess.meta.git_base_commit,
+                        git_branch=branch_sess.meta.git_branch,
+                        repo_root=branch_sess.meta.worktree_repo_root,
+                    ).decode("utf-8", errors="replace")
         else:
             branch_id = store.resolve(args.first)
             with store.open_readonly(branch_id) as branch_sess:
@@ -562,7 +641,23 @@ def cmd_diff(argv: list[str], *, default_home: str | None = None) -> int:
                     target_id = store.resolve(env_sid)
                 with store.open_readonly(target_id) as target_sess:
                     diff = session_ops.diff_branch(target_sess, branch_sess, force=args.force)
-    except (FileNotFoundError, InvalidSessionIdError, TranscriptValidationError, ValueError, OSError) as exc:
+                if args.patch:
+                    if not (branch_sess.meta.worktree_path or branch_sess.meta.git_branch):
+                        raise WorktreeError(f"branch {branch_id!r} has no associated git worktree")
+                    patch_text = generate_git_patch(
+                        branch_sess.meta.worktree_path,
+                        base_commit=branch_sess.meta.git_base_commit,
+                        git_branch=branch_sess.meta.git_branch,
+                        repo_root=branch_sess.meta.worktree_repo_root,
+                    ).decode("utf-8", errors="replace")
+    except (
+        FileNotFoundError,
+        InvalidSessionIdError,
+        TranscriptValidationError,
+        WorktreeError,
+        ValueError,
+        OSError,
+    ) as exc:
         print(f"btr diff: {exc}", file=sys.stderr)
         return 1
 
@@ -571,7 +666,11 @@ def cmd_diff(argv: list[str], *, default_home: str | None = None) -> int:
         data["preview_items"] = [
             {"index": idx, "role": role, "preview": prev} for idx, role, prev in diff.preview_items
         ]
+        if args.patch:
+            data["git_patch"] = patch_text
         print(_dump_json(data))
+    elif args.patch:
+        sys.stdout.write(patch_text)
     else:
         print(format_branch_diff(diff, sanitize=True))
     return 0
@@ -601,6 +700,32 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
     mode_group.add_argument("--replay", action="store_true", help="Replay full post-fork divergence items")
     p.add_argument("--summary", default=None, help="Explicit summary text (squash or header note)")
     p.add_argument("--items", dest="items_spec", default=None, help="Cherry-pick divergence indices (e.g. 0:3,5)")
+    git_group = p.add_mutually_exclusive_group()
+    git_group.add_argument(
+        "--git-apply",
+        action="store_true",
+        help="Validate and apply the branch worktree's full git diff into the target repo working tree",
+    )
+    git_group.add_argument(
+        "--git-merge",
+        action="store_true",
+        help="Safely `git merge --no-edit` the branch's committed git branch into the target repo (aborts on conflict)",
+    )
+    p.add_argument(
+        "--cleanup-worktree",
+        action="store_true",
+        help="Remove the branch's git worktree after a successful merge",
+    )
+    p.add_argument(
+        "--force-cleanup",
+        action="store_true",
+        help="Force worktree/branch removal with --cleanup-worktree even if dirty/unmerged",
+    )
+    p.add_argument(
+        "--delete-branch",
+        action="store_true",
+        help="Also delete the git branch when removing the worktree (implies --cleanup-worktree)",
+    )
     p.add_argument("--force", action="store_true", help="Re-merge full divergence ignoring prior merge cursor")
     p.add_argument("--dry-run", action="store_true", help="Preview merge impact without mutating the target session")
     p.add_argument("--json", action="store_true", help="Emit JSON result envelope on stdout")
@@ -615,8 +740,16 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
     elif args.pruned:
         mode = "pruned"
 
+    git_action: GitIntegrateAction = "apply" if args.git_apply else ("merge" if args.git_merge else "none")
+    cleanup_wt = bool(args.cleanup_worktree or args.force_cleanup or args.delete_branch)
     if len(args.branches) > 1 and args.items_spec is not None:
         print("btr merge: --items can only be used when merging a single branch", file=sys.stderr)
+        return 1
+    if len(args.branches) > 1 and (git_action != "none" or cleanup_wt):
+        print(
+            "btr merge: --git-apply/--git-merge/--cleanup-worktree can only be used when merging a single branch",
+            file=sys.stderr,
+        )
         return 1
 
     try:
@@ -662,6 +795,10 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
                     items_spec=args.items_spec,
                     force=args.force,
                     dry_run=args.dry_run,
+                    git_action=git_action,
+                    cleanup_worktree=cleanup_wt,
+                    force_cleanup=args.force_cleanup,
+                    delete_branch=args.delete_branch,
                 )
             else:
                 result = session_ops.merge_many(
@@ -677,6 +814,7 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
         InvalidSessionIdError,
         SessionBusy,
         TranscriptValidationError,
+        WorktreeError,
         ValueError,
         OSError,
     ) as exc:
@@ -751,4 +889,202 @@ def cmd_tree(argv: list[str], *, default_home: str | None = None) -> int:
     else:
         current_sid = focus_id or (os.environ.get("BTR_SESSION_ID") or "").strip() or None
         print(format_session_tree(tree, current_session_id=current_sid, sanitize=True))
+    return 0
+
+
+def _collect_worktree_entries(home: Path, store: SessionStore) -> list[dict[str, Any]]:
+    """Collect all btr sessions that have an associated git worktree along with live git + merge status."""
+    db_path = memory_db_path(home)
+    merged_map: dict[str, list[dict[str, Any]]] = {}
+    candidate_ids: list[str] = []
+    if db_path.is_file():
+        with MemoryReader(db_path) as reader:
+            tree = reader.session_tree(None, source="btr", limit=500)
+        for sid, node in tree.get("nodes", {}).items():
+            if node.get("worktree_path") or node.get("git_branch"):
+                candidate_ids.append(sid)
+                merged_map[sid] = list(node.get("merged_into") or [])
+
+    entries: list[dict[str, Any]] = []
+    for sid in candidate_ids:
+        try:
+            with store.open_readonly(sid) as sess:
+                meta = sess.meta
+                if not (meta.worktree_path or meta.git_branch):
+                    continue
+                gd = inspect_git_branch(
+                    meta.worktree_path,
+                    base_commit=meta.git_base_commit,
+                    git_branch=meta.git_branch,
+                    repo_root=meta.worktree_repo_root,
+                )
+                entries.append(
+                    {
+                        "session_id": sid,
+                        "parent_id": meta.parent_id,
+                        "title": meta.title,
+                        "worktree_path": meta.worktree_path,
+                        "repo_root": meta.worktree_repo_root or gd.repo_root,
+                        "git_branch": meta.git_branch or gd.git_branch,
+                        "base_commit": meta.git_base_commit,
+                        "worktree_exists": gd.worktree_exists,
+                        "commits_ahead": gd.commits_ahead,
+                        "dirty_files": gd.dirty_files,
+                        "files_changed": len(gd.files_changed),
+                        "insertions": gd.insertions,
+                        "deletions": gd.deletions,
+                        "merged_into": merged_map.get(sid, []),
+                        "error": gd.error,
+                    }
+                )
+        except (FileNotFoundError, InvalidSessionIdError, TranscriptValidationError, OSError):
+            continue
+    return entries
+
+
+def cmd_worktree(argv: list[str], *, default_home: str | None = None) -> int:
+    """`btr worktree [list | remove <session_id> | prune]` — manage git worktrees coupled to forked sessions."""
+    p = argparse.ArgumentParser(
+        prog="btr worktree",
+        description="List, remove, or safely prune git worktrees created by `btr fork --worktree` / `btr fanout --worktree`.",
+    )
+    sub = p.add_subparsers(dest="action")
+
+    p_list = sub.add_parser("list", help="List sessions with associated git worktrees and their status")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON list on stdout")
+    p_list.add_argument("--home", default=default_home, help="Override $BTR_HOME")
+
+    p_rm = sub.add_parser("remove", help="Remove a specific session's git worktree")
+    p_rm.add_argument("session_id", help="Session ID or prefix whose git worktree should be removed")
+    p_rm.add_argument("--force", action="store_true", help="Force removal even if worktree has uncommitted edits")
+    p_rm.add_argument("--delete-branch", action="store_true", help="Also delete the session's git branch")
+    p_rm.add_argument("--json", action="store_true", help="Emit JSON result on stdout")
+    p_rm.add_argument("--home", default=default_home, help="Override $BTR_HOME")
+
+    p_prune = sub.add_parser("prune", help="Safely remove clean worktrees belonging to already-merged sessions")
+    p_prune.add_argument(
+        "--delete-branches",
+        action="store_true",
+        help="Also delete git branches safely via `git branch -d` (skips branches with unmerged commits)",
+    )
+    p_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without removing anything")
+    p_prune.add_argument("--json", action="store_true", help="Emit JSON summary on stdout")
+    p_prune.add_argument("--home", default=default_home, help="Override $BTR_HOME")
+
+    # Default `btr worktree` with no subcommand to `list`.
+    if not argv or argv[0].startswith("-"):
+        argv = ["list", *argv]
+    args = p.parse_args(argv)
+
+    try:
+        raw_home = getattr(args, "home", None) or default_home
+        home = ensure_home(Path(raw_home) if raw_home else None)
+        store = SessionStore(home)
+
+        if args.action == "list":
+            entries = _collect_worktree_entries(home, store)
+            if args.json:
+                print(_dump_json(entries))
+            elif not entries:
+                print("(no worktree-backed sessions found)")
+            else:
+                for e in entries:
+                    state = "active" if e["worktree_exists"] else "removed"
+                    merged_lbl = "merged" if e["merged_into"] else "unmerged"
+                    title_lbl = f" ({e['title']})" if e["title"] else ""
+                    print(
+                        f"{e['session_id']}{title_lbl}  [{state}, {merged_lbl}]  "
+                        f"branch={e['git_branch']}  +{e['commits_ahead']}c {e['dirty_files']}d {e['files_changed']}f"
+                    )
+                    print(f"  path: {e['worktree_path']}")
+            return 0
+
+        if args.action == "remove":
+            sid = store.resolve(args.session_id)
+            with store.open_readonly(sid) as sess:
+                if not sess.meta.worktree_path:
+                    raise WorktreeError(f"session {sid!r} has no associated git worktree")
+                wt_path = sess.meta.worktree_path
+                repo_root = sess.meta.worktree_repo_root
+                git_branch = sess.meta.git_branch
+            res = remove_git_worktree(
+                wt_path,
+                repo_root=repo_root,
+                git_branch=git_branch,
+                force=args.force,
+                delete_branch=args.delete_branch,
+                home=home,
+            )
+            if args.json:
+                print(_dump_json({"session_id": sid, **dataclasses.asdict(res)}))
+            else:
+                parts = []
+                if res.removed_worktree:
+                    parts.append(f"removed worktree {res.worktree_path}")
+                if res.deleted_branch:
+                    parts.append(f"deleted branch {res.git_branch}")
+                if res.note:
+                    parts.append(res.note)
+                print(f"Session {sid}: " + ("; ".join(parts) or "no changes"))
+            return 0
+
+        if args.action == "prune":
+            entries = _collect_worktree_entries(home, store)
+            pruned: list[dict[str, Any]] = []
+            skipped: list[dict[str, Any]] = []
+            for e in entries:
+                sid = e["session_id"]
+                if not e["merged_into"]:
+                    skipped.append({"session_id": sid, "reason": "session not merged"})
+                    continue
+                if e["worktree_exists"] and e["dirty_files"] > 0:
+                    skipped.append({"session_id": sid, "reason": f"{e['dirty_files']} dirty file(s)"})
+                    continue
+                if not e["worktree_exists"] and not args.delete_branches:
+                    continue
+                if args.dry_run:
+                    pruned.append(
+                        {
+                            "session_id": sid,
+                            "worktree_path": e["worktree_path"],
+                            "git_branch": e["git_branch"],
+                            "dry_run": True,
+                        }
+                    )
+                    continue
+                try:
+                    res = remove_git_worktree(
+                        e["worktree_path"],
+                        repo_root=e["repo_root"],
+                        git_branch=e["git_branch"],
+                        force=False,
+                        delete_branch=args.delete_branches,
+                        home=home,
+                    )
+                    pruned.append({"session_id": sid, **dataclasses.asdict(res)})
+                except WorktreeError as exc:
+                    skipped.append({"session_id": sid, "reason": str(exc)})
+
+            if args.json:
+                print(_dump_json({"dry_run": args.dry_run, "pruned": pruned, "skipped": skipped}))
+            else:
+                verb = "[dry-run] Would prune" if args.dry_run else "Pruned"
+                print(f"{verb} {len(pruned)} worktree(s); skipped {len(skipped)}.")
+                for item in pruned:
+                    print(f"  - {item['session_id']} ({item['git_branch']}) @ {item['worktree_path']}")
+                for item in skipped:
+                    print(f"  skip {item['session_id']}: {item['reason']}")
+            return 0
+    except (
+        FileNotFoundError,
+        InvalidSessionIdError,
+        TranscriptValidationError,
+        WorktreeError,
+        sqlite3.Error,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"btr worktree: {exc}", file=sys.stderr)
+        return 1
+
     return 0

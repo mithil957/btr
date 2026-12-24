@@ -333,6 +333,10 @@ class SessionRuntime:
         *,
         preserve_cache: bool = True,
         workdir: Path | str | None = None,
+        worktree: bool = False,
+        worktree_branch: str | None = None,
+        worktree_path: Path | str | None = None,
+        copy_dirty: bool = False,
         provider: Provider | None = None,
         provider_factory: ProviderFactory | None = None,
     ) -> SessionRuntime:
@@ -351,6 +355,10 @@ class SessionRuntime:
             title=title,
             preserve_cache=preserve_cache,
             workdir=workdir,
+            worktree=worktree,
+            worktree_branch=worktree_branch,
+            worktree_path=worktree_path,
+            copy_dirty=copy_dirty,
         )
         return SessionRuntime.from_session(
             store=self.store,

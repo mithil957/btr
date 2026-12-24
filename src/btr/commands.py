@@ -16,6 +16,7 @@ from .runtime import SessionRuntime
 from .session import InvalidSessionIdError, Session, SessionBusy
 from .shell import ShellNotFoundError
 from .transcript import TranscriptValidationError
+from .worktree import GitIntegrateAction, WorktreeError
 
 __all__ = [
     "SHARED_SLASH_COMMANDS",
@@ -44,10 +45,11 @@ SHARED_SLASH_COMMANDS = frozenset(
 
 _MERGE_USAGE = (
     'Usage: /merge <branch_id...> [--mode squash|pruned|replay | --pruned | --replay] '
-    '[--summary "..."] [--items SPEC] [--force] [--dry-run]'
+    '[--summary "..."] [--items SPEC] [--git-apply | --git-merge] '
+    '[--cleanup-worktree [--force-cleanup] [--delete-branch]] [--force] [--dry-run]'
 )
 _DIFF_USAGE = "Usage: /diff <branch_id> [--force]"
-_FORK_USAGE = "Usage: /fork [title] [--no-cache]"
+_FORK_USAGE = "Usage: /fork [title] [--worktree [-b BRANCH] [--copy-dirty]] [--no-cache]"
 _TREE_USAGE = "Usage: /tree [--all] [--limit N]"
 _EXPORT_USAGE = "Usage: /export [path.md] [--full]"
 
@@ -62,6 +64,9 @@ class ExportArgs:
 class ForkArgs:
     title: str | None = None
     preserve_cache: bool = True
+    worktree: bool = False
+    worktree_branch: str | None = None
+    copy_dirty: bool = False
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -80,6 +85,10 @@ class MergeArgs:
     items_spec: str | None = None
     force: bool = False
     dry_run: bool = False
+    git_action: GitIntegrateAction = "none"
+    cleanup_worktree: bool = False
+    force_cleanup: bool = False
+    delete_branch: bool = False
 
     @property
     def all_branch_queries(self) -> tuple[str, ...]:
@@ -118,28 +127,59 @@ def parse_export_args(rest: str) -> ExportArgs:
 
 
 def parse_fork_args(rest: str) -> ForkArgs:
-    """Parse `/fork [title...] [--no-cache]` preserving unquoted multi-word titles."""
+    """Parse `/fork [title...] [--worktree] [--branch NAME] [--copy-dirty] [--no-cache]`."""
     stripped = rest.strip()
     if not stripped:
         return ForkArgs(title=None, preserve_cache=True)
     preserve_cache = True
+    worktree = False
+    worktree_branch: str | None = None
+    copy_dirty = False
     # Try shlex first so quoted titles work, falling back to whitespace split for unquoted apostrophes.
     try:
         tokens = shlex.split(stripped)
     except ValueError:
         tokens = stripped.split()
     title_parts: list[str] = []
-    for tok in tokens:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
         if tok in ("--no-cache", "--fresh-cache"):
             preserve_cache = False
+            i += 1
         elif tok == "--cache":
             preserve_cache = True
-        elif tok.startswith("--"):
+            i += 1
+        elif tok in ("--worktree", "-w"):
+            worktree = True
+            i += 1
+        elif tok == "--copy-dirty":
+            copy_dirty = True
+            worktree = True
+            i += 1
+        elif tok in ("--branch", "--worktree-branch", "-b"):
+            if i + 1 >= len(tokens):
+                raise ValueError(_FORK_USAGE)
+            worktree_branch = tokens[i + 1]
+            worktree = True
+            i += 2
+        elif tok.startswith("--branch=") or tok.startswith("--worktree-branch="):
+            worktree_branch = tok.split("=", 1)[1]
+            worktree = True
+            i += 1
+        elif tok.startswith("-"):
             raise ValueError(f"{_FORK_USAGE} (unknown flag {tok!r})")
         else:
             title_parts.append(tok)
+            i += 1
     title = " ".join(title_parts).strip() or None
-    return ForkArgs(title=title, preserve_cache=preserve_cache)
+    return ForkArgs(
+        title=title,
+        preserve_cache=preserve_cache,
+        worktree=worktree,
+        worktree_branch=worktree_branch,
+        copy_dirty=copy_dirty,
+    )
 
 
 def parse_diff_args(rest: str) -> DiffArgs:
@@ -170,6 +210,16 @@ def parse_merge_args(rest: str) -> MergeArgs:
     items_spec: str | None = None
     force = False
     dry_run = False
+    git_action: GitIntegrateAction = "none"
+    cleanup_worktree = False
+    force_cleanup = False
+    delete_branch = False
+
+    def _set_git_action(new_action: GitIntegrateAction) -> None:
+        nonlocal git_action
+        if git_action != "none" and git_action != new_action:
+            raise ValueError(f"{_MERGE_USAGE} (cannot combine --git-apply and --git-merge)")
+        git_action = new_action
 
     def _set_mode(new_mode: session_ops.MergeMode) -> None:
         nonlocal chosen_mode
@@ -225,6 +275,23 @@ def parse_merge_args(rest: str) -> MergeArgs:
         elif tok == "--dry-run":
             dry_run = True
             i += 1
+        elif tok == "--git-apply":
+            _set_git_action("apply")
+            i += 1
+        elif tok == "--git-merge":
+            _set_git_action("merge")
+            i += 1
+        elif tok == "--cleanup-worktree":
+            cleanup_worktree = True
+            i += 1
+        elif tok == "--force-cleanup":
+            force_cleanup = True
+            cleanup_worktree = True
+            i += 1
+        elif tok == "--delete-branch":
+            delete_branch = True
+            cleanup_worktree = True
+            i += 1
         elif tok.startswith("-"):
             raise ValueError(f"{_MERGE_USAGE} (unknown flag {tok!r})")
         else:
@@ -235,6 +302,10 @@ def parse_merge_args(rest: str) -> MergeArgs:
         raise ValueError(_MERGE_USAGE)
     if len(branch_queries) > 1 and items_spec is not None:
         raise ValueError(f"{_MERGE_USAGE} (--items cannot be combined with multiple branches)")
+    if len(branch_queries) > 1 and (git_action != "none" or cleanup_worktree):
+        raise ValueError(
+            f"{_MERGE_USAGE} (--git-apply/--git-merge/--cleanup-worktree require a single branch)"
+        )
 
     effective_mode: session_ops.MergeMode = chosen_mode if chosen_mode is not None else "squash"
     return MergeArgs(
@@ -246,6 +317,10 @@ def parse_merge_args(rest: str) -> MergeArgs:
         items_spec=items_spec,
         force=force,
         dry_run=dry_run,
+        git_action=git_action,
+        cleanup_worktree=cleanup_worktree,
+        force_cleanup=force_cleanup,
+        delete_branch=delete_branch,
     )
 
 
@@ -271,6 +346,10 @@ def format_context_summary(
     if runtime.session is not None and runtime.session.meta.cache_origin_session_id:
         origin = clean(runtime.session.meta.cache_origin_session_id)
         lines.append(f"cache_root: {origin} (prefix-shared)")
+    if runtime.session is not None and runtime.session.meta.git_branch:
+        lines.append(f"git_branch: {clean(runtime.session.meta.git_branch)}")
+    if runtime.session is not None and runtime.session.meta.worktree_path:
+        lines.append(f"worktree:   {clean(runtime.session.meta.worktree_path)}")
     if children_ids:
         lines.append(f"children:   {', '.join(children_ids)}  (inspect via `mem session <id>` or `/tree`)")
     if sibling_ids:
@@ -324,8 +403,41 @@ def format_branch_diff(diff: session_ops.BranchDiff, *, sanitize: bool = True) -
     else:
         lines.append("Status:  unmerged")
 
+    def _append_git_section() -> None:
+        gd = diff.git_diff
+        if gd is None:
+            return
+        lines.append("Git worktree:")
+        br_lbl = clean(gd.git_branch) or "(detached)"
+        base_short = clean(gd.base_commit[:8]) if gd.base_commit else "?"
+        if gd.error:
+            lines.append(f"  branch:   {br_lbl}  ({clean(gd.error)})")
+            return
+        wt_state = "active" if gd.worktree_exists else "removed"
+        lines.append(
+            f"  branch:   {br_lbl}  (base {base_short} | +{gd.commits_ahead} commit(s), "
+            f"{gd.dirty_files} dirty file(s), worktree {wt_state})"
+        )
+        if gd.worktree_path:
+            lines.append(f"  path:     {clean(gd.worktree_path)}")
+        if gd.commit_subjects:
+            for subj in gd.commit_subjects[:6]:
+                lines.append(f"  commit:   {clean(subj)}")
+            if len(gd.commit_subjects) > 6:
+                lines.append(f"  ... (+{len(gd.commit_subjects) - 6} more commit(s))")
+        if gd.files_changed:
+            lines.append(
+                f"  changes:  {len(gd.files_changed)} file(s), +{gd.insertions}/-{gd.deletions}"
+            )
+            if gd.diff_stat:
+                for stat_ln in gd.diff_stat.splitlines()[:12]:
+                    lines.append(f"    {clean(stat_ln)}")
+        else:
+            lines.append("  changes:  (clean — no git diff vs base)")
+
     if diff.pending_items == 0:
         lines.append("Pending: (up to date — no new items to merge; pass --force to inspect full divergence)")
+        _append_git_section()
         return "\n".join(lines)
 
     lines.append(
@@ -354,6 +466,7 @@ def format_branch_diff(diff: session_ops.BranchDiff, *, sanitize: bool = True) -
         lines.append(f"  [{idx}] {clean(role):9s} {clean(preview)}")
     if len(diff.preview_items) > max_preview:
         lines.append(f"  ... (+{len(diff.preview_items) - max_preview} more item(s))")
+    _append_git_section()
     return "\n".join(lines)
 
 
@@ -425,6 +538,10 @@ def run_merge_command(
                 items_spec=parsed.items_spec,
                 force=parsed.force,
                 dry_run=parsed.dry_run,
+                git_action=parsed.git_action,
+                cleanup_worktree=parsed.cleanup_worktree,
+                force_cleanup=parsed.force_cleanup,
+                delete_branch=parsed.delete_branch,
             )
         branches = [_open_branch(stack, bid) for bid in branch_ids]
         return session_ops.merge_many(
@@ -457,10 +574,24 @@ def format_merge_message(merged: session_ops.MergeResult | session_ops.MultiMerg
         extras.append(f"~{merged.est_tokens_added:,} tok")
     extra_str = (", " + ", ".join(extras)) if extras else ""
     verb = "[dry-run] Would merge" if merged.dry_run else "Merged"
-    return (
+    msg = (
         f"{verb} {merged.branch_session_id} ({merged.mode}, {merged.merged_items} item(s) "
         f"from fork index {merged.fork_item_index}{extra_str})."
     )
+    if merged.git_result is not None:
+        msg += f"\nGit: {merged.git_result.summary}"
+    if merged.worktree_cleanup is not None:
+        cl = merged.worktree_cleanup
+        cl_bits = []
+        if cl.removed_worktree:
+            cl_bits.append(f"removed worktree {cl.worktree_path}")
+        if cl.deleted_branch:
+            cl_bits.append(f"deleted branch {cl.git_branch}")
+        if cl.note:
+            cl_bits.append(cl.note)
+        if cl_bits:
+            msg += f"\nCleanup: {'; '.join(cl_bits)}"
+    return msg
 
 
 def format_merge_meta(merged: session_ops.MergeResult | session_ops.MultiMergeResult) -> dict[str, Any]:
@@ -472,7 +603,7 @@ def format_merge_meta(merged: session_ops.MergeResult | session_ops.MultiMergeRe
             "dryRun": merged.dry_run,
             "estTokensAdded": merged.est_tokens_added,
         }
-    return {
+    out: dict[str, Any] = {
         "mergedBranchId": merged.branch_session_id,
         "mode": merged.mode,
         "dryRun": merged.dry_run,
@@ -480,6 +611,14 @@ def format_merge_meta(merged: session_ops.MergeResult | session_ops.MultiMergeRe
         "incremental": merged.incremental,
         "estTokensAdded": merged.est_tokens_added,
     }
+    if merged.git_result is not None:
+        out["gitAction"] = merged.git_result.action
+        out["gitBranch"] = merged.git_result.git_branch
+        out["gitSummary"] = merged.git_result.summary
+    if merged.worktree_cleanup is not None:
+        out["worktreeRemoved"] = merged.worktree_cleanup.removed_worktree
+        out["gitBranchDeleted"] = merged.worktree_cleanup.deleted_branch
+    return out
 
 
 def _run_tree_command(runtime: SessionRuntime, rest: str, *, sanitize: bool) -> str:
@@ -623,6 +762,7 @@ def dispatch_slash_command(
                 InvalidSessionIdError,
                 SessionBusy,
                 TranscriptValidationError,
+                WorktreeError,
                 ValueError,
                 OSError,
             ) as exc:
@@ -669,19 +809,37 @@ def dispatch_slash_command(
             old_id = runtime.session_id
             try:
                 f_args = parse_fork_args(rest)
-                forked = runtime.spawn_fork(title=f_args.title, preserve_cache=f_args.preserve_cache)
-            except (ValueError, OSError, ShellNotFoundError) as exc:
+                forked = runtime.spawn_fork(
+                    title=f_args.title,
+                    preserve_cache=f_args.preserve_cache,
+                    worktree=f_args.worktree,
+                    worktree_branch=f_args.worktree_branch,
+                    copy_dirty=f_args.copy_dirty,
+                )
+            except (ValueError, OSError, ShellNotFoundError, WorktreeError) as exc:
                 msg = str(exc)
                 return SlashCommandResult(message=msg, is_error=not msg.startswith("Usage:"))
-            cache_note = "cache-shared" if (f_args.preserve_cache and forked.session is not None and forked.session.meta.cache_origin_session_id) else "fresh-cache"
+            cache_note = (
+                "cache-shared"
+                if (f_args.preserve_cache and forked.session is not None and forked.session.meta.cache_origin_session_id)
+                else "fresh-cache"
+            )
+            wt_branch = forked.session.meta.git_branch if forked.session is not None else ""
+            wt_path = forked.session.meta.worktree_path if forked.session is not None else ""
+            wt_suffix = f", worktree: {wt_branch} @ {wt_path}" if wt_branch else ""
+            meta_out: dict[str, Any] = {
+                "forkedSessionId": forked.session_id,
+                "cacheShared": cache_note == "cache-shared",
+            }
+            if wt_branch:
+                meta_out["gitBranch"] = wt_branch
+            if wt_path:
+                meta_out["worktreePath"] = wt_path
             return SlashCommandResult(
-                message=f"Forked {old_id} -> {forked.session_id} (title: {forked.title!r}, {cache_note}).",
+                message=f"Forked {old_id} -> {forked.session_id} (title: {forked.title!r}, {cache_note}{wt_suffix}).",
                 new_runtime=forked,
                 old_session_id=old_id,
-                meta={
-                    "forkedSessionId": forked.session_id,
-                    "cacheShared": cache_note == "cache-shared",
-                },
+                meta=meta_out,
                 update_meta={"btr_forked_session_id": forked.session_id, "btr_parent_session_id": old_id},
             )
 

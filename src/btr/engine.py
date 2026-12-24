@@ -103,6 +103,13 @@ def _format_fork_boundary_note(session: Session, shell: ShellExecutor, boundary:
         boundary_shell = shell.shell_name
     if boundary_shell:
         lines.append(f"shell: {boundary_shell}")
+    if boundary.git_branch or boundary.worktree_path:
+        wt_parts: list[str] = []
+        if boundary.git_branch:
+            wt_parts.append(f"branch {boundary.git_branch}")
+        if boundary.worktree_path:
+            wt_parts.append(f"root {boundary.worktree_path}")
+        lines.append(f"git_worktree: {' '.join(wt_parts)} (isolated git worktree)")
     lines.append(f"transcript_path: {paths.transcript_path}")
     if boundary.session_id == session.session_id and bool(getattr(shell, "is_readonly", False)):
         lines.append("sandbox: read-only (writes restricted to this branch's session/scratch directory)")
@@ -168,6 +175,13 @@ def format_session_header(session: Session, shell: ShellExecutor) -> str:
         f"transcript_path: {paths.transcript_path}",
         f"memory_db: {paths.memory_db}",
     ]
+    if not active_bounds and (session.meta.git_branch or session.meta.worktree_path):
+        wt_bits: list[str] = []
+        if session.meta.git_branch:
+            wt_bits.append(f"branch {session.meta.git_branch}")
+        if session.meta.worktree_path:
+            wt_bits.append(f"root {session.meta.worktree_path}")
+        lines.append(f"git_worktree: {' '.join(wt_bits)}")
     total_dreams, scoped_dreams = session.active_dream_counts(workdir=header_workdir)
     if total_dreams > 0:
         if scoped_dreams > 0:

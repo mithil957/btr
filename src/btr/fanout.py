@@ -18,6 +18,7 @@ from .runtime import SessionRuntime
 from .session import Session, SessionBusy, SessionStore
 from .shell import current_fork_depth, resolve_max_fork_depth
 from .types import ProviderKind
+from .worktree import inspect_git_branch
 
 __all__ = [
     "FanoutResult",
@@ -52,6 +53,10 @@ class ForkRunSpec:
     max_turns: int | None = None
     preserve_cache: bool = True
     workdir: Path | str | None = None
+    worktree: bool = False
+    worktree_branch: str | None = None
+    worktree_path: Path | str | None = None
+    copy_dirty: bool = False
     readonly: bool = False
     sandbox: str = "auto"
     allow_network: bool = False
@@ -80,10 +85,15 @@ class ForkRunResult:
     depth: int = 1
     model: str = ""
     provider: str = ""
+    worktree_path: str = ""
+    git_branch: str = ""
+    git_commits: int = 0
+    git_dirty_files: int = 0
+    git_files_changed: int = 0
     error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "index": self.index,
             "session_id": self.session_id,
             "parent_id": self.parent_id,
@@ -104,6 +114,13 @@ class ForkRunResult:
             "provider": self.provider,
             "error": self.error,
         }
+        if self.worktree_path or self.git_branch:
+            d["worktree_path"] = self.worktree_path
+            d["git_branch"] = self.git_branch
+            d["git_commits"] = self.git_commits
+            d["git_dirty_files"] = self.git_dirty_files
+            d["git_files_changed"] = self.git_files_changed
+        return d
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -234,6 +251,10 @@ async def run_fork_headless(
             title=spec.title,
             preserve_cache=spec.preserve_cache,
             workdir=spec.workdir,
+            worktree=spec.worktree,
+            worktree_branch=spec.worktree_branch,
+            worktree_path=spec.worktree_path,
+            copy_dirty=spec.copy_dirty,
         )
 
     runtime: SessionRuntime | None = None
@@ -291,6 +312,20 @@ async def run_fork_headless(
         else:
             finished = await coro
         sess = runtime.session or forked
+        git_commits = 0
+        git_dirty = 0
+        git_files = 0
+        if sess.meta.worktree_path or sess.meta.git_branch:
+            gd = inspect_git_branch(
+                sess.meta.worktree_path,
+                base_commit=sess.meta.git_base_commit,
+                git_branch=sess.meta.git_branch,
+                repo_root=sess.meta.worktree_repo_root,
+            )
+            if not gd.error:
+                git_commits = gd.commits_ahead
+                git_dirty = gd.dirty_files
+                git_files = len(gd.files_changed)
         return ForkRunResult(
             index=index,
             session_id=sid,
@@ -310,6 +345,11 @@ async def run_fork_headless(
             depth=next_depth,
             model=sess.meta.model or (sess.config.model or ""),
             provider=runtime.provider.name,
+            worktree_path=sess.meta.worktree_path,
+            git_branch=sess.meta.git_branch,
+            git_commits=git_commits,
+            git_dirty_files=git_dirty,
+            git_files_changed=git_files,
             error="" if finished.status == "done" else (finished.response if finished.status == "error" else ""),
         )
     except TimeoutError:
@@ -334,6 +374,8 @@ async def run_fork_headless(
             depth=next_depth,
             model=sess.meta.model or (sess.config.model or ""),
             provider=runtime.provider.name,
+            worktree_path=sess.meta.worktree_path,
+            git_branch=sess.meta.git_branch,
             error=f"timed out after {spec.timeout_s}s",
         )
     except asyncio.CancelledError:
@@ -594,6 +636,11 @@ def format_fanout_summary(result: FanoutResult) -> str:
             flags.append("cache")
         if r.readonly:
             flags.append("ro")
+        if r.git_branch:
+            wt_tag = f"wt:{r.git_branch}"
+            if r.git_files_changed or r.git_commits:
+                wt_tag += f" ({r.git_commits}c/{r.git_files_changed}f)"
+            flags.append(wt_tag)
         if r.model:
             flags.append(r.model)
         flag_str = f" [{', '.join(flags)}]" if flags else ""

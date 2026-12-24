@@ -281,6 +281,10 @@ class Session:
                     else {}
                 ),
                 **({"merged_branches": merged_summary} if merged_summary else {}),
+                **({"worktree_path": self.meta.worktree_path} if self.meta.worktree_path else {}),
+                **({"worktree_repo_root": self.meta.worktree_repo_root} if self.meta.worktree_repo_root else {}),
+                **({"git_branch": self.meta.git_branch} if self.meta.git_branch else {}),
+                **({"git_base_commit": self.meta.git_base_commit} if self.meta.git_base_commit else {}),
                 **({"is_dream": True} if self.memory_source == "btr-dream" else {}),
             },
         )

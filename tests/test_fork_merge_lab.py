@@ -1421,5 +1421,420 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
         self.assertEqual(fanout_payload["winner_session_id"], "20261223-200001-win001")
         self.assertEqual(len(fanout_payload["results"]), 2)
 
+    def _init_git_repo(self, repo_dir: Path) -> str:
+        import subprocess
+
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.email", "btr-test@example.com"], cwd=repo_dir, check=True)
+        subprocess.run(["git", "config", "user.name", "BTR Test"], cwd=repo_dir, check=True)
+        (repo_dir / "packages" / "app").mkdir(parents=True, exist_ok=True)
+        (repo_dir / "shared.txt").write_text("base-line-1\nbase-line-2\n", encoding="utf-8")
+        (repo_dir / "packages" / "app" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial commit"], cwd=repo_dir, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+    def test_wave5_worktree_fork_preserves_cache_and_subdir_and_copy_dirty(self) -> None:
+        """Wave 5: `--worktree` creates isolated git worktree preserving subdir, optional `--copy-dirty`, nested root, and 100% KV prefix."""
+        import subprocess
+
+        from btr.memory import format_session_tree
+        from btr.worktree import NotAGitRepoError
+
+        repo = self.root / "git_repo_w5"
+        base_sha = self._init_git_repo(repo)
+        sub_wd = repo / "packages" / "app"
+
+        # Non-git directory fails cleanly without leaking a session
+        non_git = self.root / "not_a_repo"
+        non_git.mkdir(parents=True, exist_ok=True)
+        before_sessions = set(self.store.sessions_dir.iterdir()) if self.store.sessions_dir.exists() else set()
+        with self.store.create(Config(workdir=str(non_git)), title="NonGit") as ng_sess:
+            ng_id = ng_sess.session_id
+            with self.assertRaises(NotAGitRepoError):
+                session_ops.fork(self.store, ng_sess, title="FailWT", worktree=True)
+        after_sessions = set(self.store.sessions_dir.iterdir())
+        self.assertEqual({p.name for p in after_sessions - before_sessions}, {ng_id})
+
+        # Create dirty tracked edit + untracked file in parent repo
+        (repo / "shared.txt").write_text("base-line-1\nparent-dirty-edit\n", encoding="utf-8")
+        (repo / "wip_notes.txt").write_text("untracked parent wip\n", encoding="utf-8")
+        parent_status_before = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
+
+        shell = PosixBashExecutor()
+        with self.store.create(Config(workdir=str(sub_wd)), title="MainRepo") as parent:
+            parent_id = parent.session_id
+            parent.transcript.append_user("Investigate packages/app/mod.py")
+            parent.transcript.append_assistant("Read mod.py; VALUE = 1.")
+            parent.transcript.save(mark_good=True)
+
+            parent_header = format_session_header(parent, shell)
+
+            # 1) Clean worktree fork (copy_dirty=False)
+            with session_ops.fork(
+                self.store,
+                parent,
+                title="Clean Strategy",
+                worktree=True,
+                worktree_branch="btr/custom-clean",
+            ) as clean_child:
+                clean_id = clean_child.session_id
+                wt_path = Path(clean_child.meta.worktree_path)
+                self.assertTrue(wt_path.is_dir())
+                self.assertEqual(clean_child.workdir, (wt_path / "packages" / "app").resolve())
+                self.assertEqual(clean_child.meta.git_branch, "btr/custom-clean")
+                self.assertEqual(clean_child.meta.git_base_commit, base_sha)
+                self.assertEqual(Path(clean_child.meta.worktree_repo_root).resolve(), repo.resolve())
+                # Clean fork does NOT receive parent dirty edits
+                self.assertEqual((wt_path / "shared.txt").read_text(encoding="utf-8"), "base-line-1\nbase-line-2\n")
+                self.assertFalse((wt_path / "wip_notes.txt").exists())
+
+                # 100% byte-identical prompt prefix cache proof!
+                child_header = format_session_header(clean_child, shell)
+                self.assertEqual(child_header, parent_header)
+                projected = project_provider_items(clean_child, shell, clean_child.transcript.items)
+                self.assertEqual(len(projected), len(parent.transcript.items) + 1)
+                self.assertEqual(projected[: len(parent.transcript.items)], list(parent.transcript.items))
+                boundary_note = projected[-1]
+                self.assertIn("git_worktree: branch btr/custom-clean", boundary_note.content)
+                self.assertIn(str(clean_child.workdir), boundary_note.content)
+
+                # Nested grandchild worktree still points to TRUE main repo root!
+                with session_ops.fork(self.store, clean_child, title="Grandchild WT", worktree=True) as gc:
+                    self.assertEqual(Path(gc.meta.worktree_repo_root).resolve(), repo.resolve())
+                    self.assertEqual(gc.meta.cache_origin_session_id, parent_id)
+                    self.assertEqual(format_session_header(gc, shell), parent_header)
+
+            # 2) `--copy-dirty` worktree fork carries both tracked dirty edit and untracked file
+            with session_ops.fork(
+                self.store,
+                parent,
+                title="Dirty Strategy",
+                worktree=True,
+                copy_dirty=True,
+            ) as dirty_child:
+                dirty_wt = Path(dirty_child.meta.worktree_path)
+                self.assertEqual(
+                    (dirty_wt / "shared.txt").read_text(encoding="utf-8"),
+                    "base-line-1\nparent-dirty-edit\n",
+                )
+                self.assertEqual(
+                    (dirty_wt / "wip_notes.txt").read_text(encoding="utf-8"),
+                    "untracked parent wip\n",
+                )
+
+            # Parent git status stayed completely untouched
+            parent_status_after = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
+            self.assertEqual(parent_status_after, parent_status_before)
+
+            # Tree view automatically displays `[fork@N, cache, wt:btr/custom-clean]`
+            tree = parent.store.session_tree(parent_id)
+            rendered_tree = format_session_tree(tree, current_session_id=parent_id, sanitize=False)
+            self.assertIn("wt:btr/custom-clean", rendered_tree)
+            self.assertIn(clean_id, rendered_tree)
+
+    def test_wave5_unified_diff_git_apply_git_merge_conflict_abort_and_cleanup(self) -> None:
+        """Wave 5: Unified diff_branch (git + context), atomic --git-apply / --git-merge, conflict abort, and cleanup."""
+        import subprocess
+
+        from btr.commands import format_branch_diff, format_merge_message
+        from btr.worktree import GitConflictError
+
+        repo = self.root / "git_repo_merge"
+        self._init_git_repo(repo)
+
+        with self.store.create(Config(workdir=str(repo)), title="ParentGit") as parent:
+            parent.transcript.append_user("Refactor shared.txt")
+            parent.transcript.append_assistant("Ready to branch.")
+            parent.transcript.save(mark_good=True)
+
+            # Branch 1: committed edit + uncommitted edit + untracked file -> test diff & --git-apply
+            with session_ops.fork(self.store, parent, title="ApplyBranch", worktree=True) as br1:
+                wt1 = Path(br1.meta.worktree_path)
+                (wt1 / "shared.txt").write_text("base-line-1\ncommitted-change\n", encoding="utf-8")
+                subprocess.run(["git", "add", "shared.txt"], cwd=wt1, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "feat: update shared.txt"], cwd=wt1, check=True)
+                (wt1 / "shared.txt").write_text("base-line-1\ncommitted-change\ndirty-extra\n", encoding="utf-8")
+                (wt1 / "added_helper.py").write_text("def ok() -> bool:\n    return True\n", encoding="utf-8")
+                br1.transcript.append_user("Apply changes")
+                br1.transcript.append_assistant("Updated shared.txt and added added_helper.py.")
+                br1.transcript.save(mark_good=True)
+
+                diff1 = session_ops.diff_branch(parent, br1)
+                self.assertIsNotNone(diff1.git_diff)
+                assert diff1.git_diff is not None
+                self.assertEqual(diff1.git_diff.commits_ahead, 1)
+                self.assertEqual(diff1.git_diff.dirty_files, 2)
+                self.assertIn("shared.txt", diff1.git_diff.files_changed)
+                self.assertIn("added_helper.py", diff1.git_diff.files_changed)
+                self.assertGreater(diff1.git_diff.insertions, 0)
+                diff_txt = format_branch_diff(diff1, sanitize=False)
+                self.assertIn("Git worktree:", diff_txt)
+                self.assertIn("+1 commit(s), 2 dirty file(s)", diff_txt)
+
+                # Dry-run apply mutates neither repo nor transcript
+                before_len = len(parent.transcript.items)
+                dry_res = session_ops.merge(parent, br1, mode="squash", git_action="apply", dry_run=True)
+                self.assertIsNotNone(dry_res.git_result)
+                assert dry_res.git_result is not None
+                self.assertTrue(dry_res.git_result.dry_run)
+                self.assertEqual(len(parent.transcript.items), before_len)
+                self.assertFalse((repo / "added_helper.py").exists())
+
+                # Real apply copies committed + dirty + untracked into parent repo
+                apply_res = session_ops.merge(parent, br1, mode="squash", git_action="apply")
+                self.assertIsNotNone(apply_res.git_result)
+                self.assertEqual(
+                    (repo / "shared.txt").read_text(encoding="utf-8"),
+                    "base-line-1\ncommitted-change\ndirty-extra\n",
+                )
+                self.assertTrue((repo / "added_helper.py").is_file())
+                self.assertIn("Git worktree: branch", parent.transcript.items[-1].to_dict()["content"])
+                self.assertIn("Git: Applied patch", format_merge_message(apply_res))
+
+            # Reset parent working tree to clean HEAD for --git-merge test
+            subprocess.run(["git", "checkout", "--", "shared.txt"], cwd=repo, check=True)
+            (repo / "added_helper.py").unlink()
+
+            # Branch 2: clean committed branch -> --git-merge + --cleanup-worktree + --delete-branch
+            with session_ops.fork(
+                self.store, parent, title="MergeBranch", worktree=True, worktree_branch="btr/clean-merge"
+            ) as br2:
+                wt2 = Path(br2.meta.worktree_path)
+                (wt2 / "packages" / "app" / "mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=wt2, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "feat: set VALUE=42"], cwd=wt2, check=True)
+                br2.transcript.append_user("Set VALUE=42")
+                br2.transcript.append_assistant("Done and committed.")
+                br2.transcript.save(mark_good=True)
+
+                dry_m = session_ops.merge(parent, br2, mode="squash", git_action="merge", dry_run=True)
+                self.assertIsNotNone(dry_m.git_result)
+                assert dry_m.git_result is not None
+                self.assertEqual(dry_m.git_result.commits_merged, 1)
+
+                real_m = session_ops.merge(
+                    parent,
+                    br2,
+                    mode="squash",
+                    git_action="merge",
+                    cleanup_worktree=True,
+                    delete_branch=True,
+                )
+                self.assertEqual((repo / "packages" / "app" / "mod.py").read_text(encoding="utf-8"), "VALUE = 42\n")
+                self.assertFalse(wt2.exists())
+                self.assertIsNotNone(real_m.worktree_cleanup)
+                assert real_m.worktree_cleanup is not None
+                self.assertTrue(real_m.worktree_cleanup.removed_worktree)
+                self.assertTrue(real_m.worktree_cleanup.deleted_branch)
+                br_check = subprocess.run(
+                    ["git", "show-ref", "--verify", "--quiet", "refs/heads/btr/clean-merge"],
+                    cwd=repo,
+                    check=False,
+                )
+                self.assertNotEqual(br_check.returncode, 0)
+
+            # Branch 3: conflicting edit -> GitConflictError aborts merge cleanly & leaves parent transcript untouched
+            with session_ops.fork(self.store, parent, title="ConflictBranch", worktree=True) as br3:
+                wt3 = Path(br3.meta.worktree_path)
+                (wt3 / "shared.txt").write_text("branch-3-conflict-line\nbase-line-2\n", encoding="utf-8")
+                subprocess.run(["git", "add", "shared.txt"], cwd=wt3, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "branch3 edit"], cwd=wt3, check=True)
+                br3.transcript.append_user("Edit shared.txt")
+                br3.transcript.append_assistant("Committed branch3 edit.")
+                br3.transcript.save(mark_good=True)
+
+                # Make conflicting commit on main repo
+                (repo / "shared.txt").write_text("main-conflict-line\nbase-line-2\n", encoding="utf-8")
+                subprocess.run(["git", "add", "shared.txt"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "main edit"], cwd=repo, check=True)
+
+                before_items = len(parent.transcript.items)
+                before_cursors = len(parent.meta.merged_branches)
+                with self.assertRaises(GitConflictError) as ctx:
+                    session_ops.merge(parent, br3, mode="squash", git_action="merge")
+                self.assertIn("shared.txt", ctx.exception.conflicts)
+                # Repo is completely clean (git merge --abort ran) and transcript untouched!
+                self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True), "")
+                self.assertEqual(len(parent.transcript.items), before_items)
+                self.assertEqual(len(parent.meta.merged_branches), before_cursors)
+
+    def test_wave5_parallel_fanout_worktree_isolation_and_cli_worktree_lifecycle(self) -> None:
+        """Wave 5: Concurrent `fanout_forks(worktree=True)` isolates edits & commits; CLI `btr fork/diff/worktree` & `/fork --worktree`."""
+        from btr.cli import main as btr_main
+        from btr.commands import dispatch_slash_command
+        from btr.fanout import ForkRunSpec, fanout_forks, format_fanout_summary
+        from btr.runtime import SessionRuntime
+        repo = self.root / "git_repo_fanout"
+        self._init_git_repo(repo)
+
+        with self.store.create(Config(workdir=str(repo)), title="FanoutGitParent") as parent:
+            parent_id = parent.session_id
+            parent.transcript.append_user("Try two competing implementations in shared.txt")
+            parent.transcript.append_assistant("Ready to fan out.")
+            parent.transcript.save(mark_good=True)
+
+        class _CodingToolProvider(Provider):
+            name = "mock-wt"
+
+            def __init__(self, tag: str) -> None:
+                super().__init__()
+                self._tag = tag
+                self._step = 0
+
+            async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
+                self._step += 1
+                if self._step == 1:
+                    cmd = (
+                        f"printf '{self._tag}\n' > shared.txt && "
+                        f"git add shared.txt && git commit -q -m 'feat: {self._tag}'"
+                    )
+                    return TurnResult(
+                        text=f"Implementing {self._tag}",
+                        tool_calls=[ToolCall(id=f"c_{self._tag}", name="shell", command=cmd, description=f"write {self._tag}")],
+                        usage=Usage(input_tokens=400, cached_tokens=360, output_tokens=40),
+                    )
+                return TurnResult(
+                    text=f"Completed {self._tag} cleanly.",
+                    tool_calls=[],
+                    usage=Usage(input_tokens=450, cached_tokens=400, output_tokens=30),
+                )
+
+            def mark_synced(self, n: int) -> None:
+                pass
+
+            def invalidate(self) -> None:
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def cleanup(self) -> None:
+                pass
+
+        counter = {"n": 0}
+
+        def _prov_factory(*, home: Path, config: Config, shell_name: str) -> object:
+            counter["n"] += 1
+            return _CodingToolProvider(f"approach-{counter['n']}")
+
+        specs = [
+            ForkRunSpec(prompt="Build approach 1", title="Approach 1", worktree=True),
+            ForkRunSpec(prompt="Build approach 2", title="Approach 2", worktree=True),
+        ]
+        fan_res = asyncio.run(
+            fanout_forks(
+                self.store,
+                parent_id,
+                specs,
+                strategy="all",
+                concurrency=2,
+                merge_mode="squash",
+                provider_factory=_prov_factory,
+            )
+        )
+        self.assertEqual(len(fan_res.results), 2)
+        self.assertTrue(all(r.status == "done" for r in fan_res.results), [(r.status, r.error) for r in fan_res.results])
+        self.assertTrue(all(r.cache_shared for r in fan_res.results))
+        self.assertNotEqual(fan_res.results[0].worktree_path, fan_res.results[1].worktree_path)
+        self.assertNotEqual(fan_res.results[0].git_branch, fan_res.results[1].git_branch)
+        self.assertTrue(all(r.git_commits == 1 and r.git_files_changed == 1 for r in fan_res.results))
+
+        # Main parent repo stayed 100% untouched while both worktrees diverged cleanly!
+        self.assertEqual((repo / "shared.txt").read_text(encoding="utf-8"), "base-line-1\nbase-line-2\n")
+        contents = {
+            (Path(r.worktree_path) / "shared.txt").read_text(encoding="utf-8").strip()
+            for r in fan_res.results
+        }
+        self.assertEqual(contents, {"approach-1", "approach-2"})
+
+        summary_txt = format_fanout_summary(fan_res)
+        self.assertIn("wt:", summary_txt)
+        self.assertIn("(1c/1f)", summary_txt)
+
+        # CLI: `btr diff <branch> --patch` emits real unified diff
+        br0_id = fan_res.results[0].session_id
+        out_patch = io.StringIO()
+        err_patch = io.StringIO()
+        with contextlib.redirect_stdout(out_patch), contextlib.redirect_stderr(err_patch):
+            rc_p = btr_main(["--home", str(self.home), "diff", br0_id, "--patch"])
+        self.assertEqual(rc_p, 0, err_patch.getvalue())
+        self.assertIn("diff --git a/shared.txt b/shared.txt", out_patch.getvalue())
+
+        # CLI: `btr fork --worktree --json` creates an unmerged worktree branch
+        out_fk = io.StringIO()
+        err_fk = io.StringIO()
+        with contextlib.redirect_stdout(out_fk), contextlib.redirect_stderr(err_fk):
+            rc_fk = btr_main(["--home", str(self.home), "fork", parent_id, "--worktree", "--title", "UnmergedWT", "--json"])
+        self.assertEqual(rc_fk, 0, err_fk.getvalue())
+        fk_data = json.loads(out_fk.getvalue())
+        unmerged_id = fk_data["session_id"]
+        self.assertTrue(Path(fk_data["worktree_path"]).is_dir())
+        self.assertTrue(fk_data["cache_shared"])
+
+        # CLI: `btr worktree list --json` sees all 3 worktrees (2 merged, 1 unmerged)
+        out_ls = io.StringIO()
+        with contextlib.redirect_stdout(out_ls):
+            rc_ls = btr_main(["--home", str(self.home), "worktree", "list", "--json"])
+        self.assertEqual(rc_ls, 0)
+        wt_list = json.loads(out_ls.getvalue())
+        self.assertEqual(len(wt_list), 3)
+
+        # Dirty one of the merged worktrees so `prune` skips it!
+        dirty_merged_id = fan_res.results[1].session_id
+        (Path(fan_res.results[1].worktree_path) / "unsaved.txt").write_text("keep me\n", encoding="utf-8")
+
+        # CLI: `btr worktree prune --dry-run --json` -> would prune ONLY br0_id (merged & clean)
+        out_pr_dry = io.StringIO()
+        with contextlib.redirect_stdout(out_pr_dry):
+            rc_prd = btr_main(["--home", str(self.home), "worktree", "prune", "--dry-run", "--json"])
+        self.assertEqual(rc_prd, 0)
+        prd = json.loads(out_pr_dry.getvalue())
+        self.assertEqual([x["session_id"] for x in prd["pruned"]], [br0_id])
+        self.assertEqual({x["session_id"] for x in prd["skipped"]}, {dirty_merged_id, unmerged_id})
+
+        # CLI: real `btr worktree prune --json` removes ONLY br0_id's worktree
+        out_pr = io.StringIO()
+        with contextlib.redirect_stdout(out_pr):
+            rc_pr = btr_main(["--home", str(self.home), "worktree", "prune", "--json"])
+        self.assertEqual(rc_pr, 0)
+        self.assertFalse(Path(fan_res.results[0].worktree_path).exists())
+        self.assertTrue(Path(fan_res.results[1].worktree_path).exists())
+        self.assertTrue(Path(fk_data["worktree_path"]).exists())
+
+        # CLI: `btr worktree remove <unmerged_id> --force --delete-branch --json`
+        out_rm = io.StringIO()
+        with contextlib.redirect_stdout(out_rm):
+            rc_rm = btr_main(
+                ["--home", str(self.home), "worktree", "remove", unmerged_id, "--force", "--delete-branch", "--json"]
+            )
+        self.assertEqual(rc_rm, 0)
+        rm_data = json.loads(out_rm.getvalue())
+        self.assertTrue(rm_data["removed_worktree"])
+        self.assertTrue(rm_data["deleted_branch"])
+        self.assertFalse(Path(fk_data["worktree_path"]).exists())
+
+        # Slash command `/fork --worktree -b btr/slash-wt SlashWT` + `/context`
+        rt = SessionRuntime.open(
+            store=self.store,
+            session_id=parent_id,
+            provider_factory=_prov_factory,
+        )
+        try:
+            res_slash = dispatch_slash_command("/fork", "--worktree -b btr/slash-wt SlashWT", rt, sanitize=False)
+            self.assertFalse(res_slash.is_error, res_slash.message)
+            self.assertIsNotNone(res_slash.new_runtime)
+            assert res_slash.new_runtime is not None
+            try:
+                self.assertIn("btr/slash-wt", res_slash.message)
+                ctx_res = dispatch_slash_command("/context", "", res_slash.new_runtime, sanitize=False)
+                self.assertIn("git_branch: btr/slash-wt", ctx_res.message)
+                self.assertIn("worktree:", ctx_res.message)
+            finally:
+                asyncio.run(res_slash.new_runtime.aclose())
+        finally:
+            asyncio.run(rt.aclose())
+
 if __name__ == "__main__":
     unittest.main()

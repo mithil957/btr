@@ -381,6 +381,8 @@ class ForkBoundary:
     session_id: str
     workdir: str = ""
     shell: str = ""
+    git_branch: str = ""
+    worktree_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -392,6 +394,10 @@ class ForkBoundary:
             d["workdir"] = self.workdir
         if self.shell:
             d["shell"] = self.shell
+        if self.git_branch:
+            d["git_branch"] = self.git_branch
+        if self.worktree_path:
+            d["worktree_path"] = self.worktree_path
         return d
 
     @classmethod
@@ -409,6 +415,8 @@ class ForkBoundary:
             session_id=sid,
             workdir=str(data.get("workdir") or ""),
             shell=str(data.get("shell") or ""),
+            git_branch=str(data.get("git_branch") or ""),
+            worktree_path=str(data.get("worktree_path") or ""),
         )
 
 
@@ -426,6 +434,10 @@ class SessionMeta:
     cache_origin_shell: str = ""
     fork_boundaries: tuple[ForkBoundary, ...] = ()
     merged_branches: tuple[MergeCursor, ...] = ()
+    worktree_path: str = ""
+    worktree_repo_root: str = ""
+    git_branch: str = ""
+    git_base_commit: str = ""
     title: str = ""
     provider: str = ""
     shell: str = ""
@@ -481,6 +493,14 @@ class SessionMeta:
             d["fork_boundaries"] = [b.to_dict() for b in self.fork_boundaries]
         if self.merged_branches:
             d["merged_branches"] = [c.to_dict() for c in self.merged_branches]
+        if self.worktree_path:
+            d["worktree_path"] = self.worktree_path
+        if self.worktree_repo_root:
+            d["worktree_repo_root"] = self.worktree_repo_root
+        if self.git_branch:
+            d["git_branch"] = self.git_branch
+        if self.git_base_commit:
+            d["git_base_commit"] = self.git_base_commit
         return d
 
     @classmethod
@@ -533,6 +553,10 @@ class SessionMeta:
             cache_origin_shell=str(data.get("cache_origin_shell") or ""),
             fork_boundaries=tuple(boundaries),
             merged_branches=tuple(cursors),
+            worktree_path=str(data.get("worktree_path") or ""),
+            worktree_repo_root=str(data.get("worktree_repo_root") or ""),
+            git_branch=str(data.get("git_branch") or ""),
+            git_base_commit=str(data.get("git_base_commit") or ""),
             title=str(data.get("title") or ""),
             provider=str(data.get("provider") or ""),
             shell=str(data.get("shell") or ""),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime as _dt
 import hashlib
 import json
@@ -26,6 +27,18 @@ from .types import (
     ToolResultItem,
     TranscriptItem,
     UserItem,
+)
+from .worktree import (
+    GitBranchDiff,
+    GitIntegrateAction,
+    GitIntegrateResult,
+    WorktreeCleanupResult,
+    WorktreeInfo,
+    apply_worktree_patch,
+    create_git_worktree,
+    inspect_git_branch,
+    merge_worktree_branch,
+    remove_git_worktree,
 )
 
 __all__ = [
@@ -68,6 +81,8 @@ class MergeResult:
     stripped_meters: int = 0
     remapped_ids: int = 0
     est_tokens_added: int = 0
+    git_result: GitIntegrateResult | None = None
+    worktree_cleanup: WorktreeCleanupResult | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -96,6 +111,7 @@ class BranchDiff:
     replay_error: str
     preview_items: tuple[tuple[int, str, str], ...]
     default_summary: str
+    git_diff: GitBranchDiff | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -271,91 +287,146 @@ def fork(
     preserve_cache: bool = True,
     workdir: Path | str | None = None,
     shell_name: str | None = None,
+    worktree: bool = False,
+    worktree_branch: str | None = None,
+    worktree_path: Path | str | None = None,
+    copy_dirty: bool = False,
 ) -> Session:
     """Clone *session*'s current transcript and config into a new independent locked `Session`."""
+    if worktree and workdir is not None:
+        raise ValueError("cannot specify both explicit workdir and worktree=True")
+    if (worktree_branch or worktree_path or copy_dirty) and not worktree:
+        raise ValueError("worktree_branch/worktree_path/copy_dirty require worktree=True")
+
     base_title = session.meta.title or session.session_id
     fork_title = (title or "").strip() or f"{base_title} (fork)"
 
-    fork_cfg = session.config
-    if workdir is not None:
-        fork_cfg = fork_cfg.with_overrides(workdir=str(Path(workdir).expanduser().resolve()))
-
-    effective_shell = shell_name if shell_name is not None else session.meta.shell
-    forked = store.create(
-        fork_cfg,
-        initial_items=session.transcript.items,
-        parent_id=session.session_id,
-        title=fork_title,
-        provider=session.meta.provider,
-        shell=effective_shell,
-    )
-    # If the source session was snapshotted mid-tool-call (e.g. an active agent self-forking via shell),
-    # close any open tool calls ONLY in the newly created child copy so its transcript is API-valid
-    # while keeping all preceding items byte-identical for prompt KV-cache reuse.
-    repaired_calls = forked.transcript.repair_open_calls(
-        "[btr: forked child branch during in-flight parent tool call]"
-    )
-    if repaired_calls:
-        forked.transcript.save(mark_good=True)
-
-    fork_item_index = len(forked.transcript.items)
-    fork_anchors = tuple(_item_anchor_token(it) for it in forked.transcript.items)
-    cache_origin_sid = ""
-    cache_origin_wd = ""
-    cache_origin_shell = ""
-    fork_bounds: tuple[ForkBoundary, ...] = ()
-    if preserve_cache and fork_item_index > 0:
-        cache_origin_sid = session.meta.cache_origin_session_id or session.session_id
-        cache_origin_wd = session.meta.cache_origin_workdir or str(session.workdir)
-        cache_origin_shell = session.meta.cache_origin_shell or session.meta.shell
-        inherited_bounds = tuple(
-            b for b in session.meta.fork_boundaries if b.item_index <= fork_item_index
-        )
-        boundary_shell = effective_shell if (effective_shell and effective_shell != cache_origin_shell) else ""
-        fork_bounds = (
-            *inherited_bounds,
-            ForkBoundary(
-                item_index=fork_item_index,
-                parent_id=session.session_id,
-                session_id=forked.session_id,
-                workdir=str(forked.workdir),
-                shell=boundary_shell,
-            ),
+    wt_info: WorktreeInfo | None = None
+    if worktree:
+        wt_info = create_git_worktree(
+            session.workdir,
+            home=store.home,
+            label=fork_title,
+            branch_name=worktree_branch,
+            worktree_path=Path(worktree_path) if worktree_path is not None else None,
+            copy_dirty=copy_dirty,
         )
 
-    forked.update_meta(
-        model=session.meta.model,
-        fork_item_index=fork_item_index,
-        fork_anchor_ids=fork_anchors,
-        cache_origin_session_id=cache_origin_sid,
-        cache_origin_workdir=cache_origin_wd,
-        cache_origin_shell=cache_origin_shell,
-        fork_boundaries=fork_bounds,
-        turn=session.meta.turn,
-        model_calls=session.meta.model_calls,
-        tool_calls=session.meta.tool_calls,
-        transcript_edits=session.meta.transcript_edits,
-        last_context_tokens=session.meta.last_context_tokens,
-        input_tokens=session.meta.input_tokens,
-        cached_tokens=session.meta.cached_tokens,
-        output_tokens=session.meta.output_tokens,
-        thinking_tokens=session.meta.thinking_tokens,
-    )
-    forked.sync_memory_session()
-    forked.record_event(
-        EventType.SESSION_FORK,
-        role="harness",
-        content=f"Forked from session {session.session_id} ({len(forked.transcript.items)} items)",
-        payload={
-            "parent_session_id": session.session_id,
-            "parent_turn": session.meta.turn,
-            "fork_item_index": fork_item_index,
-            "fork_anchor_count": len(fork_anchors),
-            "cache_origin_session_id": cache_origin_sid,
-            "items_copied": len(forked.transcript.items),
-        },
-    )
-    return forked
+    forked: Session | None = None
+    try:
+        fork_cfg = session.config
+        if wt_info is not None:
+            fork_cfg = fork_cfg.with_overrides(workdir=str(wt_info.child_workdir))
+        elif workdir is not None:
+            fork_cfg = fork_cfg.with_overrides(workdir=str(Path(workdir).expanduser().resolve()))
+
+        effective_shell = shell_name if shell_name is not None else session.meta.shell
+        forked = store.create(
+            fork_cfg,
+            initial_items=session.transcript.items,
+            parent_id=session.session_id,
+            title=fork_title,
+            provider=session.meta.provider,
+            shell=effective_shell,
+        )
+        # If the source session was snapshotted mid-tool-call (e.g. an active agent self-forking via shell),
+        # close any open tool calls ONLY in the newly created child copy so its transcript is API-valid
+        # while keeping all preceding items byte-identical for prompt KV-cache reuse.
+        repaired_calls = forked.transcript.repair_open_calls(
+            "[btr: forked child branch during in-flight parent tool call]"
+        )
+        if repaired_calls:
+            forked.transcript.save(mark_good=True)
+
+        fork_item_index = len(forked.transcript.items)
+        fork_anchors = tuple(_item_anchor_token(it) for it in forked.transcript.items)
+        cache_origin_sid = ""
+        cache_origin_wd = ""
+        cache_origin_shell = ""
+        fork_bounds: tuple[ForkBoundary, ...] = ()
+        if preserve_cache and fork_item_index > 0:
+            cache_origin_sid = session.meta.cache_origin_session_id or session.session_id
+            cache_origin_wd = session.meta.cache_origin_workdir or str(session.workdir)
+            cache_origin_shell = session.meta.cache_origin_shell or session.meta.shell
+            inherited_bounds = tuple(
+                b for b in session.meta.fork_boundaries if b.item_index <= fork_item_index
+            )
+            boundary_shell = effective_shell if (effective_shell and effective_shell != cache_origin_shell) else ""
+            fork_bounds = (
+                *inherited_bounds,
+                ForkBoundary(
+                    item_index=fork_item_index,
+                    parent_id=session.session_id,
+                    session_id=forked.session_id,
+                    workdir=str(forked.workdir),
+                    shell=boundary_shell,
+                    git_branch=wt_info.git_branch if wt_info is not None else "",
+                    worktree_path=str(wt_info.worktree_path) if wt_info is not None else "",
+                ),
+            )
+
+        forked.update_meta(
+            model=session.meta.model,
+            fork_item_index=fork_item_index,
+            fork_anchor_ids=fork_anchors,
+            cache_origin_session_id=cache_origin_sid,
+            cache_origin_workdir=cache_origin_wd,
+            cache_origin_shell=cache_origin_shell,
+            fork_boundaries=fork_bounds,
+            worktree_path=str(wt_info.worktree_path) if wt_info is not None else "",
+            worktree_repo_root=str(wt_info.repo_root) if wt_info is not None else "",
+            git_branch=wt_info.git_branch if wt_info is not None else "",
+            git_base_commit=wt_info.base_commit if wt_info is not None else "",
+            turn=session.meta.turn,
+            model_calls=session.meta.model_calls,
+            tool_calls=session.meta.tool_calls,
+            transcript_edits=session.meta.transcript_edits,
+            last_context_tokens=session.meta.last_context_tokens,
+            input_tokens=session.meta.input_tokens,
+            cached_tokens=session.meta.cached_tokens,
+            output_tokens=session.meta.output_tokens,
+            thinking_tokens=session.meta.thinking_tokens,
+        )
+        forked.sync_memory_session()
+        forked.record_event(
+            EventType.SESSION_FORK,
+            role="harness",
+            content=f"Forked from session {session.session_id} ({len(forked.transcript.items)} items)",
+            payload={
+                "parent_session_id": session.session_id,
+                "parent_turn": session.meta.turn,
+                "fork_item_index": fork_item_index,
+                "fork_anchor_count": len(fork_anchors),
+                "cache_origin_session_id": cache_origin_sid,
+                "items_copied": len(forked.transcript.items),
+                **(
+                    {
+                        "worktree_path": str(wt_info.worktree_path),
+                        "worktree_repo_root": str(wt_info.repo_root),
+                        "git_branch": wt_info.git_branch,
+                        "git_base_commit": wt_info.base_commit,
+                        "copied_dirty": wt_info.copied_dirty,
+                    }
+                    if wt_info is not None
+                    else {}
+                ),
+            },
+        )
+        return forked
+    except BaseException:
+        if forked is not None:
+            forked.close()
+        if wt_info is not None:
+            with contextlib.suppress(Exception):
+                remove_git_worktree(
+                    wt_info.worktree_path,
+                    repo_root=wt_info.repo_root,
+                    git_branch=wt_info.git_branch,
+                    force=True,
+                    delete_branch=True,
+                    home=store.home,
+                )
+        raise
 
 
 def _common_prefix_len(left: Sequence[TranscriptItem], right: Sequence[TranscriptItem]) -> int:
@@ -695,6 +766,32 @@ def _compact_tool_outputs_for_pruned_merge(
     return out_items, pruned_count
 
 
+def _inspect_branch_git_diff(branch: Session) -> GitBranchDiff | None:
+    if not (branch.meta.worktree_path or branch.meta.git_branch):
+        return None
+    return inspect_git_branch(
+        branch.meta.worktree_path,
+        base_commit=branch.meta.git_base_commit,
+        git_branch=branch.meta.git_branch,
+        repo_root=branch.meta.worktree_repo_root,
+    )
+
+
+def _format_git_diff_oneliner(gdiff: GitBranchDiff | None, *, branch_id: str) -> str:
+    if gdiff is None or gdiff.error or not gdiff.has_changes:
+        return ""
+    bits: list[str] = []
+    if gdiff.commits_ahead:
+        bits.append(f"+{gdiff.commits_ahead} commit(s)")
+    if gdiff.dirty_files:
+        bits.append(f"{gdiff.dirty_files} uncommitted")
+    if gdiff.files_changed:
+        bits.append(f"{len(gdiff.files_changed)} file(s), +{gdiff.insertions}/-{gdiff.deletions}")
+    detail = ", ".join(bits)
+    br = gdiff.git_branch or gdiff.worktree_path
+    return f"Git worktree: branch {br} ({detail}; inspect via `btr diff {branch_id} --patch`)."
+
+
 def _build_merge_payload(
     target: Session,
     branch: Session,
@@ -704,15 +801,18 @@ def _build_merge_payload(
     summary: str | None = None,
     strip_meters: bool = True,
     prune_min_chars: int = _DEFAULT_PRUNE_MIN_CHARS,
+    git_note: str = "",
 ) -> tuple[list[TranscriptItem], str, int, int, int, int]:
     """Construct `(items_to_append, summary_text, merged_count, pruned_tools, stripped_meters, remapped_ids)`."""
     branch_label = f"{branch.session_id} ({branch.meta.title})" if branch.meta.title else branch.session_id
 
     if mode == "squash":
         summary_text = (summary or "").strip() or _default_branch_summary(branch, divergence)
+        git_line = f"{git_note}\n" if git_note else ""
         note_content = (
             f"[merged branch {branch_label} — {len(divergence)} item(s) squashed]:\n"
             f"{summary_text}\n"
+            f"{git_line}"
             f"(Full raw branch trace archived in memory.db; inspect via `mem session {branch.session_id}`.)"
         )
         note = HarnessNote(id=f"h_{uuid.uuid4().hex[:8]}", content=note_content)
@@ -811,6 +911,7 @@ def diff_branch(
             replay_valid = False
             replay_error = str(exc)
 
+    git_diff = _inspect_branch_git_diff(branch)
     previews = tuple((idx, it.role, _short_item_preview(it)) for idx, it in enumerate(pending))
     return BranchDiff(
         branch_session_id=branch.session_id,
@@ -835,6 +936,7 @@ def diff_branch(
         replay_error=replay_error,
         preview_items=previews,
         default_summary=default_summary,
+        git_diff=git_diff,
     )
 
 
@@ -849,12 +951,20 @@ def merge(
     dry_run: bool = False,
     strip_meters: bool = True,
     prune_min_chars: int = _DEFAULT_PRUNE_MIN_CHARS,
+    git_action: GitIntegrateAction = "none",
+    cleanup_worktree: bool = False,
+    force_cleanup: bool = False,
+    delete_branch: bool = False,
 ) -> MergeResult:
     """Fold *branch*'s post-fork divergence into *target* (`squash`, `pruned`, or `replay`, append-only)."""
     if mode not in ("squash", "pruned", "replay"):
         raise ValueError(f"merge mode must be 'squash', 'pruned', or 'replay', got {mode!r}")
+    if git_action not in ("none", "apply", "merge"):
+        raise ValueError(f"git_action must be 'none', 'apply', or 'merge', got {git_action!r}")
     if target.session_id == branch.session_id:
         raise ValueError("cannot merge a session into itself")
+    if git_action != "none" and not (branch.meta.worktree_path or branch.meta.git_branch):
+        raise ValueError(f"branch {branch.session_id!r} has no associated git worktree/branch for git_action={git_action!r}")
 
     fork_idx, slice_start, is_incremental, prior_cursor = _resolve_merge_slice(target, branch, force=force)
     raw_divergence = list(branch.transcript.items[slice_start:])
@@ -872,6 +982,9 @@ def merge(
     if not selected_divergence:
         raise ValueError(f"items selection {items_spec!r} matched no divergence items in {branch.session_id!r}")
 
+    git_diff = _inspect_branch_git_diff(branch)
+    git_note = _format_git_diff_oneliner(git_diff, branch_id=branch.session_id)
+
     items_to_append, summary_text, merged_count, pruned_tools, stripped_meters, remapped_ids = _build_merge_payload(
         target,
         branch,
@@ -880,9 +993,32 @@ def merge(
         summary=summary,
         strip_meters=strip_meters,
         prune_min_chars=prune_min_chars,
+        git_note=git_note,
     )
     est_tokens = _estimate_items_tokens(items_to_append)
 
+    # Validate/execute git integration BEFORE mutating target transcript so conflicts fail cleanly.
+    git_res: GitIntegrateResult | None = None
+    if git_action == "apply":
+        git_res = apply_worktree_patch(
+            target.workdir,
+            worktree_path=branch.meta.worktree_path,
+            base_commit=branch.meta.git_base_commit,
+            git_branch=branch.meta.git_branch,
+            repo_root=branch.meta.worktree_repo_root,
+            dry_run=dry_run,
+        )
+    elif git_action == "merge":
+        git_res = merge_worktree_branch(
+            target.workdir,
+            worktree_path=branch.meta.worktree_path,
+            base_commit=branch.meta.git_base_commit,
+            git_branch=branch.meta.git_branch,
+            repo_root=branch.meta.worktree_repo_root,
+            dry_run=dry_run,
+        )
+
+    cleanup_res: WorktreeCleanupResult | None = None
     if not dry_run:
         target.append_transcript(
             items_to_append,
@@ -902,6 +1038,15 @@ def merge(
                 "items_spec": items_spec or "",
                 "est_tokens_added": est_tokens,
                 "summary": summary_text,
+                **(
+                    {
+                        "git_action": git_res.action,
+                        "git_branch": git_res.git_branch,
+                        "git_summary": git_res.summary,
+                    }
+                    if git_res is not None
+                    else {}
+                ),
             },
         )
         # Advance cursor only when merging the full pending slice (cherry-pick leaves unselected items available).
@@ -916,6 +1061,15 @@ def merge(
                 merged_at=utc_now_iso(),
             )
             _upsert_merge_cursor(target, new_cursor)
+        if cleanup_worktree and branch.meta.worktree_path:
+            cleanup_res = remove_git_worktree(
+                branch.meta.worktree_path,
+                repo_root=branch.meta.worktree_repo_root,
+                git_branch=branch.meta.git_branch,
+                force=force_cleanup,
+                delete_branch=delete_branch,
+                home=target.home,
+            )
 
     return MergeResult(
         branch_session_id=branch.session_id,
@@ -930,6 +1084,8 @@ def merge(
         remapped_ids=remapped_ids,
         est_tokens_added=est_tokens,
         summary=summary_text,
+        git_result=git_res,
+        worktree_cleanup=cleanup_res,
     )
 
 
@@ -975,9 +1131,12 @@ def merge_many(
                 continue
             summary_text = _default_branch_summary(br, raw_div)
             label = f"{br.session_id} ({br.meta.title})" if br.meta.title else br.session_id
+            br_git_line = _format_git_diff_oneliner(_inspect_branch_git_diff(br), branch_id=br.session_id)
+            git_suffix = f"{br_git_line}\n" if br_git_line else ""
             sections.append(
                 f"### Branch {label} ({len(raw_div)} item(s))\n"
                 f"{summary_text}\n"
+                f"{git_suffix}"
                 f"(inspect raw: `mem session {br.session_id}`)"
             )
             merged_results.append(

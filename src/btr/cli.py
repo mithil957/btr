@@ -19,7 +19,7 @@ from typing import Any
 
 from . import __version__
 from .acp import main as acp_main
-from .branch_cli import cmd_diff, cmd_fanout, cmd_fork, cmd_merge, cmd_tree
+from .branch_cli import cmd_diff, cmd_fanout, cmd_fork, cmd_merge, cmd_tree, cmd_worktree
 from .commands import SHARED_SLASH_COMMANDS, dispatch_slash_command
 from .config import ensure_home, load_config, memory_db_path
 from .ctx import main as ctx_main
@@ -333,9 +333,9 @@ _REPL_HELP_TEXT = (
     "/export [path] [--full] Export session to Obsidian Markdown (clean prose by default)\n"
     "/resume [id]      Pick and resume a saved btr session (or pass ID/prefix)\n"
     "/rewind [n]       Rewind conversation before user prompt #n (files untouched)\n"
-    "/fork [title] [--no-cache] Branch current conversation (shares prompt cache by default)\n"
-    "/diff <id> [--force] Inspect branch divergence, item indices, and token budgets\n"
-    '/merge <id...> [--pruned|--replay] [--items SPEC] [--dry-run] [--summary "..."] Fold branch(es)\n'
+    "/fork [title] [--worktree [-b BR] [--copy-dirty]] [--no-cache] Branch conversation (shares KV cache)\n"
+    "/diff <id> [--force] Inspect branch conversation + git worktree divergence and token budgets\n"
+    '/merge <id...> [--pruned|--replay] [--items SPEC] [--git-apply|--git-merge] [--cleanup-worktree] Fold branch(es)\n'
     "/tree [--all]     Show session fork/merge lineage tree\n"
     "/rename <title>   Set a custom title for the current session\n"
     "/thinking [on|off]Toggle dimmed reasoning summaries in terminal output\n"
@@ -605,7 +605,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr fork`, `btr fanout`, `btr diff`, `btr merge`, `btr tree`, `btr acp`, `btr dream`, `btr import`, `btr mem`, `btr ctx`, `btr view`, `btr toolbox`, `btr sessions`."
+            "Subcommands: `btr fork`, `btr fanout`, `btr diff`, `btr merge`, `btr tree`, `btr worktree`, `btr acp`, `btr dream`, `btr import`, `btr mem`, `btr ctx`, `btr view`, `btr toolbox`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -644,7 +644,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"acp", "dream", "mem", "ctx", "view", "toolbox", "import", "sessions", "fork", "fanout", "diff", "merge", "tree"})
+_SUBCOMMANDS = frozenset({"acp", "dream", "mem", "ctx", "view", "toolbox", "import", "sessions", "fork", "fanout", "diff", "merge", "tree", "worktree"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
@@ -740,6 +740,8 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_merge(sub_argv, default_home=pre_home)
             case "tree":
                 return cmd_tree(sub_argv, default_home=pre_home)
+            case "worktree":
+                return cmd_worktree(sub_argv, default_home=pre_home)
 
     parser = _build_root_parser()
     args = parser.parse_args(args_list)

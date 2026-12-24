@@ -48,7 +48,7 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
 | **Wave 2** | Pillar 2 | Prefix-Cache-Preserving Fork ("Zero-Cost Fork") across `Gemini`, `OpenAI-compat`, `Agy` + byte-identical prefix proofs & token-savings benchmark | Done |
 | **Wave 3** | Pillar 3a | `memory.db` DAG queries, `/tree`, `/diff`, upgraded `/merge` & `/context` (REPL + ACP), CLI `btr fork/merge/diff/tree` | Done |
 | **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, speculative `--race` cancellation) | Done |
-| **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Planned |
+| **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Done |
 | **Wave 6–7** | Validation | Stress tests, edge-case fuzzing, realistic workflow benchmarks, Bitter-Lesson triage (keep vs cut for `v0.5`) | Planned |
 | **Wave 8** | Final | Full `ruff` + `ty` + `pytest` verification and final synthesis report | Planned |
 
@@ -121,3 +121,18 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
     - Added `btr fanout` subcommand (`-p` repeatable, `--prompts-file` JSON/text, `--models m1,m2`, `--titles`, `--concurrency`, `--race`, `--readonly`, `--merge`, `--json`).
     - Upgraded `btr merge` to open branch sessions via `store.open_readonly()` so merging never contends on branch locks.
 - **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **190 passed, 8 skipped** (19 tests in `tests/test_fork_merge_lab.py`, including live macOS Seatbelt OS read-only enforcement, byte-identical `--readonly` cache prefix verification, `BTR_DEPTH` guard, busy-parent graceful merge skip, and speculative `--race` sibling cancellation & lock cleanup).
+
+
+### Wave 5 — Coupled Code + Context Forking (`git worktree` + Zero-Cost Prefix Cache + Unified Diff/Apply/Merge/Cleanup)
+- **Design & Key Discoveries:**
+  - **100% KV-cache preservation across isolated git worktrees:** Pinning `cache_origin_workdir` in `[SESSION CONTEXT]` while projecting `workdir:` + `git_worktree: branch <name> root <path> (isolated git worktree)` in the virtual `ForkBoundary` note gives each coding branch its own filesystem checkout & git branch with **zero prompt cache invalidation** (including nested grandchild worktrees `S0 -> wt1 -> wt2`!).
+  - **Non-mutating complete git snapshots via temporary `GIT_INDEX_FILE`:** Both `inspect_git_branch()` / `generate_git_patch()` and `--copy-dirty` copy `<worktree_git_dir>/index` into a temp directory and run `git add -A && git diff --cached --binary <base>` against the temp index — capturing committed, staged, unstaged, AND untracked non-ignored files without ever touching the real worktree index!
+  - **Concurrency-safe parallel worktree creation:** `create_git_worktree()` and `remove_git_worktree()` coordinate via `fcntl.flock` on `<home>/worktrees/.lock`, eliminating git ref-lock races during parallel `btr fanout --worktree`.
+  - **Atomic code+context merge semantics:** `session_ops.merge(..., git_action="apply"|"merge")` validates/executes git integration *before* mutating the target transcript; on conflict, `git merge --abort` (or `git apply --check` rejection) raises `GitConflictError`, leaving both the target repo working tree and target transcript 100% clean.
+  - **Relative subdirectory preservation & nested root tracking:** If the parent session is inside a monorepo subdir (`packages/app`), the worktree fork automatically sets `child.workdir = <wt>/packages/app` and records the true main repo root via `git worktree list --porcelain` (even when forking from inside another worktree).
+- **Changes:**
+  - `src/btr/worktree.py`: New stdlib-only git worktree module (`create_git_worktree`, `inspect_git_branch`, `generate_git_patch`, `apply_worktree_patch`, `merge_worktree_branch`, `remove_git_worktree`, `NotAGitRepoError`, `GitConflictError`).
+  - `src/btr/types.py`, `src/btr/session.py`, `src/btr/engine.py`: Added optional backward-compatible `worktree_path`, `worktree_repo_root`, `git_branch`, `git_base_commit` metadata, synced to `memory.db` (automatically lighting up `[fork@N, cache, wt:<branch>]` in `/tree` and `btr tree`), and projected `git_worktree:` in `ForkBoundary` / non-cache-pinned headers.
+  - `src/btr/session_ops.py`, `src/btr/runtime.py`, `src/btr/fanout.py`: Added `worktree`, `worktree_branch`, `worktree_path`, `copy_dirty` to `fork()` / `spawn_fork()` / `ForkRunSpec`, unified `BranchDiff.git_diff`, `merge(..., git_action, cleanup_worktree, force_cleanup, delete_branch)`, and git summaries in squash/fan-in notes & `ForkRunResult`.
+  - `src/btr/commands.py`, `src/btr/branch_cli.py`, `src/btr/cli.py`: Added `--worktree`/`-w`, `--worktree-branch`, `--copy-dirty` to `/fork`, `btr fork`, `btr fanout`; unified `Git worktree:` display + `btr diff --patch`; `--git-apply`/`--git-merge`/`--cleanup-worktree`/`--delete-branch` on `/merge` and `btr merge`; and new `btr worktree [list | remove | prune]` lifecycle CLI.
+- **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **193 passed, 8 skipped** (22 tests in `tests/test_fork_merge_lab.py`).
