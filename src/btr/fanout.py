@@ -18,7 +18,16 @@ from .runtime import SessionRuntime
 from .session import Session, SessionBusy, SessionStore
 from .shell import build_shell_env, current_fork_depth, resolve_max_fork_depth
 from .types import ProviderKind
-from .worktree import GitIntegrateAction, WorktreeError, inspect_git_branch, remove_git_worktree
+from .worktree import (
+    GitIntegrateAction,
+    GitIntegrateResult,
+    WorktreeCleanupResult,
+    WorktreeError,
+    apply_worktree_patch,
+    inspect_git_branch,
+    merge_worktree_branch,
+    remove_git_worktree,
+)
 
 __all__ = [
     "FanoutResult",
@@ -26,10 +35,12 @@ __all__ = [
     "ForkRunResult",
     "ForkRunSpec",
     "RecursionDepthError",
+    "StandaloneGitIntegration",
     "auto_merge_branches",
     "check_fork_depth",
     "fanout_forks",
     "format_fanout_summary",
+    "integrate_branch_git_only",
     "run_fork_headless",
 ]
 
@@ -136,6 +147,40 @@ class ForkRunResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class StandaloneGitIntegration:
+    """Lock-free git-only integration outcome (used when a live parent agent applies a branch worktree)."""
+
+    branch_session_id: str
+    target_session_id: str
+    git_result: GitIntegrateResult
+    worktree_cleanup: WorktreeCleanupResult | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "branch_session_id": self.branch_session_id,
+            "target_session_id": self.target_session_id,
+            "action": self.git_result.action,
+            "target_repo_root": self.git_result.target_repo_root,
+            "git_branch": self.git_result.git_branch,
+            "commits_merged": self.git_result.commits_merged,
+            "files_changed": list(self.git_result.files_changed),
+            "insertions": self.git_result.insertions,
+            "deletions": self.git_result.deletions,
+            "dry_run": self.git_result.dry_run,
+            "summary": self.git_result.summary,
+        }
+        if self.worktree_cleanup is not None:
+            d["worktree_cleanup"] = {
+                "worktree_path": self.worktree_cleanup.worktree_path,
+                "git_branch": self.worktree_cleanup.git_branch,
+                "removed_worktree": self.worktree_cleanup.removed_worktree,
+                "deleted_branch": self.worktree_cleanup.deleted_branch,
+                "note": self.worktree_cleanup.note,
+            }
+        return d
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FanoutResult:
     """Aggregated result of a parallel fan-out or speculative race across N forked branches."""
 
@@ -147,6 +192,8 @@ class FanoutResult:
     merged_mode: str = ""
     merge_result: session_ops.MergeResult | session_ops.MultiMergeResult | None = None
     merge_skipped_reason: str = ""
+    git_integration: StandaloneGitIntegration | None = None
+    git_skipped_reason: str = ""
     cleaned_worktrees: tuple[str, ...] = ()
 
 
@@ -484,6 +531,78 @@ def auto_merge_branches(
         return None, str(exc)
 
 
+def integrate_branch_git_only(
+    store: SessionStore,
+    parent_id: str,
+    branch_ids: Sequence[str],
+    *,
+    git_action: GitIntegrateAction,
+    cleanup_worktree: bool = False,
+    force_cleanup: bool = False,
+    delete_branch: bool = False,
+    dry_run: bool = False,
+) -> tuple[StandaloneGitIntegration | None, str]:
+    """Apply or git-merge a single worktree branch into *parent_id*'s repo without locking *parent_id*.
+
+    Designed for live self-forking agents holding `session.lock` on `$BTR_SESSION_ID`: the agent already
+    receives the winning branch summary via shell stdout and only needs its code changes integrated.
+    """
+    if git_action not in ("apply", "merge"):
+        return None, f"git_action must be 'apply' or 'merge', got {git_action!r}"
+    if not branch_ids:
+        return None, "no succeeded branches to integrate"
+    if len(branch_ids) > 1:
+        return (
+            None,
+            f"cannot auto-{git_action} git changes from {len(branch_ids)} passing branches; "
+            "inspect with `btr diff` and merge one explicitly",
+        )
+    bid = branch_ids[0]
+    try:
+        with store.open_readonly(parent_id) as target, store.open_readonly(bid) as branch:
+            if not (branch.meta.worktree_path or branch.meta.git_branch):
+                return None, f"branch {branch.session_id!r} has no associated git worktree/branch"
+            if git_action == "apply":
+                git_res = apply_worktree_patch(
+                    target.workdir,
+                    worktree_path=branch.meta.worktree_path,
+                    base_commit=branch.meta.git_base_commit,
+                    git_branch=branch.meta.git_branch,
+                    repo_root=branch.meta.worktree_repo_root,
+                    dry_run=dry_run,
+                )
+            else:
+                git_res = merge_worktree_branch(
+                    target.workdir,
+                    worktree_path=branch.meta.worktree_path,
+                    base_commit=branch.meta.git_base_commit,
+                    git_branch=branch.meta.git_branch,
+                    repo_root=branch.meta.worktree_repo_root,
+                    dry_run=dry_run,
+                )
+            cleanup_res: WorktreeCleanupResult | None = None
+            if cleanup_worktree and not dry_run and branch.meta.worktree_path:
+                cleanup_res = remove_git_worktree(
+                    branch.meta.worktree_path,
+                    repo_root=branch.meta.worktree_repo_root,
+                    git_branch=branch.meta.git_branch,
+                    force=force_cleanup,
+                    delete_branch=delete_branch,
+                    home=store.home,
+                )
+            return (
+                StandaloneGitIntegration(
+                    branch_session_id=branch.session_id,
+                    target_session_id=target.session_id,
+                    git_result=git_res,
+                    worktree_cleanup=cleanup_res,
+                ),
+                "",
+            )
+    except (WorktreeError, ValueError, FileNotFoundError, OSError) as exc:
+        return None, str(exc)
+
+
 async def fanout_forks(
     store: SessionStore,
     parent_id: str,
@@ -627,6 +746,7 @@ async def fanout_forks(
                     )
                 except Exception as exc:
                     spec = specs[idx]
+                    wt_p, wt_b = branch_wts.get(idx, ("", ""))
                     res = ForkRunResult(
                         index=idx,
                         session_id=branch_sids.get(idx, ""),
@@ -637,6 +757,8 @@ async def fanout_forks(
                         cache_shared=spec.preserve_cache,
                         readonly=spec.readonly,
                         depth=next_depth,
+                        worktree_path=wt_p,
+                        git_branch=wt_b,
                         error=str(exc),
                     )
                 results_map[idx] = res
@@ -677,16 +799,19 @@ async def fanout_forks(
 
     merge_res: session_ops.MergeResult | session_ops.MultiMergeResult | None = None
     merge_skipped = ""
+    git_integration: StandaloneGitIntegration | None = None
+    git_skipped = ""
     merged_ids: set[str] = set()
+    if strategy == "race":
+        target_candidates = [winner_sid] if winner_sid else []
+    else:
+        target_candidates = [r.session_id for r in ordered if r.status == "done" and r.session_id]
+
     if merge_mode is not None:
-        if strategy == "race":
-            to_merge = [winner_sid] if winner_sid else []
-        else:
-            to_merge = [r.session_id for r in ordered if r.status == "done" and r.session_id]
         merge_res, merge_skipped = auto_merge_branches(
             store,
             resolved_parent,
-            to_merge,
+            target_candidates,
             merge_mode=merge_mode,
             summary=merge_summary,
             git_action=git_action,
@@ -699,6 +824,18 @@ async def fanout_forks(
                 merged_ids = {m.branch_session_id for m in merge_res.merged}
             else:
                 merged_ids = {merge_res.branch_session_id}
+    elif git_action in ("apply", "merge"):
+        git_integration, git_skipped = integrate_branch_git_only(
+            store,
+            resolved_parent,
+            target_candidates,
+            git_action=git_action,
+            cleanup_worktree=cleanup_worktree,
+            force_cleanup=force_cleanup,
+            delete_branch=delete_branch,
+        )
+        if git_integration is not None:
+            merged_ids = {git_integration.branch_session_id}
 
     cleaned_wt: list[str] = []
     if cleanup_losers:
@@ -730,6 +867,8 @@ async def fanout_forks(
         merged_mode=merge_mode or "",
         merge_result=merge_res,
         merge_skipped_reason=merge_skipped,
+        git_integration=git_integration,
+        git_skipped_reason=git_skipped,
         cleaned_worktrees=tuple(cleaned_wt),
     )
 
@@ -792,6 +931,17 @@ def format_fanout_summary(result: FanoutResult) -> str:
             )
     elif result.merge_skipped_reason:
         lines.append(f"Auto-merge skipped: {result.merge_skipped_reason}")
+    if result.git_integration is not None:
+        gi = result.git_integration
+        summary_line = gi.git_result.summary or f"{gi.git_result.action} {gi.git_result.git_branch}"
+        lines.append(
+            f"Git-integrated {gi.branch_session_id} into {result.parent_id} "
+            f"({gi.git_result.action}): {summary_line}"
+        )
+        if gi.worktree_cleanup is not None and gi.worktree_cleanup.removed_worktree:
+            lines.append(f"Removed winner worktree: {gi.worktree_cleanup.worktree_path}")
+    elif result.git_skipped_reason:
+        lines.append(f"Git integration skipped: {result.git_skipped_reason}")
     if result.cleaned_worktrees:
         lines.append(f"Cleaned up {len(result.cleaned_worktrees)} loser worktree(s): {', '.join(result.cleaned_worktrees)}")
     return "\n".join(lines)

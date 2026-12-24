@@ -20,9 +20,11 @@ from .fanout import (
     FanoutStrategy,
     ForkRunSpec,
     RecursionDepthError,
+    StandaloneGitIntegration,
     auto_merge_branches,
     fanout_forks,
     format_fanout_summary,
+    integrate_branch_git_only,
     run_fork_headless,
 )
 from .memory import MemoryReader, format_session_tree
@@ -184,9 +186,9 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
     p.add_argument("--merge-summary", default=None, help="Optional explicit summary note when used with --merge")
     p.add_argument("--verify", default=None, help="Shell verification command to run in branch workdir after --run completes")
     p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify command (default: 120)")
-    p.add_argument("--git-apply", action="store_true", help="With --merge and --worktree, apply branch git diff to parent")
-    p.add_argument("--git-merge", action="store_true", help="With --merge and --worktree, git-merge branch commits into parent")
-    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge, remove the branch worktree after merging")
+    p.add_argument("--git-apply", action="store_true", help="With --run and --worktree, apply branch git diff to parent (works lock-free without --merge)")
+    p.add_argument("--git-merge", action="store_true", help="With --run and --worktree, git-merge branch commits into parent (works lock-free without --merge)")
+    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge or --git-apply/--git-merge, remove the branch worktree after integrating")
     p.add_argument("--delete-branch", action="store_true", help="With --cleanup-worktree, also delete the branch's git ref")
     p.add_argument("--quiet", action="store_true", help="Suppress stderr progress diagnostics in --run mode")
     p.add_argument("--json", action="store_true", help="Emit JSON result envelope on stdout")
@@ -206,8 +208,11 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
         print("btr fork: --git-apply and --git-merge are mutually exclusive", file=sys.stderr)
         return 1
     fork_git_action: GitIntegrateAction | None = "apply" if args.git_apply else ("merge" if args.git_merge else None)
-    if (fork_git_action or args.cleanup_worktree) and args.merge is None:
-        print("btr fork: --git-apply / --git-merge / --cleanup-worktree require --merge", file=sys.stderr)
+    if (fork_git_action or args.cleanup_worktree) and args.run_prompt is None:
+        print("btr fork: --git-apply / --git-merge / --cleanup-worktree require --run / -p", file=sys.stderr)
+        return 1
+    if args.cleanup_worktree and args.merge is None and fork_git_action is None:
+        print("btr fork: --cleanup-worktree requires --merge or --git-apply/--git-merge", file=sys.stderr)
         return 1
     use_worktree = bool(args.worktree or args.worktree_branch or args.worktree_path or args.copy_dirty)
 
@@ -292,6 +297,8 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
         )
         merge_res: session_ops.MergeResult | session_ops.MultiMergeResult | None = None
         merge_skipped = ""
+        git_integration: StandaloneGitIntegration | None = None
+        git_skipped = ""
         if args.merge is not None:
             if result.status == "done":
                 merge_res, merge_skipped = auto_merge_branches(
@@ -307,6 +314,19 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                 )
             else:
                 merge_skipped = f"branch finished with status={result.status!r}"
+        elif fork_git_action is not None:
+            if result.status == "done":
+                git_integration, git_skipped = integrate_branch_git_only(
+                    store,
+                    result.parent_id,
+                    [result.session_id],
+                    git_action=fork_git_action,
+                    cleanup_worktree=args.cleanup_worktree,
+                    force_cleanup=bool(fork_git_action == "apply"),
+                    delete_branch=args.delete_branch,
+                )
+            else:
+                git_skipped = f"branch finished with status={result.status!r}"
     except (
         FileNotFoundError,
         InvalidSessionIdError,
@@ -331,6 +351,10 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                 out["merge"] = _serialize_merge_outcome(result.parent_id, merge_res)
             if merge_skipped:
                 out["merge_skipped_reason"] = merge_skipped
+        if git_integration is not None:
+            out["git_integration"] = git_integration.to_dict()
+        if git_skipped:
+            out["git_skipped_reason"] = git_skipped
         print(_dump_json(out))
     else:
         if result.response:
@@ -356,6 +380,13 @@ def cmd_fork(argv: list[str], *, default_home: str | None = None) -> int:
                 print(format_merge_message(merge_res), file=sys.stderr)
             elif merge_skipped:
                 print(f"[fork] auto-merge skipped: {merge_skipped}", file=sys.stderr)
+            if git_integration is not None:
+                print(
+                    f"[fork] git-{git_integration.git_result.action}: {git_integration.git_result.summary}",
+                    file=sys.stderr,
+                )
+            elif git_skipped:
+                print(f"[fork] git integration skipped: {git_skipped}", file=sys.stderr)
     return 0 if result.status == "done" else 1
 
 
@@ -475,9 +506,9 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
         help="Shell verification command run in each branch workdir (in --race, only exit-0 branches win!)",
     )
     p.add_argument("--verify-timeout", type=float, default=120.0, help="Timeout in seconds for --verify command (default: 120)")
-    p.add_argument("--git-apply", action="store_true", help="With --merge and --worktree, apply winning branch git diff to parent")
-    p.add_argument("--git-merge", action="store_true", help="With --merge and --worktree, git-merge winning branch commits into parent")
-    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge, remove merged branch worktree after integrating")
+    p.add_argument("--git-apply", action="store_true", help="With --worktree, apply winning branch git diff to parent (works lock-free without --merge)")
+    p.add_argument("--git-merge", action="store_true", help="With --worktree, git-merge winning branch commits into parent (works lock-free without --merge)")
+    p.add_argument("--cleanup-worktree", action="store_true", help="With --merge or --git-apply/--git-merge, remove winning branch worktree after integrating")
     p.add_argument("--cleanup-losers", action="store_true", help="Remove worktrees of failed/non-winning branches after fanout")
     p.add_argument("--delete-branch", action="store_true", help="With --cleanup-worktree / --cleanup-losers, also delete git branch refs")
     p.add_argument("--quiet", action="store_true", help="Suppress per-branch progress diagnostics on stderr")
@@ -565,8 +596,8 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
         fo_git_action: GitIntegrateAction | None = (
             "apply" if args.git_apply else ("merge" if args.git_merge else None)
         )
-        if (fo_git_action or args.cleanup_worktree) and args.merge is None:
-            raise ValueError("--git-apply / --git-merge / --cleanup-worktree require --merge")
+        if args.cleanup_worktree and args.merge is None and fo_git_action is None:
+            raise ValueError("--cleanup-worktree requires --merge or --git-apply/--git-merge")
 
         home = ensure_home(args.home)
         store = SessionStore(home)
@@ -631,6 +662,10 @@ def cmd_fanout(argv: list[str], *, default_home: str | None = None) -> int:
             payload["merge"] = _serialize_merge_outcome(fanout_res.parent_id, fanout_res.merge_result)
         if fanout_res.merge_skipped_reason:
             payload["merge_skipped_reason"] = fanout_res.merge_skipped_reason
+        if fanout_res.git_integration is not None:
+            payload["git_integration"] = fanout_res.git_integration.to_dict()
+        if fanout_res.git_skipped_reason:
+            payload["git_skipped_reason"] = fanout_res.git_skipped_reason
         if fanout_res.cleaned_worktrees:
             payload["cleaned_worktrees"] = list(fanout_res.cleaned_worktrees)
         print(_dump_json(payload))
@@ -784,6 +819,11 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
         action="store_true",
         help="Also delete the git branch when removing the worktree (implies --cleanup-worktree)",
     )
+    p.add_argument(
+        "--git-only",
+        action="store_true",
+        help="Integrate only the branch worktree's git diff/commits without modifying target transcript (lock-free)",
+    )
     p.add_argument("--force", action="store_true", help="Re-merge full divergence ignoring prior merge cursor")
     p.add_argument("--dry-run", action="store_true", help="Preview merge impact without mutating the target session")
     p.add_argument("--json", action="store_true", help="Emit JSON result envelope on stdout")
@@ -803,11 +843,17 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
     if len(args.branches) > 1 and args.items_spec is not None:
         print("btr merge: --items can only be used when merging a single branch", file=sys.stderr)
         return 1
-    if len(args.branches) > 1 and (git_action != "none" or cleanup_wt):
+    if len(args.branches) > 1 and (git_action != "none" or cleanup_wt or args.git_only):
         print(
-            "btr merge: --git-apply/--git-merge/--cleanup-worktree can only be used when merging a single branch",
+            "btr merge: --git-apply/--git-merge/--cleanup-worktree/--git-only can only be used with a single branch",
             file=sys.stderr,
         )
+        return 1
+    if args.git_only and git_action == "none":
+        print("btr merge: --git-only requires --git-apply or --git-merge", file=sys.stderr)
+        return 1
+    if args.git_only and (args.items_spec is not None or args.summary is not None):
+        print("btr merge: --git-only cannot be combined with --items or --summary", file=sys.stderr)
         return 1
 
     try:
@@ -838,6 +884,31 @@ def cmd_merge(argv: list[str], *, default_home: str | None = None) -> int:
         for bid in branch_ids:
             if bid == target_id:
                 raise ValueError("cannot merge a session into itself")
+
+        if args.git_only:
+            git_only_res, git_only_err = integrate_branch_git_only(
+                store,
+                target_id,
+                [branch_ids[0]],
+                git_action=git_action,
+                cleanup_worktree=cleanup_wt,
+                force_cleanup=bool(args.force_cleanup or git_action == "apply"),
+                delete_branch=args.delete_branch,
+                dry_run=args.dry_run,
+            )
+            if git_only_res is None:
+                raise WorktreeError(git_only_err or "git-only integration failed")
+            if args.json:
+                print(_dump_json({"git_only": True, "git_integration": git_only_res.to_dict()}))
+            else:
+                prefix = "[dry-run] " if args.dry_run else ""
+                print(
+                    f"{prefix}Git-{git_only_res.git_result.action} {git_only_res.branch_session_id} "
+                    f"-> {target_id}: {git_only_res.git_result.summary}"
+                )
+                if git_only_res.worktree_cleanup is not None and git_only_res.worktree_cleanup.removed_worktree:
+                    print(f"Removed worktree: {git_only_res.worktree_cleanup.worktree_path}")
+            return 0
 
         target_opener = store.open_readonly if args.dry_run else store.open
         with contextlib.ExitStack() as stack:

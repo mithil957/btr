@@ -50,8 +50,8 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
 | **Wave 4** | Pillar 3b | Headless Fork-and-Run & Parallel Fan-Out/Fan-In (`BTR_DEPTH` guard, optional OS read-only sandbox via `dream_shell`, speculative `--race` cancellation) | Done |
 | **Wave 5** | Pillar 4 | Coupled Code + Context Forking (`git worktree` + prefix-cache-preserving session fork + unified context/git diff & cleanup) | Done |
 | **Wave 6** | Hardening | Adversarial bug fixes (`--readonly` provider tool-schema cache pin, true read-only `SessionStore`), `mem tree`, `--verify` verified speculative race, 250-step DAG fuzzer | Done |
-| **Wave 7** | Benchmarks & Triage | Quantitative KV-cache / token / worktree latency benchmarks, real CLI subprocess e2e suite, Bitter-Lesson `v0.5` keep-vs-cut triage | Planned |
-| **Wave 8** | Final | Full `ruff` + `ty` + `pytest` verification and final synthesis report | Planned |
+| **Wave 7** | Benchmarks & Triage | Lock-free `--git-only` / standalone `--git-apply`, real-subprocess wire-HTTP E2E suite, quantitative benchmark suite, Bitter-Lesson `v0.5` triage | Done |
+| **Wave 8** | Final | Full `ruff` + `ty` + `pytest` verification and final synthesis report | Done |
 
 ---
 
@@ -152,3 +152,46 @@ Reading `session_ops.py`, `session.py`, `transcript.py`, `engine.py`, `commands.
   - **Verified Speculative Fan-Out (`--verify "<cmd>"`, `--git-apply`/`--git-merge`, `--cleanup-losers` in `fanout.py` & `branch_cli.py`):** Runs any shell command (e.g. `pytest`) in each branch's isolated workdir/worktree after the agent finishes. In `--race` mode, fast broken branches (`status="verify_failed"`) never win or cancel siblings; the first branch to pass `--verify` wins, cancels slower siblings, atomically applies/merges both code + context, and cleans up all loser worktrees — zero hardcoded judge LLM!
   - **Property-Based Randomized DAG Fuzzer (`TestWave6HardeningVerifyAndFuzzer`):** 5 seeds × 50 random operations = **250 randomized DAG transitions** (turns, tool turns, cache/fresh forks, prefix pruning, rewinds, squash/pruned/replay merges, incremental re-merges, sibling/ancestor merges) checking 6 strict structural invariants after every single step with 0 violations.
 - **Verification:** `uv run ruff check src tests`, `uv run ty check src`, `uv run pytest -q` -> **197 passed, 8 skipped** (26 tests in `tests/test_fork_merge_lab.py`).
+
+### Wave 7 — Live Self-Fork Git Integration, Real-Subprocess Wire-HTTP E2E, Quantitative Benchmarks, & `v0.5` Triage
+- **Lock-Free Git Integration for Live Self-Forking Agents (`src/btr/fanout.py`, `src/btr/branch_cli.py`, `src/btr/memory/cli.py`):**
+  - **Problem Caught:** When a running `btr` agent (holding `session.lock` on `$BTR_SESSION_ID`) ran `btr fanout $BTR_SESSION_ID -w --race --verify "..." --git-apply`, `branch_cli.py` previously required `--merge` (which attempted to lock `$BTR_SESSION_ID`, failed with `SessionBusy`, and aborted git integration even though the agent already receives the winning branch summary in its `ToolResultItem`!).
+  - **Fix:** Added `StandaloneGitIntegration` + `integrate_branch_git_only()` (opens both parent and branch via `store.open_readonly()` with zero lock contention), unlocked standalone `--git-apply`/`--git-merge`/`--cleanup-worktree` on `btr fanout` and `btr fork --run` without requiring `--merge`, added `btr merge <branch> --git-only --git-apply`, tracked worktree metadata on errored branches for `--cleanup-losers`, and added `if __name__ == "__main__"` to `src/btr/memory/cli.py`.
+- **Real-Subprocess Wire-Level HTTP E2E Suite (`tests/test_fork_merge_e2e.py`):**
+  - Built a deterministic stdlib `ThreadingHTTPServer` OpenAI Chat Completions SSE mock server and drove **real `python -m btr` OS child processes** end-to-end:
+    1. Live parent agent runs `btr fanout $BTR_SESSION_ID -w --race --verify "python -m unittest -q" -p A -p B -p C --git-apply --cleanup-worktree --cleanup-losers --delete-branch` mid-tool-call while holding `session.lock`. Broken Branch A fails `--verify`, correct Branch B wins, slow Branch C is cancelled, Branch B's patch applies lock-free to the parent repo, parent tests pass, and zero worktrees or `btr/*` branches leak. Wire capture confirms **100% byte-identical `X-Session-ID`, `prompt_cache_key`, `tools`, `messages[0]`, and `messages[:k]`** across parent and children plus real OS `BTR_DEPTH=1` / `BTR_PARENT_SESSION_ID` propagation.
+    2. Live parent agent runs `btr fork $BTR_SESSION_ID --readonly --run ...` under macOS Seatbelt; wire capture proves **100% byte-identical `tools` schema, `system` prompt, cache keys, and message prefix** while Seatbelt blocks host file writes and allows repo reads.
+    3. Real CLI subprocess round-trip across `btr fork -w`, `btr diff --patch`, `btr merge --git-only --git-apply` (while parent holds `session.lock`), `btr tree`, `mem tree`, and `btr worktree list`.
+- **Quantitative Benchmark Suite (`benchmarks/fork_merge_bench.py` — reproducible, zero API cost):**
+  - **KV Prefix Cache & Projected Fan-Out Input Cost (causal prefix order: `system -> tools -> messages`):**
+    | Context | Variant | OpenAI LCP% | Key Match | Gemini LCP% | Agy LCP% | OpenAI N=8 | Gemini N=8 |
+    |---:|---|---:|:---:|---:|---:|---:|---:|
+    | 5,000 tok | `cache_plain` / `worktree` / `readonly` | **100.0%** | yes | **100.0%** | **100.0%** | **$0.0112** | **$0.0090** |
+    | 5,000 tok | `no_cache_baseline` | 8.6% | NO | 6.9% | 0.2% | $0.1012 | $0.0760 |
+    | 20,000 tok | `cache_plain` / `worktree` / `readonly` | **100.0%** | yes | **100.0%** | **100.0%** | **$0.0412** | **$0.0330** |
+    | 20,000 tok | `no_cache_baseline` | 2.4% | NO | 1.9% | 0.1% | $0.4012 | $0.3154 |
+    | 100,000 tok | `cache_plain` / `worktree` / `readonly` | **100.0%** | yes | **100.0%** | **100.0%** | **$0.2012** | **$0.1610** |
+    | 100,000 tok | `no_cache_baseline` | 0.5% | NO | 0.4% | 0.0% | $2.0012 | $1.5953 |
+  - **Merge Mode Context Bloat (Noisy Debugging Branches):**
+    - 1 branch: `squash` **67 tok** (**97.9%** saved), `pruned` **450 tok** (**86.2%** saved, preserves full reasoning + tool calls), `cherry-pick` **54 tok**, `replay` **3,259 tok**.
+    - 8 branches: `squash` **350 tok** (**98.7%** saved), `pruned` **3,600 tok** (**86.2%** saved), `replay` **26,072 tok**.
+  - **Warm Append-Only Merge (20k-token parent -> Turn T+1):** `version` unchanged, `prefix_digest` stable, `prompt_cache_key` stable, **100.00%** wire shared prefix (`94,844 / 94,846 B`), **99.7%** stateful delta savings (`~65 tok` vs `~23,773 tok` full reset).
+  - **Fork & Git Worktree Latency (median / p95 on Apple Silicon):**
+    | Repo Size | Session Fork | Worktree Fork (1x) | Parallel 4x Worktrees (Total) | `diff_branch` (Temp Index) | `merge --git-apply --cleanup` |
+    |---:|---:|---:|---:|---:|---:|
+    | 50 files | 5.3 / 5.6 ms | 141.8 / 145.8 ms | 324.8 ms | 176.4 / 182.1 ms | 564.0 / 578.6 ms |
+    | 250 files | 5.5 / 5.9 ms | 174.6 / 185.3 ms | 438.5 ms | 229.8 / 233.2 ms | 643.6 / 722.0 ms |
+    | 1,000 files | 5.1 / 5.8 ms | 278.6 / 322.4 ms | 1,052.5 ms | 287.3 / 403.1 ms | 692.1 / 934.9 ms |
+
+---
+
+## 4. Bitter-Lesson `v0.5` Keep-vs-Cut Triage
+
+This experimental branch (`exp/fork-merge`) intentionally explored the full fork/merge design space (`~9.5k` LOC incl. tests & benchmarks). Before graduating features to `main` (`v0.5`), apply `btr`'s *"minimal loop; nothing else is decided for you"* filter:
+
+| Tier | Capabilities | Recommendation for `v0.5` |
+|---|---|---|
+| **Tier 1 — Ship Core (Must-Keep)** | Anchor-based fork/merge + `MergeCursor`, strict tool-call pairing + ID remap, warm append-only merge (`prefix_digest`), `pruned` merge mode, `ForkBoundary` Zero-Cost KV-cache projection + `provider_shell_name_for_session()`, `SessionStore(..., readonly=True)` / `open_readonly()`, `memory/lineage.py` + `mem tree` + `/tree` + `/diff` | **Graduate verbatim.** Fixes real v0.4 data-corruption/cache bugs, yields ~10× cheaper branching, and adds zero policy lock-in. |
+| **Tier 2 — Ship Composable CLI Primitives** | `btr fork --run` + `--worktree` + `--readonly` + `BTR_DEPTH` guard; `btr fanout --race --verify "<cmd>" --git-apply --cleanup-worktree --cleanup-losers`; `btr diff` / `btr merge --git-only`; `btr worktree list/remove/prune` | **Graduate.** Pure Unix/verifier-driven primitives — zero hardcoded LLM judge, lets smarter models self-compose parallel search & test-verified races naturally. |
+| **Tier 3 — Simplify / Trim Before `main`** | Flag surface area in `branch_cli.py` (~1,200 LOC): collapse redundant flag aliases (`--squash`/`--pruned`/`--replay` vs `--mode`), consider dropping `--items` cherry-pick syntax and `merge_many` comparative fan-in formatting if agents/users prefer `btr diff` + sequential `btr merge` (saves ~400 LOC across `session_ops.py` & `branch_cli.py` with minimal loss). | **Optional trim during `v0.5` PR review** depending on how compact you want `btr`'s CLI surface to stay. |
+
