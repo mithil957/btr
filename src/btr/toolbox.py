@@ -107,6 +107,27 @@ def _write_shim_atomic(target: Path, content: str, *, executable: bool) -> None:
         raise
 
 
+def write_module_shim(
+    bin_dir: Path,
+    name: str,
+    module: str,
+    *,
+    python_executable: str | None = None,
+    windows: bool | None = None,
+) -> Path:
+    """Materialize a single private executable shim (`<bin_dir>/<name>`) invoking `python -m <module>`."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py = python_executable or sys.executable
+    use_win = (os.name == "nt") if windows is None else windows
+    if use_win:
+        target = bin_dir / f"{name}.cmd"
+        _write_shim_atomic(target, _render_windows_shim(module, py), executable=False)
+    else:
+        target = bin_dir / name
+        _write_shim_atomic(target, _render_posix_shim(module, py), executable=True)
+    return target.resolve()
+
+
 def ensure_builtin_shims(
     home: Path | None = None,
     *,
@@ -114,18 +135,9 @@ def ensure_builtin_shims(
 ) -> dict[str, Path]:
     """Materialize private `~/.btr/bin/` shims for built-in core tools (`mem`, `toolbox`)."""
     bin_dir = btr_home(home) / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    py = python_executable or sys.executable
-
     shims: dict[str, Path] = {}
     for name, module in BUILTIN_TOOLS:
-        if os.name == "nt":
-            target = bin_dir / f"{name}.cmd"
-            _write_shim_atomic(target, _render_windows_shim(module, py), executable=False)
-        else:
-            target = bin_dir / name
-            _write_shim_atomic(target, _render_posix_shim(module, py), executable=True)
-        shims[name] = target.resolve()
+        shims[name] = write_module_shim(bin_dir, name, module, python_executable=python_executable)
     return shims
 
 

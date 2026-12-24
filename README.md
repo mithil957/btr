@@ -3,7 +3,7 @@
 A minimal Python (3.13+) agent harness (lean pure-Python core deps: `httpx`, `rich`, `PyYAML`) combining:
 
 * **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
-* **Hatchery's Bitter Lesson memory:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), exposed read-only via `mem` (`describe`, `search`, `query`).
+* **Hatchery's Bitter Lesson memory + offline dreaming:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`, schema `v3`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), plus a single schemaless `dreams` + `dreams_fts` table populated offline by sandboxed `btr dream` runs and queried uniformly read-only via `mem` (`describe`, `search`, `dream`, `session`, `query`).
 * **CLI-native `toolbox` discovery:** standalone executables (POSIX scripts + Windows `.cmd` wrappers) and `TOOL.md` docs on `PATH` (`toolbox list`, `toolbox search`, `toolbox show`), with `mem` as Tool #1.
 * **Direct HTTP & CLI backends:**
   * **Direct HTTP (`--provider meta|deepseek|mimo|openai|gemini`):** async `httpx` SSE streaming with native `shell` function calling, multimodal `view` attachments, prompt-cache accounting, ETag-cached `models.dev` catalog + `~/.btr/models.json` overrides, and `~/.btr/auth.json` (`0600`) / env-var credentials.
@@ -34,10 +34,17 @@ btr import agy
 btr import copilot
 btr import all
 
-# Query unified memory directly
+# Query unified memory directly (searches both dreamed memory and raw history by default)
 btr mem describe
 btr mem search "sqlite" --limit 10
+btr mem dream --cwd
 btr mem query "SELECT session_id, source, title FROM sessions ORDER BY updated_at DESC LIMIT 10" --format table
+
+# Offline memory consolidation (sandboxed read-only shell + host-committed `dreams` table)
+btr dream                                    # consolidate recent raw history globally
+btr dream --scope . -p "Distill repo fixes"  # scoped dream with custom focus prompt
+btr dream status                             # show dream counts, watermark, pending raw events
+btr dream reset --yes                        # clear `dreams` while preserving raw history
 
 # Discover registered CLI tools
 btr toolbox list

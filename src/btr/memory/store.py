@@ -1,4 +1,4 @@
-"""Read-write SQLite + FTS5 storage layer for `~/.btr/memory.db` (schema v2)."""
+"""Read-write SQLite + FTS5 storage layer for `~/.btr/memory.db` (schema v3)."""
 from __future__ import annotations
 
 import contextlib
@@ -6,7 +6,7 @@ import datetime as _dt
 import json
 import re
 import sqlite3
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +14,10 @@ from typing import Any
 from ..config import memory_db_path
 from ..types import EventRecord
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
+DREAM_MEMORY_SOURCE = "btr-dream"
+DREAM_STATUSES: frozenset[str] = frozenset({"active", "superseded", "archived"})
+_DREAM_ID_MAX_LEN = 200
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -98,9 +101,151 @@ CREATE TABLE IF NOT EXISTS import_checkpoints (
     skipped     INTEGER NOT NULL DEFAULT 0,
     updated_at  TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS dreams (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL DEFAULT 'note',
+    scope        TEXT NOT NULL DEFAULT '',
+    title        TEXT NOT NULL DEFAULT '',
+    content      TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'active',
+    dream_id     TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_dreams_status_scope_kind ON dreams(status, scope, kind);
+CREATE INDEX IF NOT EXISTS idx_dreams_updated ON dreams(updated_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS dreams_fts USING fts5(
+    title,
+    content,
+    kind,
+    scope,
+    payload_json,
+    content='dreams',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS dreams_ai AFTER INSERT ON dreams BEGIN
+    INSERT INTO dreams_fts(rowid, title, content, kind, scope, payload_json)
+    VALUES (new.rowid, new.title, new.content, new.kind, new.scope, new.payload_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS dreams_ad AFTER DELETE ON dreams BEGIN
+    INSERT INTO dreams_fts(dreams_fts, rowid, title, content, kind, scope, payload_json)
+    VALUES ('delete', old.rowid, old.title, old.content, old.kind, old.scope, old.payload_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS dreams_au AFTER UPDATE ON dreams BEGIN
+    INSERT INTO dreams_fts(dreams_fts, rowid, title, content, kind, scope, payload_json)
+    VALUES ('delete', old.rowid, old.title, old.content, old.kind, old.scope, old.payload_json);
+    INSERT INTO dreams_fts(rowid, title, content, kind, scope, payload_json)
+    VALUES (new.rowid, new.title, new.content, new.kind, new.scope, new.payload_json);
+END;
 """
 
 _FRAC_OVERFLOW_RE = re.compile(r"(\.\d{6})\d+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def validate_dream_id(dream_row_id: str) -> str:
+    """Validate a dream row identifier (non-empty, single-line, bounded length)."""
+    if not isinstance(dream_row_id, str):
+        raise ValueError(f"dream id must be a string, got {type(dream_row_id).__name__}")
+    clean = dream_row_id.strip()
+    if not clean:
+        raise ValueError("dream id cannot be empty")
+    if len(clean) > _DREAM_ID_MAX_LEN:
+        raise ValueError(f"dream id exceeds {_DREAM_ID_MAX_LEN} chars")
+    if _CONTROL_CHARS_RE.search(clean) or any(ch.isspace() for ch in clean):
+        raise ValueError(f"dream id cannot contain whitespace or control characters: {dream_row_id!r}")
+    return clean
+
+
+def validate_dream_status(status: str) -> str:
+    """Validate a dream status (`active` | `superseded` | `archived`)."""
+    if not isinstance(status, str):
+        raise ValueError(f"dream status must be a string, got {type(status).__name__}")
+    norm = status.strip().lower()
+    if norm not in DREAM_STATUSES:
+        allowed = ", ".join(sorted(DREAM_STATUSES))
+        raise ValueError(f"invalid dream status {status!r} (expected: {allowed})")
+    return norm
+
+
+def normalize_dream_scope(scope: str) -> str:
+    """Normalize a dream scope string (strips trailing slashes on non-root paths)."""
+    s = scope.strip()
+    if not s:
+        return ""
+    if s != "/" and s.endswith("/"):
+        return s.rstrip("/")
+    return s
+
+
+def scope_matches_workdir(scope: str, workdir: str) -> bool:
+    """Return True if a non-empty *scope* matches *workdir* (exact or ancestor/descendant path)."""
+    norm_scope = normalize_dream_scope(scope)
+    norm_wd = normalize_dream_scope(workdir)
+    if not norm_scope or not norm_wd:
+        return False
+    if norm_scope == norm_wd:
+        return True
+    return norm_wd.startswith(norm_scope + "/") or norm_scope.startswith(norm_wd + "/")
+
+
+def _dedupe_dict_list(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        clean = dict(item)
+        key = json.dumps(clean, sort_keys=True, ensure_ascii=False)
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
+
+
+def _build_dream_payload(
+    existing_json: str | None,
+    *,
+    payload: Mapping[str, Any] | None,
+    merge_payload: bool,
+    links: Sequence[Mapping[str, Any]] | None,
+    evidence: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    existing: dict[str, Any] = {}
+    if existing_json:
+        try:
+            loaded = json.loads(existing_json)
+            if isinstance(loaded, dict):
+                existing = loaded
+        except ValueError:
+            existing = {}
+
+    if payload is None:
+        merged = dict(existing)
+    elif merge_payload:
+        merged = {**existing, **dict(payload)}
+    else:
+        merged = dict(payload)
+
+    if links:
+        cur_links = merged.get("links")
+        base_links: list[Mapping[str, Any]] = list(cur_links) if isinstance(cur_links, list) else []
+        merged["links"] = _dedupe_dict_list([*base_links, *links])
+
+    if evidence:
+        cur_ev = merged.get("evidence")
+        base_ev: list[Mapping[str, Any]] = list(cur_ev) if isinstance(cur_ev, list) else []
+        merged["evidence"] = _dedupe_dict_list([*base_ev, *evidence])
+
+    return merged
 
 
 def utc_now_iso() -> str:
@@ -148,7 +293,7 @@ class ImportCheckpoint:
 
 
 class MemoryStore:
-    """Read-write SQLite store backing `~/.btr/memory.db` (schema v2)."""
+    """Read-write SQLite store backing `~/.btr/memory.db` (schema v3)."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path).expanduser().resolve() if db_path else memory_db_path()
@@ -521,3 +666,447 @@ class MemoryStore:
         s_count = int(self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
         e_count = int(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
         return s_count, e_count
+
+    # ------------------------------------------------------------------
+    # Dreams table API (strictly scoped to `dreams`; never mutates raw tables)
+    # ------------------------------------------------------------------
+
+    def _upsert_dream_in_tx(
+        self,
+        dream_row_id: str,
+        *,
+        kind: str | None = None,
+        scope: str | None = None,
+        title: str | None = None,
+        content: str | None = None,
+        status: str | None = None,
+        dream_id: str = "",
+        payload: Mapping[str, Any] | None = None,
+        merge_payload: bool = False,
+        links: Sequence[Mapping[str, Any]] | None = None,
+        evidence: Sequence[Mapping[str, Any]] | None = None,
+        ts: str = "",
+    ) -> dict[str, Any]:
+        row_id = validate_dream_id(dream_row_id)
+        now = normalize_utc_iso(ts) if ts else utc_now_iso()
+
+        existing = self.conn.execute(
+            "SELECT id, kind, scope, title, content, status, dream_id, created_at, updated_at, payload_json "
+            "FROM dreams WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+
+        if kind is not None:
+            final_kind = kind.strip() or "note"
+        elif existing is not None:
+            final_kind = str(existing["kind"])
+        else:
+            final_kind = "note"
+
+        if scope is not None:
+            final_scope = normalize_dream_scope(scope)
+        elif existing is not None:
+            final_scope = str(existing["scope"])
+        else:
+            final_scope = ""
+
+        if title is not None:
+            final_title = title
+        elif existing is not None:
+            final_title = str(existing["title"])
+        else:
+            final_title = ""
+
+        if content is not None:
+            final_content = content
+        elif existing is not None:
+            final_content = str(existing["content"])
+        else:
+            final_content = ""
+
+        if status is not None:
+            final_status = validate_dream_status(status)
+        elif existing is not None:
+            final_status = str(existing["status"])
+        else:
+            final_status = "active"
+
+        final_dream_id = dream_id.strip() if dream_id.strip() else (str(existing["dream_id"]) if existing else "")
+        created_at = str(existing["created_at"]) if existing is not None else now
+
+        merged_payload = _build_dream_payload(
+            str(existing["payload_json"]) if existing is not None else None,
+            payload=payload,
+            merge_payload=merge_payload,
+            links=links,
+            evidence=evidence,
+        )
+        payload_json = json.dumps(merged_payload, ensure_ascii=False)
+
+        # IMPORTANT: Always use ON CONFLICT(id) DO UPDATE (never INSERT OR REPLACE) so the
+        # implicit integer rowid is preserved and dreams_fts triggers stay consistent.
+        self.conn.execute(
+            """
+            INSERT INTO dreams(id, kind, scope, title, content, status, dream_id, created_at, updated_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                kind         = excluded.kind,
+                scope        = excluded.scope,
+                title        = excluded.title,
+                content      = excluded.content,
+                status       = excluded.status,
+                dream_id     = excluded.dream_id,
+                updated_at   = excluded.updated_at,
+                payload_json = excluded.payload_json
+            """,
+            (
+                row_id,
+                final_kind,
+                final_scope,
+                final_title,
+                final_content,
+                final_status,
+                final_dream_id,
+                created_at,
+                now,
+                payload_json,
+            ),
+        )
+        return {
+            "id": row_id,
+            "kind": final_kind,
+            "scope": final_scope,
+            "title": final_title,
+            "content": final_content,
+            "status": final_status,
+            "dream_id": final_dream_id,
+            "created_at": created_at,
+            "updated_at": now,
+            "payload": merged_payload,
+        }
+
+    def _archive_dream_in_tx(
+        self,
+        dream_row_id: str,
+        *,
+        dream_id: str = "",
+        status: str = "archived",
+        reason: str = "",
+        ts: str = "",
+    ) -> bool:
+        row_id = validate_dream_id(dream_row_id)
+        final_status = validate_dream_status(status)
+        now = normalize_utc_iso(ts) if ts else utc_now_iso()
+        existing = self.conn.execute(
+            "SELECT dream_id, payload_json FROM dreams WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        if existing is None:
+            return False
+        final_dream_id = dream_id.strip() if dream_id.strip() else str(existing["dream_id"])
+        payload_json = str(existing["payload_json"] or "{}")
+        if reason.strip():
+            try:
+                data = json.loads(payload_json)
+                if not isinstance(data, dict):
+                    data = {}
+            except ValueError:
+                data = {}
+            data["archive_reason"] = reason.strip()
+            payload_json = json.dumps(data, ensure_ascii=False)
+        self.conn.execute(
+            "UPDATE dreams SET status = ?, dream_id = ?, updated_at = ?, payload_json = ? WHERE id = ?",
+            (final_status, final_dream_id, now, payload_json, row_id),
+        )
+        return True
+
+    def upsert_dream(
+        self,
+        dream_row_id: str,
+        *,
+        kind: str | None = None,
+        scope: str | None = None,
+        title: str | None = None,
+        content: str | None = None,
+        status: str | None = None,
+        dream_id: str = "",
+        payload: Mapping[str, Any] | None = None,
+        merge_payload: bool = False,
+        links: Sequence[Mapping[str, Any]] | None = None,
+        evidence: Sequence[Mapping[str, Any]] | None = None,
+        ts: str = "",
+    ) -> dict[str, Any]:
+        """Atomically insert or update a single row in `dreams` preserving rowid for FTS5."""
+        with self._write_tx():
+            return self._upsert_dream_in_tx(
+                dream_row_id,
+                kind=kind,
+                scope=scope,
+                title=title,
+                content=content,
+                status=status,
+                dream_id=dream_id,
+                payload=payload,
+                merge_payload=merge_payload,
+                links=links,
+                evidence=evidence,
+                ts=ts,
+            )
+
+    def archive_dream(
+        self,
+        dream_row_id: str,
+        *,
+        dream_id: str = "",
+        status: str = "archived",
+        reason: str = "",
+        ts: str = "",
+    ) -> bool:
+        """Soft-archive (or mark superseded) a dream row by ID without deleting it."""
+        with self._write_tx():
+            return self._archive_dream_in_tx(
+                dream_row_id,
+                dream_id=dream_id,
+                status=status,
+                reason=reason,
+                ts=ts,
+            )
+
+    def apply_dream_ops(
+        self,
+        ops: Sequence[Mapping[str, Any]],
+        *,
+        default_dream_id: str = "",
+    ) -> dict[str, Any]:
+        """Commit a validated batch of `put` / `artifact` / `archive` ops into `dreams` in one transaction.
+
+        Never touches `sessions`, `events`, or `import_checkpoints`.
+        """
+        validated: list[tuple[str, dict[str, Any]]] = []
+        for idx, raw in enumerate(ops):
+            if not isinstance(raw, Mapping):
+                raise ValueError(f"op[{idx}] must be a JSON object")
+            op_name = str(raw.get("op") or "").strip().lower()
+            if op_name not in ("put", "artifact", "archive"):
+                raise ValueError(f"op[{idx}] has unsupported op {op_name!r} (expected: put, artifact, archive)")
+            row_id = validate_dream_id(str(raw.get("id") or ""))
+            op_dream_id = str(raw.get("dream_id") or default_dream_id or "").strip()
+
+            if op_name == "archive":
+                raw_status = raw.get("status")
+                status_val = validate_dream_status(str(raw_status)) if raw_status is not None else "archived"
+                reason_val = str(raw.get("reason") or "")
+                validated.append(
+                    (
+                        "archive",
+                        {
+                            "id": row_id,
+                            "dream_id": op_dream_id,
+                            "status": status_val,
+                            "reason": reason_val,
+                        },
+                    )
+                )
+                continue
+
+            raw_status = raw.get("status")
+            status_opt = validate_dream_status(str(raw_status)) if raw_status is not None else None
+            raw_kind = raw.get("kind")
+            if raw_kind is not None:
+                kind_opt: str | None = str(raw_kind)
+            elif op_name == "artifact":
+                kind_opt = "artifact"
+            else:
+                kind_opt = None
+            scope_opt = str(raw["scope"]) if "scope" in raw and raw["scope"] is not None else None
+            title_opt = str(raw["title"]) if "title" in raw and raw["title"] is not None else None
+            content_opt = str(raw["content"]) if "content" in raw and raw["content"] is not None else None
+
+            raw_payload = raw.get("payload")
+            if raw_payload is not None and not isinstance(raw_payload, Mapping):
+                raise ValueError(f"op[{idx}] payload must be a JSON object")
+            merge_flag = bool(raw.get("merge_payload", False))
+
+            raw_links = raw.get("links")
+            if raw_links is not None and not isinstance(raw_links, list):
+                raise ValueError(f"op[{idx}] links must be a JSON array")
+            raw_evidence = raw.get("evidence")
+            if raw_evidence is not None and not isinstance(raw_evidence, list):
+                raise ValueError(f"op[{idx}] evidence must be a JSON array")
+
+            validated.append(
+                (
+                    "put",
+                    {
+                        "id": row_id,
+                        "kind": kind_opt,
+                        "scope": scope_opt,
+                        "title": title_opt,
+                        "content": content_opt,
+                        "status": status_opt,
+                        "dream_id": op_dream_id,
+                        "payload": dict(raw_payload) if raw_payload is not None else None,
+                        "merge_payload": merge_flag,
+                        "links": list(raw_links) if raw_links is not None else None,
+                        "evidence": list(raw_evidence) if raw_evidence is not None else None,
+                    },
+                )
+            )
+
+        upserted = 0
+        archived = 0
+        missing_archive_ids: list[str] = []
+        touched_ids: list[str] = []
+        with self._write_tx():
+            for op_kind, spec in validated:
+                if op_kind == "archive":
+                    ok = self._archive_dream_in_tx(
+                        spec["id"],
+                        dream_id=spec["dream_id"],
+                        status=spec["status"],
+                        reason=spec["reason"],
+                    )
+                    if ok:
+                        archived += 1
+                        touched_ids.append(spec["id"])
+                    else:
+                        missing_archive_ids.append(spec["id"])
+                else:
+                    self._upsert_dream_in_tx(
+                        spec["id"],
+                        kind=spec["kind"],
+                        scope=spec["scope"],
+                        title=spec["title"],
+                        content=spec["content"],
+                        status=spec["status"],
+                        dream_id=spec["dream_id"],
+                        payload=spec["payload"],
+                        merge_payload=spec["merge_payload"],
+                        links=spec["links"],
+                        evidence=spec["evidence"],
+                    )
+                    upserted += 1
+                    touched_ids.append(spec["id"])
+
+        return {
+            "committed": upserted + archived,
+            "upserted": upserted,
+            "archived": archived,
+            "ids": touched_ids,
+            "missing_archive_ids": missing_archive_ids,
+        }
+
+    def reset_dreams(self) -> int:
+        """Delete all rows from `dreams` (and synced `dreams_fts`), leaving `sessions`/`events` untouched."""
+        with self._write_tx():
+            count = int(self.conn.execute("SELECT COUNT(*) FROM dreams").fetchone()[0])
+            self.conn.execute("DELETE FROM dreams")
+            return count
+
+    def active_dream_counts(self, *, workdir: str | None = None) -> tuple[int, int]:
+        """Return `(total_active, scoped_active)` across active non-run `dreams` rows."""
+        rows = self.conn.execute(
+            "SELECT scope, COUNT(*) AS n FROM dreams WHERE status = 'active' AND kind != 'run' GROUP BY scope"
+        ).fetchall()
+        total = 0
+        scoped = 0
+        norm_wd = normalize_dream_scope(workdir) if workdir else ""
+        for r in rows:
+            n = int(r["n"])
+            total += n
+            if norm_wd and scope_matches_workdir(str(r["scope"] or ""), norm_wd):
+                scoped += n
+        return total, scoped
+
+    def latest_dream_run(self, *, scope: str | None = None, completed_only: bool = True) -> dict[str, Any] | None:
+        """Return the most recent `kind = 'run'` dream row (optionally matching *scope*)."""
+        clauses = ["kind = 'run'"]
+        params: list[Any] = []
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(normalize_dream_scope(scope))
+        if completed_only:
+            clauses.append("json_valid(payload_json) AND json_extract(payload_json, '$.status') = 'completed'")
+        where = " AND ".join(clauses)
+        row = self.conn.execute(
+            f"SELECT id, kind, scope, title, content, status, dream_id, created_at, updated_at, payload_json "
+            f"FROM dreams WHERE {where} ORDER BY updated_at DESC LIMIT 1",
+            params,
+        ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        try:
+            parsed = json.loads(str(out.get("payload_json") or "{}"))
+            out["payload"] = parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            out["payload"] = {}
+        return out
+
+    def latest_raw_event_ts(self, *, exclude_sources: Sequence[str] = (DREAM_MEMORY_SOURCE,)) -> str:
+        """Return the latest non-empty raw event timestamp excluding dream sessions."""
+        if exclude_sources:
+            placeholders = ",".join("?" for _ in exclude_sources)
+            row = self.conn.execute(
+                f"SELECT MAX(NULLIF(ts, '')) AS max_ts FROM events WHERE source NOT IN ({placeholders})",
+                list(exclude_sources),
+            ).fetchone()
+        else:
+            row = self.conn.execute("SELECT MAX(NULLIF(ts, '')) AS max_ts FROM events").fetchone()
+        return str(row["max_ts"] or "") if row is not None else ""
+
+    def dream_status_summary(self) -> dict[str, Any]:
+        """Return counts of dreams, last dream run watermark, and pending raw sessions/events."""
+        groups: list[dict[str, Any]] = [
+            {"status": str(r["status"]), "kind": str(r["kind"]), "count": int(r["n"])}
+            for r in self.conn.execute(
+                "SELECT status, kind, COUNT(*) AS n FROM dreams GROUP BY status, kind ORDER BY status, n DESC"
+            ).fetchall()
+        ]
+        total_dreams = sum(int(g["count"]) for g in groups)
+        active_non_run = sum(int(g["count"]) for g in groups if g["status"] == "active" and g["kind"] != "run")
+        last_run = self.latest_dream_run(completed_only=False)
+        last_completed = self.latest_dream_run(completed_only=True)
+        watermark = ""
+        if last_completed is not None:
+            watermark = str(last_completed.get("payload", {}).get("watermark_after") or "")
+
+        latest_raw_ts = self.latest_raw_event_ts()
+        if watermark:
+            pending_ev = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE source != ? AND ts > ?",
+                    (DREAM_MEMORY_SOURCE, watermark),
+                ).fetchone()[0]
+            )
+            pending_sess = int(
+                self.conn.execute(
+                    "SELECT COUNT(DISTINCT source || ':' || session_id) FROM events WHERE source != ? AND ts > ?",
+                    (DREAM_MEMORY_SOURCE, watermark),
+                ).fetchone()[0]
+            )
+        else:
+            pending_ev = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE source != ?",
+                    (DREAM_MEMORY_SOURCE,),
+                ).fetchone()[0]
+            )
+            pending_sess = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE source != ?",
+                    (DREAM_MEMORY_SOURCE,),
+                ).fetchone()[0]
+            )
+
+        return {
+            "db_path": str(self.db_path),
+            "total_dreams": total_dreams,
+            "active_dreams": active_non_run,
+            "groups": groups,
+            "watermark": watermark,
+            "latest_raw_ts": latest_raw_ts,
+            "pending_raw_sessions": pending_sess,
+            "pending_raw_events": pending_ev,
+            "last_run": last_run,
+        }

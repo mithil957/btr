@@ -22,6 +22,7 @@ from .acp import main as acp_main
 from .commands import SHARED_SLASH_COMMANDS, dispatch_slash_command
 from .config import ensure_home, load_config, memory_db_path
 from .ctx import main as ctx_main
+from .dream import main as dream_main
 from .events import HarnessEvent, ModelCallEvent, RunFinishedEvent, StreamResetEvent, TextDeltaEvent
 from .importers import ImportSummary, default_agy_sources, default_copilot_sources, import_agy, import_copilot
 from .memory import MemoryReader, MemoryStore
@@ -599,7 +600,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
         prog="btr",
         description=(
             "Minimal Bitter-Lesson agent harness (editable transcript, 1 shell tool, SQLite FTS5 memory, toolbox).\n"
-            "Subcommands: `btr acp`, `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr view ...`, `btr toolbox ...`, `btr sessions`."
+            "Subcommands: `btr acp`, `btr dream`, `btr import agy|copilot|all`, `btr mem ...`, `btr ctx ...`, `btr view ...`, `btr toolbox ...`, `btr sessions`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -638,7 +639,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-_SUBCOMMANDS = frozenset({"acp", "mem", "ctx", "view", "toolbox", "import", "sessions"})
+_SUBCOMMANDS = frozenset({"acp", "dream", "mem", "ctx", "view", "toolbox", "import", "sessions"})
 
 
 def _extract_subcommand_dispatch(argv: list[str]) -> tuple[str | None, list[str], str | None]:
@@ -704,6 +705,8 @@ def main(argv: list[str] | None = None) -> int:
         match subcmd:
             case "acp":
                 return acp_main(sub_argv, default_home=pre_home)
+            case "dream":
+                return dream_main(sub_argv, default_home=pre_home)
             case "mem":
                 forwarded = (["--home", pre_home, *sub_argv] if pre_home is not None else sub_argv)
                 return mem_main(forwarded)

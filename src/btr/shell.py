@@ -30,6 +30,7 @@ __all__ = [
     "finalize_shell_output",
     "kill_process_tree_async",
     "truncate_middle",
+    "wait_proc_with_timeout",
 ]
 
 DEFAULT_SECRET_PATTERNS = ("*KEY*", "*SECRET*", "*TOKEN*")
@@ -235,7 +236,7 @@ async def kill_process_tree_async(proc: asyncio.subprocess.Process) -> int:
     return proc.returncode if proc.returncode is not None else -1
 
 
-async def _wait_proc_with_timeout(
+async def wait_proc_with_timeout(
     proc: asyncio.subprocess.Process,
     *,
     timeout_s: int,
@@ -354,7 +355,7 @@ class PosixBashExecutor(ShellExecutor):
                 )
                 self._active_proc = proc
                 try:
-                    rc, killed = await _wait_proc_with_timeout(proc, timeout_s=timeout_s)
+                    rc, killed = await wait_proc_with_timeout(proc, timeout_s=timeout_s)
                 finally:
                     if self._active_proc is proc:
                         self._active_proc = None
@@ -487,7 +488,7 @@ class PowerShellExecutor(ShellExecutor):
                     )
                 self._active_proc = proc
                 try:
-                    rc, killed = await _wait_proc_with_timeout(proc, timeout_s=timeout_s)
+                    rc, killed = await wait_proc_with_timeout(proc, timeout_s=timeout_s)
                 finally:
                     if self._active_proc is proc:
                         self._active_proc = None

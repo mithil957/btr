@@ -1,4 +1,4 @@
-"""Read-only `mem` CLI entry point (`mem describe | search | query`)."""
+"""Read-only `mem` CLI entry point (`mem describe | search | dream | session | query`)."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,8 @@ from ..config import memory_db_path
 from .format import (
     dumps_json,
     format_describe,
+    format_dream_detail,
+    format_dream_list,
     format_jsonl,
     format_search,
     format_session,
@@ -65,16 +67,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_desc.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_desc.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
 
-    p_search = sub.add_parser("search", help="Run FTS5 full-text search across events")
+    p_search = sub.add_parser("search", help="Run FTS5 full-text search across dreamed memory and raw events")
     p_search.add_argument("query", help="FTS5 search query")
-    p_search.add_argument("--source", default=None, help="Filter by source")
-    p_search.add_argument("--session", default=None, help="Filter by session_id")
-    p_search.add_argument("--type", dest="event_type", default=None, help="Filter by event_type")
+    p_search.add_argument(
+        "--in",
+        dest="layer",
+        choices=("all", "raw", "dream"),
+        default="all",
+        help="Search layer: all (default, balanced dreams+raw), raw (events only), or dream (dreams only)",
+    )
+    p_search.add_argument("--source", default=None, help="Filter raw events by source (auto-narrows --in all to raw)")
+    p_search.add_argument("--session", default=None, help="Filter raw events by session_id (auto-narrows --in all to raw)")
+    p_search.add_argument("--type", dest="event_type", default=None, help="Filter by event_type (raw) or kind (dream)")
+    p_search.add_argument("--scope", default=None, help="Filter dreams by scope (auto-narrows --in all to dream)")
+    p_search.add_argument(
+        "--status",
+        choices=("active", "superseded", "archived", "all"),
+        default="active",
+        help="Dream status filter (default: active)",
+    )
     p_search.add_argument("--limit", type=_positive_int, default=20, help="Maximum hits to return (>= 1, default: 20)")
     p_search.add_argument("--json", action="store_true", help="Emit compact JSON output")
     p_search.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
     p_search.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
     p_search.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
+
+    p_dream = sub.add_parser("dream", help="List dreamed memories or inspect a single dream with links & evidence")
+    p_dream.add_argument("dream_id", nargs="?", default=None, help="Optional exact dream ID or unambiguous prefix")
+    p_dream.add_argument("--scope", default=None, help="Filter by scope (pass '.' for current working directory)")
+    p_dream.add_argument("--cwd", action="store_true", help="Show active dreams for current working directory + global")
+    p_dream.add_argument("--kind", default=None, help="Filter by kind (note, lesson, fact, procedure, artifact, run...)")
+    p_dream.add_argument(
+        "--status",
+        choices=("active", "superseded", "archived", "all"),
+        default="active",
+        help="Filter by status (default: active)",
+    )
+    p_dream.add_argument("--include-runs", action="store_true", help="Include kind='run' dream watermark rows")
+    p_dream.add_argument(
+        "--limit",
+        type=_non_negative_int,
+        default=50,
+        help="Max dreams to list (0 = unlimited, default: 50)",
+    )
+    p_dream.add_argument("--json", action="store_true", help="Emit compact JSON output")
+    p_dream.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (implies --json)")
+    p_dream.add_argument("--db", default=argparse.SUPPRESS, help="Path to memory.db")
+    p_dream.add_argument("--home", default=argparse.SUPPRESS, help="Override $BTR_HOME")
 
     p_query = sub.add_parser("query", help="Execute a read-only SQL query against memory.db")
     p_query.add_argument("sql", help="SQL SELECT statement (pass '-' to read from stdin)")
@@ -139,17 +178,50 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         print(format_describe(info))
                 case "search":
+                    scope_val = str(Path.cwd().resolve()) if args.scope == "." else args.scope
                     res = reader.search(
                         args.query,
                         source=args.source,
                         session_id=args.session,
                         event_type=args.event_type,
+                        layer=args.layer,
+                        scope=scope_val,
+                        status=args.status,
                         limit=args.limit,
                     )
                     if args.json or args.pretty:
                         print(dumps_json(res, pretty=args.pretty))
                     else:
                         print(format_search(res))
+                case "dream":
+                    if args.dream_id:
+                        detail = reader.dream_get(args.dream_id)
+                        if args.json or args.pretty:
+                            print(dumps_json(detail, pretty=args.pretty))
+                        else:
+                            print(format_dream_detail(detail))
+                    else:
+                        scope_val: str | None
+                        include_global = False
+                        if args.cwd:
+                            scope_val = str(Path.cwd().resolve())
+                            include_global = True
+                        elif args.scope == ".":
+                            scope_val = str(Path.cwd().resolve())
+                        else:
+                            scope_val = args.scope
+                        res = reader.dream_list(
+                            scope=scope_val,
+                            kind=args.kind,
+                            status=args.status,
+                            include_runs=args.include_runs,
+                            include_global=include_global,
+                            limit=args.limit,
+                        )
+                        if args.json or args.pretty:
+                            print(dumps_json(res, pretty=args.pretty))
+                        else:
+                            print(format_dream_list(res))
                 case "query":
                     sql = sys.stdin.read() if args.sql == "-" else args.sql
                     res = reader.query(sql, limit=args.limit, timeout_s=args.timeout)

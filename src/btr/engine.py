@@ -55,14 +55,21 @@ def format_session_header(session: Session, shell: ShellExecutor) -> str:
         memory_db=session.db_path,
         transcript_path=session.transcript.path,
     )
-    return (
-        "[SESSION CONTEXT]\n"
-        f"session_id: {session.session_id}\n"
-        f"workdir: {paths.workdir}\n"
-        f"shell: {shell.shell_name}\n"
-        f"transcript_path: {paths.transcript_path}\n"
-        f"memory_db: {paths.memory_db}"
-    )
+    lines = [
+        "[SESSION CONTEXT]",
+        f"session_id: {session.session_id}",
+        f"workdir: {paths.workdir}",
+        f"shell: {shell.shell_name}",
+        f"transcript_path: {paths.transcript_path}",
+        f"memory_db: {paths.memory_db}",
+    ]
+    total_dreams, scoped_dreams = session.active_dream_counts()
+    if total_dreams > 0:
+        if scoped_dreams > 0:
+            lines.append(f"dreams: {total_dreams} active ({scoped_dreams} scoped to workdir)")
+        else:
+            lines.append(f"dreams: {total_dreams} active")
+    return "\n".join(lines)
 
 
 class TurnEngine:

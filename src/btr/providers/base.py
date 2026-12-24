@@ -24,6 +24,7 @@ __all__ = [
     "extract_action_dict",
     "parse_action_dict",
     "parse_timeout_s",
+    "render_dream_prompt",
     "render_prompt",
     "runtime_subdir_key",
 ]
@@ -123,14 +124,15 @@ def runtime_subdir_key(shell_name: str, prompt_body: str) -> str:
     return f"{slug}-{digest}"
 
 
-def render_prompt(
+def _render_template(
+    template_name: str,
     *,
     shell_name: str = "bash -c",
     response_mode: str = "agy_finish_tool",
     supports_vision: bool = False,
 ) -> str:
-    """Render the minimal btr system prompt for the active shell, provider protocol, and vision capability."""
-    template = importlib.resources.files("btr").joinpath("prompt.md").read_text(encoding="utf-8").strip()
+    """Render a packaged system prompt template for the active shell, provider protocol, and vision capability."""
+    template = importlib.resources.files("btr").joinpath(template_name).read_text(encoding="utf-8").strip()
 
     is_pwsh = "pwsh" in shell_name.lower() or "powershell" in shell_name.lower()
     if is_pwsh:
@@ -185,6 +187,36 @@ def render_prompt(
         template.replace("{{RESPONSE_INSTRUCTIONS}}", response_instructions)
         .replace("{{SHELL_INSTRUCTIONS}}", shell_instructions)
         .replace("{{VISION_INSTRUCTIONS}}", vision_instructions)
+    )
+
+
+def render_prompt(
+    *,
+    shell_name: str = "bash -c",
+    response_mode: str = "agy_finish_tool",
+    supports_vision: bool = False,
+) -> str:
+    """Render the minimal btr system prompt for the active shell, provider protocol, and vision capability."""
+    return _render_template(
+        "prompt.md",
+        shell_name=shell_name,
+        response_mode=response_mode,
+        supports_vision=supports_vision,
+    )
+
+
+def render_dream_prompt(
+    *,
+    shell_name: str = "bash -c",
+    response_mode: str = "native_tool",
+    supports_vision: bool = False,
+) -> str:
+    """Render the minimal offline consolidation prompt (`dream_prompt.md`) for `btr dream`."""
+    return _render_template(
+        "dream_prompt.md",
+        shell_name=shell_name,
+        response_mode=response_mode,
+        supports_vision=supports_vision,
     )
 
 

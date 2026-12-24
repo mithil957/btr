@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +98,8 @@ class DockerShellExecutor(ShellExecutor):
         container_id: str | None = None,
         extra_mounts: Sequence[tuple[Path, str, bool]] = (),
         network: str | None = None,
+        read_only_home: bool = False,
+        extra_env: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.host_workdir = Path(host_workdir).expanduser().resolve()
@@ -108,6 +110,8 @@ class DockerShellExecutor(ShellExecutor):
         self.guest_python = guest_python
         self.docker_bin = docker_bin
         self.network = network
+        self.read_only_home = read_only_home
+        self._extra_env: dict[str, str] = dict(extra_env) if extra_env else {}
         self._extra_mounts: list[tuple[Path, str, bool]] = [
             (Path(hp).expanduser().resolve(), gp.rstrip("/") or "/", ro) for hp, gp, ro in extra_mounts
         ]
@@ -218,6 +222,7 @@ class DockerShellExecutor(ShellExecutor):
         )
 
     def _build_start_cmd(self) -> list[str]:
+        home_mount = f"{self.host_home}:{self.guest_home}:ro" if self.read_only_home else f"{self.host_home}:{self.guest_home}"
         cmd = [
             self.docker_bin,
             "run",
@@ -227,7 +232,7 @@ class DockerShellExecutor(ShellExecutor):
             "-v",
             f"{self.host_workdir}:{self.guest_workdir}",
             "-v",
-            f"{self.host_home}:{self.guest_home}",
+            home_mount,
             "-v",
             f"{self._btr_pkg_dir}:/btr_src/btr:ro",
             "-w",
@@ -345,6 +350,8 @@ class DockerShellExecutor(ShellExecutor):
             cmd.extend(["-e", f"BTR_PROVIDER_NAME={provider_name}"])
         if provider_multimodal:
             cmd.extend(["-e", f"BTR_PROVIDER_MULTIMODAL={provider_multimodal}"])
+        for k, v in self._extra_env.items():
+            cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(
             [
                 container_id,

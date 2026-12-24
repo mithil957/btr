@@ -22,9 +22,12 @@ def dumps_json(data: Any, *, pretty: bool = False) -> str:
 
 
 def format_describe(info: dict[str, Any]) -> str:
+    dreams_total = int(info.get("dreams_count", 0))
+    dreams_active = int(info.get("dreams_active_count", 0))
+    dreams_bit = f" | Dreams: {dreams_total} ({dreams_active} active)" if "dreams_count" in info else ""
     lines = [
         f"Database: {info['db_path']}",
-        f"Sessions: {info['sessions_count']} | Events: {info['events_count']}"
+        f"Sessions: {info['sessions_count']} | Events: {info['events_count']}{dreams_bit}"
         + (f" | Range: {info['earliest_ts']} .. {info['latest_ts']}" if info["earliest_ts"] else ""),
         "",
         "Tables:",
@@ -43,6 +46,18 @@ def format_describe(info: dict[str, Any]) -> str:
                 f"  - {g['source']} / {g['event_type']}: {g['event_count']} events "
                 f"({g['session_count']} sessions) | payload_json keys: {keys}"
             )
+    if "dream_types" in info:
+        lines.append("")
+        lines.append("Dreams by status/kind:")
+        dream_types = info["dream_types"]
+        if not dream_types:
+            lines.append("  (none yet)")
+        else:
+            for dg in dream_types:
+                keys = ", ".join(dg["payload_keys"]) if dg["payload_keys"] else "(empty)"
+                lines.append(
+                    f"  - {dg['status']} / {dg['kind']}: {dg['dream_count']} dream(s) | payload_json keys: {keys}"
+                )
     lines.append("")
     lines.append("Example commands:")
     for ex in info["examples"]:
@@ -52,17 +67,124 @@ def format_describe(info: dict[str, Any]) -> str:
 
 def format_search(res: dict[str, Any]) -> str:
     hits = res["hits"]
-    header = f"Matches: {len(hits)} (query: {res['used_query']})"
+    layer = res.get("layer")
+    layer_note = f", in: {layer}" if layer else ""
+    header = f"Matches: {len(hits)} (query: {res['used_query']}{layer_note})"
     if not hits:
         return header
     lines = [header]
     for h in hits:
-        title = f" | {h['title']}" if h["title"] else ""
-        snippet = re.sub(r"\s+", " ", (h["snippet"] or "")).strip()
+        snippet = re.sub(r"\s+", " ", (h.get("snippet") or "")).strip()
+        if h.get("layer") == "dream":
+            scope_bit = f", scope={h['scope']}" if h.get("scope") else ""
+            title_bit = f" | {h['title']}" if h.get("title") else ""
+            lines.append(
+                f"- [dream:{h['kind']}] {h['id']} ({h['status']}, {h['updated_at']}{scope_bit}{title_bit})"
+            )
+            if snippet:
+                lines.append(f"    {snippet}")
+        else:
+            title = f" | {h['title']}" if h.get("title") else ""
+            lines.append(
+                f"- [raw:{h['source']}] {h['session_id']} seq={h['seq']} ({h['event_type']}, {h['ts']}{title})"
+            )
+            lines.append(f"    {snippet}")
+    return "\n".join(lines)
+
+
+def format_dream_list(res: dict[str, Any]) -> str:
+    """Format `mem dream` listing read-only."""
+    dreams = res["dreams"]
+    header = f"Dreams: {len(dreams)}" + (" (truncated; pass --limit 0 for all)" if res.get("truncated") else "")
+    if not dreams:
+        return header
+    lines = [header]
+    for d in dreams:
+        scope_bit = f" scope={d['scope']}" if d.get("scope") else " scope=global"
+        title_bit = f" | {d['title']}" if d.get("title") else ""
+        meta_bits: list[str] = []
+        if d.get("tags"):
+            meta_bits.append("tags=" + ",".join(d["tags"]))
+        if d.get("links_count"):
+            meta_bits.append(f"links={d['links_count']}")
+        if d.get("evidence_count"):
+            meta_bits.append(f"evidence={d['evidence_count']}")
+        if d.get("artifact_path"):
+            meta_bits.append(f"artifact={d['artifact_path']}")
+        meta_str = f"  [{', '.join(meta_bits)}]" if meta_bits else ""
         lines.append(
-            f"- [{h['source']}] {h['session_id']} seq={h['seq']} ({h['event_type']}, {h['ts']}{title})"
+            f"- [{d['kind']}] {d['id']} ({d['status']}, {d['updated_at']},{scope_bit}){title_bit}{meta_str}"
         )
-        lines.append(f"    {snippet}")
+        if d.get("content_preview"):
+            lines.append(f"    {d['content_preview']}")
+    return "\n".join(lines)
+
+
+def format_dream_detail(dream: dict[str, Any]) -> str:
+    """Format `mem dream <id>` full detail view including parsed links, backlinks, evidence, and artifact."""
+    title = dream.get("title") or "(untitled)"
+    lines = [
+        f"Dream: {dream['id']} [{dream['kind']}] ({dream['status']}) | {title}",
+        f"  scope: {dream['scope'] or '(global)'} | dream_id: {dream['dream_id'] or '(none)'} "
+        f"| created: {dream['created_at']} | updated: {dream['updated_at']}",
+    ]
+    tags = dream.get("tags") or []
+    if tags:
+        lines.append("  tags: " + ", ".join(str(t) for t in tags))
+    artifact = dream.get("artifact")
+    if isinstance(artifact, dict) and artifact:
+        parts = [f"{k}={v}" for k, v in artifact.items()]
+        lines.append("  artifact: " + " | ".join(parts))
+
+    content = (dream.get("content") or "").strip()
+    if content:
+        lines.append("")
+        lines.append(content)
+
+    links = dream.get("links") or []
+    if links:
+        lines.append("")
+        lines.append("Outbound links:")
+        for lnk in links:
+            if isinstance(lnk, dict):
+                rel = lnk.get("rel", "relates_to")
+                to = lnk.get("to", "")
+                note = f" — {lnk['note']}" if lnk.get("note") else ""
+                lines.append(f"  - {rel} -> {to}{note}")
+            else:
+                lines.append(f"  - {lnk}")
+
+    inbound = dream.get("inbound_links") or []
+    if inbound:
+        lines.append("")
+        lines.append("Inbound links:")
+        for lnk in inbound:
+            note = f" — {lnk['note']}" if lnk.get("note") else ""
+            lines.append(
+                f"  - {lnk['from']} [{lnk['kind']}, {lnk['status']}] --{lnk['rel']}--> {dream['id']}{note}"
+            )
+
+    evidence = dream.get("evidence") or []
+    if evidence:
+        lines.append("")
+        lines.append("Evidence:")
+        for ev in evidence:
+            if isinstance(ev, dict):
+                src = ev.get("source", "")
+                sid = ev.get("session_id", "")
+                seq = ev.get("seq")
+                seq_str = f" seq={seq}" if seq is not None else ""
+                excerpt = f" | {ev['excerpt']}" if ev.get("excerpt") else ""
+                lines.append(f"  - [{src}] {sid}{seq_str}{excerpt}")
+            else:
+                lines.append(f"  - {ev}")
+
+    extra = dream.get("extra_payload") or {}
+    if extra:
+        lines.append("")
+        lines.append("Payload:")
+        lines.append("  " + dumps_json(extra, pretty=False))
+
     return "\n".join(lines)
 
 

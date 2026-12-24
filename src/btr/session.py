@@ -212,6 +212,7 @@ class Session:
         stack: contextlib.ExitStack,
         resumed: bool = False,
         recovered_from_crash: bool = False,
+        memory_source: str = "btr",
     ) -> None:
         self.home = home
         self.session_id = session_id
@@ -226,6 +227,7 @@ class Session:
         self._stack = stack
         self.resumed = resumed
         self.recovered_from_crash = recovered_from_crash
+        self.memory_source = memory_source.strip() or "btr"
         self._closed = False
 
     @property
@@ -245,7 +247,7 @@ class Session:
         """Upsert this session's current metadata row into `memory.db`."""
         self.store.upsert_session(
             self.session_id,
-            source="btr",
+            source=self.memory_source,
             cwd=str(self.workdir),
             title=self.meta.title,
             model=self.meta.model or self.config.model or "",
@@ -255,6 +257,7 @@ class Session:
                 "provider": self.meta.provider,
                 "shell": self.meta.shell,
                 "provider_session_ids": list(self.meta.provider_session_ids),
+                **({"is_dream": True} if self.memory_source == "btr-dream" else {}),
             },
         )
 
@@ -278,10 +281,10 @@ class Session:
         content: str = "",
         payload: dict[str, Any] | None = None,
     ) -> int:
-        """Append a live `btr` event with atomic SQLite `seq` allocation (never drops events)."""
+        """Append a live session event with atomic SQLite `seq` allocation (never drops events)."""
         seq, _ = self.store.append_live_event(
             self.session_id,
-            source="btr",
+            source=self.memory_source,
             event_type=str(event_type),
             role=role,
             content=content,
@@ -293,12 +296,16 @@ class Session:
         """Return `(sessions_count, events_count)` currently stored in `memory.db`."""
         return self.store.stats()
 
+    def active_dream_counts(self) -> tuple[int, int]:
+        """Return `(total_active, scoped_active)` non-run dreams for this session's workdir."""
+        return self.store.active_dream_counts(workdir=str(self.workdir))
+
     def related_sessions(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
         """Return child forks and sibling branches linked via `parent_id` in `memory.db`."""
         return self.store.list_related_sessions(
             self.session_id,
             parent_id=self.meta.parent_id,
-            source="btr",
+            source=self.memory_source,
             limit=limit,
         )
 
@@ -526,6 +533,7 @@ class SessionStore:
         title: str = "",
         provider: str = "",
         shell: str = "",
+        memory_source: str = "btr",
     ) -> Session:
         """Create, lock, initialize, and persist a brand-new `Session`."""
         sid = validate_session_id(session_id) if session_id is not None else new_session_id()
@@ -580,6 +588,7 @@ class SessionStore:
                     stack=stack.pop_all(),
                     resumed=False,
                     recovered_from_crash=False,
+                    memory_source=memory_source,
                 )
                 sess.sync_memory_session()
                 sess.save_state()
