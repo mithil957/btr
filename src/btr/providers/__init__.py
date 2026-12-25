@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .agy import AgyProvider
+from .anthropic import AnthropicHttpProvider
 from .base import (
     Provider,
     ProviderError,
@@ -19,6 +20,7 @@ from .replay import ReplayCallRecord, ReplayProvider
 
 __all__ = [
     "AgyProvider",
+    "AnthropicHttpProvider",
     "CopilotProvider",
     "GeminiHttpProvider",
     "OpenAICompatibleHttpProvider",

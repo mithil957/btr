@@ -1,6 +1,6 @@
 # btr
 
-A minimal Python (3.13+) agent harness (lean pure-Python core deps: `httpx`, `rich`, `PyYAML`) combining:
+A minimal Python (3.13+) agent harness (lean pure-Python core deps: `httpx`, `rich`, `PyYAML`, `prompt-toolkit`) combining:
 
 * **FreeHand's Bitter Lesson loop:** ~200-word prompt, one `shell` tool (`bash -c` on POSIX, `pwsh`/`powershell` on Windows) with output spillover and middle truncation, a model-editable `transcript.json` with mid-turn safety & rollback, and a 1-line token/cache/time meter.
 * **Hatchery's Bitter Lesson memory + offline dreaming:** an embedded, lossless SQLite + FTS5 event log (`~/.btr/memory.db`, schema `v3`) across all sessions (including incremental backfill from native Antigravity CLI/App and GitHub Copilot CLI transcripts), plus a single schemaless `dreams` + `dreams_fts` table populated offline by sandboxed `btr dream` runs and queried uniformly read-only via `mem` (`describe`, `search`, `dream`, `session`, `query`).
@@ -78,7 +78,8 @@ btr -c           # resume most recent session in cwd
 * `/thinking [on|off]` — toggle dimmed reasoning summaries (on by default)
 * `/context` — inspect session metadata, backend/shell, `transcript.json` path, and token/cache meter
 * `/model [slug]` — inspect or switch active model
-* `/new` / `/quit` — start a new session or exit (tip: end a line with `\` for multiline input)
+* `/new` / `/quit` — start a new session or exit
+* **Multiline input & paste:** bracketed + burst-paste safe (large pastes collapse into an expandable chip), `Shift+Enter` / `Alt+Enter` / `Ctrl+J` / trailing `\` for newlines, `Ctrl+G` / `Ctrl+X Ctrl+E` for `$VISUAL/$EDITOR`, `Ctrl+R` persistent multiline history search, live `/` autocomplete menu, and `Ctrl+C` clear-first ergonomics
 
 ## Adding Tools to `toolbox`
 

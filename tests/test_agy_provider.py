@@ -12,15 +12,15 @@ from btr.config import Config
 from btr.engine import TurnEngine
 from btr.events import RunFinishedEvent
 from btr.memory import MemoryReader
-from btr.providers.agy import (
+from btr.providers.base import Provider, ProviderTransientError, TurnResult, Usage
+from btr.registry import create_shell
+from btr.session import SessionStore
+from btr_extras.providers.agy import (
     AgyProvider,
     _AgyTranscriptTailer,
     _parse_action_payload,
     ensure_agy_runtime,
 )
-from btr.providers.base import Provider, ProviderTransientError, TurnResult, Usage
-from btr.registry import create_shell
-from btr.session import SessionStore
 
 
 class _FakeAsyncReader:

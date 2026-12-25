@@ -221,7 +221,8 @@ class TestForkMergeAndSiblings(unittest.TestCase):
         self.assertIn("children:", err_txt)
         self.assertIn(child_ready_id, err_txt)
         self.assertIn("mem session <id>", err_txt)
-        self.assertIn("already open in another btr process", err_txt)
+        # Ticket 20: `/merge` reads branches read-only (matching `btr merge`), so merging a live locked child succeeds.
+        self.assertIn(f"Merged {child_busy_id} (squash, 2 item(s)", err_txt)
         self.assertIn(f"Merged {child_ready_id} (squash, 2 item(s)", err_txt)
 
 

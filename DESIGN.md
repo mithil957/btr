@@ -1,13 +1,13 @@
 # `btr` Design
 
-`btr` is a minimal Python (`>=3.13`) coding agent harness built around the Bitter Lesson — keeping the **LLM loop minimal** while using a tiny, fast-installing set of pure-Python core libraries (`httpx`, `rich`, `PyYAML`) instead of brittle hand-rolled parsers:
+`btr` is a minimal Python (`>=3.13`) coding agent harness built around the Bitter Lesson — keeping the **LLM loop minimal** while using a tiny, fast-installing set of pure-Python core libraries (`httpx`, `rich`, `PyYAML`, `prompt-toolkit`) instead of brittle hand-rolled parsers:
 
 - **Minimal prompt (~200 words)** in `src/btr/prompt.md`, packaged via `importlib.resources`.
 - **One shell tool** (`bash -c` on POSIX, `pwsh`/`powershell` on Windows, or containerized `DockerShellExecutor` for benchmarks) with full output spillover to disk and middle truncation.
 - **Model-editable `transcript.json`** with strict schema validation, mid-turn tail preservation, rejected-edit audit stashing, and safe rollback.
 - **Lossless SQLite + FTS5 memory + offline dreaming (`~/.btr/memory.db`, schema `v3`):** archives every turn and raw tool output across `btr`, `btr-dream`, `agy`, and `copilot`, plus consolidated knowledge, JSON graph links, raw provenance citations, and file artifacts in a single loose `dreams` + `dreams_fts` table populated by OS-sandboxed `btr dream` runs (`sandbox-exec` / `bwrap` / `docker`) via host-flushed scratch staging, and queried uniformly read-only via `mem`.
 - **CLI-native `toolbox`** discovering packaged built-in tools (`mem`, `toolbox`, `ctx`, `view` via private `~/.btr/bin/` shims) plus user tools in `~/.btr/tools/`.
-- **Pragmatic pure-Python core dependencies (`httpx`, `rich`, `PyYAML`):** Core `[project].dependencies` stays tiny and C-extension-free so container installs stay sub-second. Direct HTTP providers lazily import `httpx` so CLI subcommands (`mem`, `ctx`, `view`, `acp`) stay fast to launch, `rich` powers compact Markdown rendering, and `PyYAML` (`yaml.safe_load`) handles `TOOL.md` frontmatter and `workspace.yaml`.
+- **Pragmatic pure-Python core dependencies (`httpx`, `rich`, `PyYAML`, `prompt-toolkit`):** Core `[project].dependencies` stays tiny and C-extension-free so container installs stay sub-second. Direct HTTP providers lazily import `httpx` so CLI subcommands (`mem`, `ctx`, `view`, `acp`) stay fast to launch, `rich` powers compact Markdown rendering, and `PyYAML` (`yaml.safe_load`) handles `TOOL.md` frontmatter and `workspace.yaml`.
 
 ---
 

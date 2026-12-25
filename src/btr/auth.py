@@ -23,6 +23,7 @@ __all__ = [
 ]
 
 PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
     "meta": ("META_API_KEY", "META_MODEL_API_KEY"),
     "deepseek": ("DEEPSEEK_API_KEY",),
     "mimo": ("MIMO_API_KEY", "XIAOMI_API_KEY"),
@@ -32,6 +33,7 @@ PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
 }
 
 PROVIDER_AUTH_KEYS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("anthropic",),
     "meta": ("meta",),
     "deepseek": ("deepseek",),
     "mimo": ("mimo", "xiaomi"),

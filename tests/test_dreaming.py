@@ -687,9 +687,9 @@ def test_macos_seatbelt_readonly_credentials_network_and_live_wal_visibility(tmp
             # Inject a dummy secret env var to verify DreamShellExecutor scrubs it too.
             base_env["DEEPSEEK_API_KEY"] = "LEAKED_ENV_KEY_999"
 
-            # 1. Scratch + session RW works; host repo is readable & copyable; writing host repo fails!
+            # 1. Scratch + transcript.json RW works; host repo & session config.toml are read-only!
             r1 = await shell.run(
-                f'cp "{repo_file}" ./app_copy.py && echo "ok" > "{session_dir}/note.txt" && cat ./app_copy.py',
+                f'cp "{repo_file}" ./app_copy.py && echo "{{}}" > "{session_dir}/transcript.json" && cat ./app_copy.py',
                 cwd=scratch,
                 timeout_s=15,
                 out_file=session_dir / "log" / "outputs" / "c1.txt",
@@ -697,6 +697,16 @@ def test_macos_seatbelt_readonly_credentials_network_and_live_wal_visibility(tmp
             )
             assert r1.exit_code == 0, r1.shown_output
             assert "VALUE = 42" in r1.shown_output
+
+            r_cfg = await shell.run(
+                f'echo "pwn" > "{session_dir}/config.toml"',
+                cwd=scratch,
+                timeout_s=15,
+                out_file=session_dir / "log" / "outputs" / "c1b.txt",
+                env=base_env,
+            )
+            assert r_cfg.exit_code != 0
+            assert not (session_dir / "config.toml").exists()
 
             r_ro = await shell.run(
                 f'echo "hacked" > "{host_repo}/pwn.txt"',

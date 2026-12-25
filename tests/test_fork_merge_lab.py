@@ -690,7 +690,7 @@ class TestWave3DagSlashAndCli(unittest.TestCase):
                 "parent_id": "a", "started_at": "2026-01-01T00:00:01Z", "updated_at": "2026-01-01T00:00:01Z", "meta_json": "{}",
             },
         }
-        def fake_fetch(sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        def fake_fetch(sql: str, params: Any) -> list[dict[str, Any]]:
             if "session_id = ?" in sql:
                 row = cycle_rows.get(str(params[1]))
                 return [row] if row else []
@@ -1237,7 +1237,7 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
                 except asyncio.CancelledError:
                     cancelled_flags.append(last_user)
                     raise
-                return TurnResult(text="too late", tool_calls=[])
+                return TurnResult(text="too late", tool_calls=[], usage=Usage())
 
             def cancel(self) -> None:
                 pass
@@ -1499,6 +1499,8 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
                 self.assertEqual(len(projected), len(parent.transcript.items) + 1)
                 self.assertEqual(projected[: len(parent.transcript.items)], list(parent.transcript.items))
                 boundary_note = projected[-1]
+                self.assertIsInstance(boundary_note, HarnessNote)
+                assert isinstance(boundary_note, HarnessNote)
                 self.assertIn("git_worktree: branch btr/custom-clean", boundary_note.content)
                 self.assertIn(str(clean_child.workdir), boundary_note.content)
 
@@ -1531,6 +1533,7 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
             self.assertEqual(parent_status_after, parent_status_before)
 
             # Tree view automatically displays `[fork@N, cache, wt:btr/custom-clean]`
+            assert parent.store is not None
             tree = parent.store.session_tree(parent_id)
             rendered_tree = format_session_tree(tree, current_session_id=parent_id, sanitize=False)
             self.assertIn("wt:btr/custom-clean", rendered_tree)
@@ -1703,7 +1706,7 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
                     usage=Usage(input_tokens=450, cached_tokens=400, output_tokens=30),
                 )
 
-            def mark_synced(self, n: int) -> None:
+            def mark_synced(self, item_count: int) -> None:
                 pass
 
             def invalidate(self) -> None:
@@ -1717,7 +1720,7 @@ class TestWave4HeadlessFanoutAndReadOnlySandbox(unittest.TestCase):
 
         counter = {"n": 0}
 
-        def _prov_factory(*, home: Path, config: Config, shell_name: str) -> object:
+        def _prov_factory(*, home: Path, config: Config, shell_name: str) -> Provider:
             counter["n"] += 1
             return _CodingToolProvider(f"approach-{counter['n']}")
 
@@ -1892,7 +1895,7 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
             async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
                 return TurnResult(text="ok", tool_calls=[], usage=Usage())
 
-            def mark_synced(self, n: int) -> None:
+            def mark_synced(self, item_count: int) -> None:
                 pass
 
             def invalidate(self) -> None:
@@ -1904,7 +1907,7 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
             async def cleanup(self) -> None:
                 pass
 
-        def _cap_factory(*, home: Path, config: Config, shell_name: str) -> object:
+        def _cap_factory(*, home: Path, config: Config, shell_name: str) -> Provider:
             return _ShellCapturingProvider(shell_name)
 
         parent_shell = PosixBashExecutor()
@@ -1945,9 +1948,9 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
         class _ReadOnlyStubShell(PosixBashExecutor):
             is_readonly = True
 
-            @property
-            def shell_name(self) -> str:
-                return "readonly-seatbelt bash -c"
+            def __init__(self) -> None:
+                super().__init__()
+                self.shell_name = "readonly-seatbelt bash -c"
 
         ro_shell: Any
         try:
@@ -2135,14 +2138,19 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
         class _RaceCandidateProvider(Provider):
             name = "mock-race"
 
-            def __init__(self, role: str) -> None:
+            def __init__(self) -> None:
                 super().__init__()
-                self._role = role
                 self._step = 0
 
             async def step(self, items: Any, *, session_header: str, reset: bool = False) -> TurnResult:
                 self._step += 1
-                if self._role == "fast_bad":
+                last_user = next((it.content for it in reversed(items) if isinstance(it, UserItem)), "")
+                role = (
+                    "fast_bad"
+                    if "Attempt 1" in last_user
+                    else ("medium_good" if "Attempt 2" in last_user else "slow_sibling")
+                )
+                if role == "fast_bad":
                     if self._step == 1:
                         await asyncio.sleep(0.02)
                         return TurnResult(
@@ -2162,7 +2170,7 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
                         tool_calls=[],
                         usage=Usage(input_tokens=320, cached_tokens=290, output_tokens=20),
                     )
-                if self._role == "medium_good":
+                if role == "medium_good":
                     if self._step == 1:
                         await asyncio.sleep(0.25)
                         return TurnResult(
@@ -2186,7 +2194,7 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
                 await asyncio.sleep(5.0)
                 return TurnResult(text="Too slow.", tool_calls=[], usage=Usage())
 
-            def mark_synced(self, n: int) -> None:
+            def mark_synced(self, item_count: int) -> None:
                 pass
 
             def invalidate(self) -> None:
@@ -2198,10 +2206,8 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
             async def cleanup(self) -> None:
                 pass
 
-        roles = iter(["fast_bad", "medium_good", "slow_sibling"])
-
-        def _factory(*, home: Path, config: Config, shell_name: str) -> object:
-            return _RaceCandidateProvider(next(roles))
+        def _factory(*, home: Path, config: Config, shell_name: str) -> Provider:
+            return _RaceCandidateProvider()
 
         verify_cmd = f"{sys.executable!r} test_calc.py"
         specs = [
@@ -2317,31 +2323,25 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
             reloaded.load_existing()
             self.assertEqual(len(reloaded.items), len(items), f"{step_label}: disk/memory length mismatch")
 
-            # 3. Prefix-cache projection never crashes and honors cache_origin_session_id when item 0 matches anchor
+            # 3. Prefix-cache projection never splits assistant(tool_calls) -> tool and pins header iff full prefix intact
+            from btr.transcript import prefix_digest_of, validate_tool_call_protocol
+
             hdr = format_session_header(sess, shell)
             proj = project_provider_items(sess, shell, items)
             self.assertGreaterEqual(len(proj), len(items))
+            validate_tool_call_protocol(proj)
             if (
                 sess.meta.cache_origin_session_id
                 and sess.meta.fork_boundaries
                 and items
-                and sess.meta.fork_anchor_ids
-                and any(0 < b.item_index <= len(items) for b in sess.meta.fork_boundaries)
-            ):
-                first = items[0]
-                first_tok = (
-                    f"user:{first.id}"
-                    if isinstance(first, UserItem)
-                    else f"assistant:{first.id}"
-                    if isinstance(first, AssistantItem)
-                    else f"tool:{first.id}"
-                    if isinstance(first, ToolResultItem)
-                    else f"harness:{first.id}"
-                    if isinstance(first, HarnessNote)
-                    else f"custom:{first.role}"
+                and all(
+                    0 < b.item_index <= len(items)
+                    and (not b.prefix_sha or prefix_digest_of(items, b.item_index) == b.prefix_sha)
+                    and not (b.item_index < len(items) and isinstance(items[b.item_index], ToolResultItem))
+                    for b in sess.meta.fork_boundaries
                 )
-                if first_tok == sess.meta.fork_anchor_ids[0]:
-                    self.assertIn(f"session_id: {sess.meta.cache_origin_session_id}", hdr)
+            ):
+                self.assertIn(f"session_id: {sess.meta.cache_origin_session_id}", hdr)
 
         for seed in (7, 42, 1337, 2026, 9001):
             rng = random.Random(seed)
@@ -2436,27 +2436,28 @@ class TestWave6HardeningVerifyAndFuzzer(unittest.TestCase):
                         tgt_id = parent_of[br_id]
                     else:
                         tgt_id = rng.choice(tgt_candidates)
-                    mode = rng.choice(["squash", "pruned", "replay"])
+                    modes: tuple[session_ops.MergeMode, ...] = ("squash", "pruned", "replay")
+                    mode: session_ops.MergeMode = rng.choice(modes)
                     with fuzz_store.open(tgt_id) as tgt, fuzz_store.open_readonly(br_id) as br:
                         diff = session_ops.diff_branch(tgt, br)
                         before_len = len(tgt.transcript.items)
                         if diff.pending_items == 0:
                             with self.assertRaises(ValueError, msg=f"{label}: expected up-to-date ValueError"):
-                                session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                                session_ops.merge(tgt, br, mode=mode)
                             self.assertEqual(len(tgt.transcript.items), before_len, label)
                         elif mode in ("pruned", "replay") and not diff.replay_valid:
                             with self.assertRaises(ValueError, msg=f"{label}: expected replay validation ValueError"):
-                                session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                                session_ops.merge(tgt, br, mode=mode)
                             self.assertEqual(len(tgt.transcript.items), before_len, label)
                         else:
-                            dry = session_ops.merge(tgt, br, mode=mode, dry_run=True)  # type: ignore[arg-type]
+                            dry = session_ops.merge(tgt, br, mode=mode, dry_run=True)
                             self.assertTrue(dry.dry_run, label)
                             self.assertEqual(len(tgt.transcript.items), before_len, f"{label}: dry_run mutated target")
-                            res = session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                            res = session_ops.merge(tgt, br, mode=mode)
                             self.assertEqual(res.merged_items, dry.merged_items, label)
                             # Immediate second merge MUST be rejected as already merged (cursor idempotency)!
                             with self.assertRaises(ValueError, msg=f"{label}: second merge was not blocked by cursor!"):
-                                session_ops.merge(tgt, br, mode=mode)  # type: ignore[arg-type]
+                                session_ops.merge(tgt, br, mode=mode)
                         _assert_session_invariants(tgt, label)
 
             # End-of-seed DAG check: lineage tree must be acyclic and contain every session!

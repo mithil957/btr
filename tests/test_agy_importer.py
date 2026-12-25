@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from btr.importers.agy import _extract_user_text, _parse_workspace_cwd, import_agy
 from btr.memory import MemoryReader, MemoryStore
+from btr_extras.importers.agy import _extract_user_text, _parse_workspace_cwd, import_agy
 
 
 class TestAgyImporter(unittest.TestCase):

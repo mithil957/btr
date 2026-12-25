@@ -4,18 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "btr"
-version = "0.5.0"
+version = "0.6.0"
 description = "Minimal Bitter-Lesson agent harness with editable transcripts, CLI-native toolbox, and unified SQLite FTS5 memory."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "cyclopts>=4.0",
     "httpx>=0.28",
+    "prompt-toolkit>=3.0",
+    "pydantic>=2.10",
     "PyYAML>=6.0",
     "rich>=13.0",
 ]
 
 [project.optional-dependencies]
 http = []
+extras = []
 
 [project.scripts]
 btr = "btr.cli:main"
@@ -32,7 +36,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-btr = ["prompt.md", "dream_prompt.md", "builtin_tools/*/TOOL.md"]
+btr = ["prompt.md", "dream_prompt.md", "builtin_models.json", "builtin_tools/*/TOOL.md"]
 
 [tool.ruff]
 target-version = "py313"

@@ -31,7 +31,6 @@ from btr.events import (
     TranscriptRollbackEvent,
     TurnDoneEvent,
 )
-from btr.importers.copilot import _parse_workspace_yaml
 from btr.memory import MemoryStore
 from btr.providers.agy import AgyProvider
 from btr.providers.base import (
@@ -53,6 +52,7 @@ from btr.toolbox import main as toolbox_main
 from btr.toolbox import parse_tool_md_text
 from btr.transcript import TranscriptManager
 from btr.types import AssistantItem, ToolResultItem, TranscriptItem
+from btr_extras.importers.copilot import _parse_workspace_yaml
 
 
 class _ScriptedProvider(Provider):

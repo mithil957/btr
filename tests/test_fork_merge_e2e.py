@@ -421,14 +421,18 @@ class TestForkMergeRealSubprocessE2E(unittest.TestCase):
                     self.assertEqual(br_req.body["tools"], parent_t2.body["tools"])
                     self.assertEqual(br_req.body["messages"][0], parent_t2.body["messages"][0])
 
-                    # 100% byte-identical message prefix up through parent Turn 2's messages!
+                    # 100% byte-identical message prefix up through parent Turn 2's messages, followed by
+                    # the flushed in-flight Turn 2 assistant call, its child-only synthetic tool closure,
+                    # the virtual ForkBoundary note, and the branch prompt!
                     p2_msgs = parent_t2.body["messages"]
                     self.assertEqual(br_req.body["messages"][: len(p2_msgs)], p2_msgs)
-                    # Immediately followed by the virtual ForkBoundary note, then the branch prompt!
-                    self.assertEqual(br_req.body["messages"][len(p2_msgs)]["role"], "user")
-                    self.assertIn("[btr] forked from session", br_req.body["messages"][len(p2_msgs)]["content"])
-                    self.assertIn("git_worktree:", br_req.body["messages"][len(p2_msgs)]["content"])
-                    self.assertEqual(br_req.body["messages"][len(p2_msgs) + 1]["role"], "user")
+                    self.assertEqual(br_req.body["messages"][len(p2_msgs)]["role"], "assistant")
+                    self.assertEqual(br_req.body["messages"][len(p2_msgs) + 1]["role"], "tool")
+                    boundary_idx = len(p2_msgs) + 2
+                    self.assertEqual(br_req.body["messages"][boundary_idx]["role"], "user")
+                    self.assertIn("[btr] forked from session", br_req.body["messages"][boundary_idx]["content"])
+                    self.assertIn("git_worktree:", br_req.body["messages"][boundary_idx]["content"])
+                    self.assertEqual(br_req.body["messages"][boundary_idx + 1]["role"], "user")
 
                 # Verify BTR_DEPTH=1 and BTR_PARENT_SESSION_ID propagated into Branch B's real OS shell!
                 b_turn2_tools = [m["content"] for m in branch_b_reqs[1].body["messages"] if m.get("role") == "tool"]
@@ -557,8 +561,11 @@ class TestForkMergeRealSubprocessE2E(unittest.TestCase):
                 self.assertEqual(ro1.body["messages"][0], p1.body["messages"][0])
                 self.assertEqual(ro1.body["messages"][: len(p1.body["messages"])], p1.body["messages"])
 
-                # Boundary note advertises read-only sandbox while preserving top-of-prompt cache!
-                boundary_msg = ro1.body["messages"][len(p1.body["messages"])]["content"]
+                # In-flight parent assistant call + child synthetic tool closure precede the virtual ForkBoundary note.
+                p1_len = len(p1.body["messages"])
+                self.assertEqual(ro1.body["messages"][p1_len]["role"], "assistant")
+                self.assertEqual(ro1.body["messages"][p1_len + 1]["role"], "tool")
+                boundary_msg = ro1.body["messages"][p1_len + 2]["content"]
                 self.assertIn("sandbox: read-only", boundary_msg)
 
                 # Confirm OS sandbox denied write while allowing repo read + env propagation.
